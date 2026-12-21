@@ -1,0 +1,1393 @@
+"""``FacetStore`` : filtrage croisé dynamique sur une base SQLite **sur disque** (décision D1).
+
+Branchement : un collecteur ``Tee`` (``sources.py``) envoie chaque lot à l'``Aggregator`` (rapport, repli
+instantané) puis à ``FacetStore.add_many`` (une file bornée, un seul thread écrivain : contre-pression, RAM plate).
+
+Cycle de vie :
+- ``${XDG_CACHE_HOME:-~/.cache}/logpeek/run-<pid>-<hex8>/`` en 0700 (jamais ``/tmp`` : tmpfs = RAM), base en 0600 ;
+  ``SQLITE_TMPDIR`` pointe sur ce répertoire avant la première connexion, ``temp_store=FILE`` ;
+- suppression à la sortie (``atexit``, ``SIGTERM``, ``SIGHUP``, ``SIGINT``) ; au démarrage, les ``run-<pid>-*``
+  dont le processus est mort (``kill -9``) sont balayés ;
+- ``max_page_count`` plafonne la base à 4 Go : ``SQLITE_FULL`` arrête l'ingestion, la vue est ``truncated``.
+
+Schéma : faits ``f`` au grain minute, dictionnaire ``dim`` (id = hash 63 bits), rollups sans IP ni URI ``r`` (grain
+= barre d'affichage) et ``rh`` (heure), ``rip`` / ``ruri`` à l'heure, ``ripw`` (IP sur la fenêtre entière), ``tl``
+(timeline totale = silhouette fantôme). Index composites ``(facette, temps)``. Un rollup de plus d'un tiers de ``f``
+(cardinalité de botnet) est abandonné : la requête retombe sur ``f``.
+
+Sécurité des requêtes : valeurs toujours en paramètres ``?`` ; noms de colonnes et de tables issus de
+dictionnaires codés en dur ; connexion de lecture séparée en ``mode=ro`` + ``query_only`` + ``set_authorizer``
+(``SELECT``, ``READ`` et une liste blanche de fonctions uniquement) ; budget de 1,5 s par requête.
+"""
+
+from __future__ import annotations
+
+import atexit
+import heapq
+import ipaddress
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import stat
+import threading
+import time
+from collections import OrderedDict
+from operator import itemgetter
+from urllib.parse import parse_qsl, quote
+
+from . import analyzer
+from .classify import BOT_CLASSES, CLASS_INDEX, CLASSES, NON_HUMAN, UNVERIFIED, taxonomy
+from .parser import IP, METHOD, PATH, STATUS, TS, UA, VHOST, parse_iso_time
+
+K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG = 1, 2, 3, 4, 5, 6
+_SECOND = itemgetter(1)
+METHODS = ("autre", "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE", "PROPFIND")
+METHOD_INDEX = {m: i for i, m in enumerate(METHODS)}
+MASK63 = (1 << 63) - 1
+FLUSH_KEYS = 100_000
+SEEN_MAX = 200_000
+QUEUE_MAX = 8
+MAX_DB_BYTES = 4 * 1024 ** 3
+PAGE_SIZE = 8192
+HEAP_LIMIT = 256 * 1024 * 1024
+SOFT_HEAP = 48 * 1024 * 1024  # SQLite libère son cache au-delà : RAM plate pendant la construction
+BUDGET_S = 1.5
+MAX_IN = 20
+MAX_QS = 4096
+MAX_Q = 128
+MAX_VALUE = 300
+LRU_SIZE = 64
+EXPORT_MAX = 2 * 1024 * 1024
+ALLOWED_FUNCTIONS = frozenset(("sum", "count", "min", "max", "char", "like"))
+SENSITIVE = re.compile(r"/\.env|/\.git|/wp-config\.php|/phpmyadmin|/pma\b|/\.aws|/\.ssh|/config\.json|/server-status|"
+                       r"/\.htpasswd|/\.DS_Store|/backup|\.sql\b|\.bak\b|/actuator|/vendor/phpunit|\$\{jndi:|"
+                       r"/wp-login\.php|/xmlrpc\.php|/cgi-bin/|/boaform|/HNAP1|/solr/|/owa/", re.I)
+SECRET_PATHS = re.compile(r"/\.env|/\.git|/wp-config\.php|/\.aws|/\.ssh|/\.htpasswd|\.sql\b|\.bak\b|/backup|"
+                          r"\$\{jndi:|/actuator/env|/config\.json", re.I)
+
+# dimension de filtre → (colonne, type de dim) ; seuls ces noms peuvent atteindre le SQL
+DIMS = {"vhost": ("vh", K_VH), "cls": ("cls", None), "fam": ("fam", K_FAM), "agent": ("ag", K_AG),
+        "ua": ("ua", K_UA), "ip": ("ip", K_IP), "uri": ("uri", K_URI), "status": ("st", None),
+        "method": ("me", None)}
+FACETS = ("vhost", "bot", "status", "uri", "ip")
+FACET_OWN = {"vhost": {"vhost"}, "bot": {"cls", "fam", "agent", "ua"}, "status": {"status"}, "uri": {"uri"},
+             "ip": {"ip"}}
+R_COLS = {"vh", "cls", "fam", "ag", "st"}  # colonnes du rollup r (grain = barre d'affichage)
+W_COLS = {"ip", "vh", "cls", "fam"}  # colonnes de ripw (IP × fenêtre entière)
+H_COLS = {"rip": {"ip"}, "ruri": {"vh", "cls", "fam", "ag", "st", "uri", "me"}}  # rollups horaires
+SINGLE = ("from", "to", "q", "facets", "top", "net", "split")
+
+
+class QueryError(ValueError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class FacetsUnavailable(RuntimeError):
+    """Moteur de facettes indisponible (disque insuffisant, répertoire refusé…) : repli sur l'Aggregator."""
+
+
+def hid(kind: int, value: str) -> int:
+    """Identifiant 63 bits d'une valeur de dimension (stable pendant la vie du processus)."""
+    return hash((kind, value)) & MASK63
+
+
+# --------------------------------------------------------------------------- répertoire & nettoyage
+
+_LIVE: set = set()
+_LIVE_LOCK = threading.Lock()
+_HOOKS = {"installed": False}
+_RUN = {"dir": None}
+_RUN_RE = re.compile(r"^run-(\d+)-[0-9a-f]{8}$")
+
+
+def _forbidden_root(path: str) -> bool:
+    real = os.path.realpath(path)
+    return any(real == p or real.startswith(p + "/") for p in ("/tmp", "/var/tmp", "/dev/shm", "/run"))
+
+
+def cache_root() -> str:
+    """``${XDG_CACHE_HOME:-~/.cache}/logpeek`` ; un ``XDG_CACHE_HOME`` sous /tmp, /dev/shm ou /run est ignoré."""
+    home = os.path.join(os.path.expanduser("~"), ".cache")
+    base = os.environ.get("XDG_CACHE_HOME") or home
+    if not os.path.isabs(base) or _forbidden_root(base):
+        base = home
+    root = os.path.join(base, "logpeek")
+    if _forbidden_root(root):
+        raise FacetsUnavailable("répertoire de cache refusé (tmpfs)")
+    return root
+
+
+def _check_private_dir(path: str) -> None:
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise FacetsUnavailable("répertoire de cache refusé (lien symbolique ou propriétaire inattendu)")
+    if info.st_mode & 0o077:
+        os.chmod(path, 0o700)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def sweep_orphans(root: str) -> list[str]:
+    """Supprime les ``run-<pid>-*`` laissés par un processus mort (``kill -9``) ; retourne leurs noms."""
+    removed = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return removed
+    for name in names:
+        match = _RUN_RE.match(name)
+        if not match or int(match.group(1)) == os.getpid() or _pid_alive(int(match.group(1))):
+            continue
+        path = os.path.join(root, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(name)
+    return removed
+
+
+def run_dir() -> str:
+    """Répertoire de ce processus (créé une fois, 0700) ; ``SQLITE_TMPDIR`` y pointe."""
+    if _RUN["dir"] and os.path.isdir(_RUN["dir"]):
+        return _RUN["dir"]
+    root = cache_root()
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    _check_private_dir(root)
+    sweep_orphans(root)
+    path = os.path.join(root, f"run-{os.getpid()}-{secrets.token_hex(4)}")
+    os.mkdir(path, 0o700)
+    _check_private_dir(path)
+    os.environ["SQLITE_TMPDIR"] = path
+    _RUN["dir"] = path
+    _install_hooks()
+    return path
+
+
+def cleanup_all() -> None:
+    """Ferme toutes les bases vivantes et supprime le répertoire du processus."""
+    with _LIVE_LOCK:
+        stores = list(_LIVE)
+    for store in stores:
+        store.close()
+    path = _RUN["dir"]
+    if path and os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+    _RUN["dir"] = None
+
+
+def _on_signal(signum, _frame):
+    cleanup_all()
+    raise SystemExit(128 + signum)
+
+
+def _install_hooks() -> None:
+    if _HOOKS["installed"]:
+        return
+    _HOOKS["installed"] = True
+    atexit.register(cleanup_all)
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if sig is not None and signal.getsignal(sig) in (signal.SIG_DFL, None):
+                signal.signal(sig, _on_signal)
+    # SIGINT : KeyboardInterrupt → atexit
+
+
+def disk_preflight(estimated: int, root: str | None = None) -> None:
+    """Refuse si l'espace libre est inférieur à 2 × l'estimation de la base (1,6 × le volume décompressé)."""
+    root = root or cache_root()
+    probe = root
+    while not os.path.exists(probe):
+        probe = os.path.dirname(probe)
+    need = int(2 * 1.6 * max(estimated, 0))
+    free = shutil.disk_usage(probe).free
+    if need and free < need:
+        raise FacetsUnavailable(f"espace disque insuffisant pour le moteur de filtres "
+                                f"({free // (1024 * 1024)} Mo libres, {need // (1024 * 1024)} Mo requis)")
+
+
+# --------------------------------------------------------------------------- validation de requête
+
+def _printable(value: str) -> str:
+    if len(value) > MAX_VALUE or not value.isprintable():
+        raise QueryError(400, "valeur refusée (300 caractères imprimables au plus)")
+    return value
+
+
+def _time(value: str) -> int:
+    text = value.strip()
+    if re.fullmatch(r"\d{9,11}", text):
+        return int(text)
+    try:
+        return parse_iso_time(text)[0]
+    except ValueError:
+        raise QueryError(400, "date invalide (epoch ou ISO 8601)") from None
+
+
+def _ip_value(value: str):
+    try:
+        if "/" in value:
+            net = ipaddress.ip_network(value, strict=False)
+            if net.version == 6 and 64 < net.prefixlen < 128:
+                raise QueryError(400, "préfixe IPv6 : /64 au plus (ou /128)")
+            return net
+        return ipaddress.ip_address(value)
+    except ValueError:
+        raise QueryError(400, "IP ou CIDR invalide") from None
+
+
+_STATUS = re.compile(r"^(?:\d{3}|[1-5]xx)$")
+
+
+def parse_query(qs: str, *, families: set | None = None) -> dict:
+    """Query string → requête normalisée. Lève ``QueryError`` (400 / 413)."""
+    if len(qs) > MAX_QS:
+        raise QueryError(413, "requête trop longue")
+    try:
+        pairs = parse_qsl(qs, keep_blank_values=False, strict_parsing=False, max_num_fields=200)
+    except ValueError:
+        raise QueryError(400, "requête illisible") from None
+    query = {"inc": {}, "exc": {}, "from": None, "to": None, "q": None, "facets": list(FACETS), "top": 15,
+             "net": "ip", "split": "class"}
+    singles = set()
+    for key, value in pairs:
+        if key in SINGLE:
+            if key in singles:
+                raise QueryError(400, f"paramètre répété : {key}")
+            singles.add(key)
+            _printable(value)
+            if key in ("from", "to"):
+                query[key] = _time(value)
+            elif key == "q":
+                if len(value) > MAX_Q:
+                    raise QueryError(400, "recherche : 128 caractères au plus")
+                query["q"] = value
+            elif key == "facets":
+                wanted = [f for f in value.split(",") if f]
+                if any(f not in FACETS for f in wanted):
+                    raise QueryError(400, "facette inconnue")
+                query["facets"] = wanted
+            elif key == "top":
+                if not value.isdigit() or not 1 <= int(value) <= 50:
+                    raise QueryError(400, "top : entre 1 et 50")
+                query["top"] = int(value)
+            elif key == "net":
+                if value not in ("ip", "24", "16"):
+                    raise QueryError(400, "net : ip, 24 ou 16")
+                query["net"] = value
+            elif key == "split":
+                if value != "class":
+                    raise QueryError(400, "split : class")
+            continue
+        neg = key.startswith("no_")
+        dim = key[3:] if neg else key
+        if dim not in DIMS:
+            raise QueryError(400, "paramètre inconnu")
+        _printable(value)
+        if dim == "cls":
+            if value in ("bot-*", "bots"):
+                values = list(NON_HUMAN)
+            elif value in ("human-*", "humans"):
+                values = ["human", "human-suspicious"]
+            elif value in CLASS_INDEX:
+                values = [value]
+            else:
+                raise QueryError(400, "classe inconnue")
+        elif dim == "fam":
+            if families is not None and value not in families:
+                raise QueryError(400, "famille inconnue")
+            values = [value]
+        elif dim == "status":
+            if not _STATUS.match(value):
+                raise QueryError(400, "code : 3 chiffres ou 1xx…5xx")
+            values = [value]
+        elif dim == "method":
+            if value not in METHOD_INDEX:
+                raise QueryError(400, "méthode inconnue")
+            values = [value]
+        elif dim == "ip":
+            _ip_value(value)
+            values = [value]
+        else:
+            values = [value]
+        bucket = query["exc" if neg else "inc"].setdefault(dim, [])
+        for v in values:
+            if v not in bucket:
+                bucket.append(v)
+        if len(bucket) > len(NON_HUMAN) + MAX_IN:
+            raise QueryError(400, "20 valeurs au plus par filtre")
+    for side in ("inc", "exc"):
+        for dim, values in query[side].items():
+            if dim != "cls" and len(values) > MAX_IN:
+                raise QueryError(400, "20 valeurs au plus par filtre")
+    if query["from"] is not None and query["to"] is not None and query["to"] < query["from"]:
+        raise QueryError(400, "to < from")
+    return query
+
+
+def canonical(query: dict) -> str:
+    return json.dumps(query, sort_keys=True, separators=(",", ":"))
+
+
+# --------------------------------------------------------------------------- SQL : conditions
+
+def _ip_cond(value: str) -> tuple[str, list]:
+    obj = _ip_value(value)
+    if isinstance(obj, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        if obj.num_addresses == 1:
+            obj = obj.network_address
+        elif obj.version == 4:
+            return (f"ip IN (SELECT id FROM dim WHERE kind={K_IP} AND ip4 BETWEEN ? AND ?)",
+                    [int(obj.network_address), int(obj.broadcast_address)])
+        else:
+            lo = _signed64(int(obj.network_address) >> 64)
+            hi = _signed64(int(obj.broadcast_address) >> 64)
+            return f"ip IN (SELECT id FROM dim WHERE kind={K_IP} AND ip6hi BETWEEN ? AND ?)", [lo, hi]
+    return "ip = ?", [hid(K_IP, str(obj))]
+
+
+def _signed64(value: int) -> int:
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def _dim_cond(dim: str, values: list) -> tuple[str, list]:
+    col, kind = DIMS[dim]
+    if dim == "cls":
+        idx = [CLASS_INDEX[v] for v in values]
+        return f"cls IN ({','.join('?' * len(idx))})", idx
+    if dim == "method":
+        idx = [METHOD_INDEX[v] for v in values]
+        return f"me IN ({','.join('?' * len(idx))})", idx
+    if dim == "status":
+        parts, params = [], []
+        for v in values:
+            if v.endswith("xx"):
+                parts.append("st BETWEEN ? AND ?")
+                params += [int(v[0]) * 100, int(v[0]) * 100 + 99]
+            else:
+                parts.append("st = ?")
+                params.append(int(v))
+        return "(" + " OR ".join(parts) + ")", params
+    if dim == "ip":
+        parts, params = [], []
+        for v in values:
+            sql, p = _ip_cond(v)
+            parts.append(sql)
+            params += p
+        return "(" + " OR ".join(parts) + ")", params
+    ids = [hid(kind, v) for v in values]
+    return f"{col} IN ({','.join('?' * len(ids))})", ids
+
+
+def _like(text: str) -> str:
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def build_where(query: dict, *, skip: set = frozenset(), q_ids: dict | None = None) -> tuple[list[str], list, set]:
+    """Conditions SQL (sans le temps) et colonnes touchées ; ``skip`` : dimensions ignorées (facette).
+
+    ``q_ids`` : résultat de ``resolve_q`` (texte libre déjà résolu dans ``dim``) ; sinon sous-requêtes ``LIKE``.
+    """
+    parts, params, cols = [], [], set()
+    for side in ("inc", "exc"):
+        for dim, values in sorted(query[side].items()):
+            if dim in skip or not values:
+                continue
+            sql, p = _dim_cond(dim, values)
+            parts.append(sql if side == "inc" else f"NOT {sql}")
+            params += p
+            cols.add(DIMS[dim][0])
+    if query.get("q"):
+        targets = (("vh", K_VH), ("ua", K_UA), ("uri", K_URI), ("ip", K_IP))
+        if q_ids is not None:
+            ors = []
+            for col, kind in targets:
+                ids = q_ids.get(kind) or []
+                if ids:
+                    ors.append(f"{col} IN ({','.join('?' * len(ids))})")
+                    params += ids
+                    cols.add(col)
+            parts.append("(" + " OR ".join(ors) + ")" if ors else "0")
+        else:
+            like = _like(query["q"])
+            sub = "SELECT id FROM dim WHERE kind={k} AND val LIKE ? ESCAPE '\\'"
+            parts.append("(" + " OR ".join(f"{c} IN ({sub.format(k=k)})" for c, k in targets) + ")")
+            params += [like] * 4
+            cols |= {"vh", "ua", "uri", "ip"}
+    return parts, params, cols
+
+
+Q_IDS_MAX = 5000
+
+
+def resolve_q(conn_q, text: str) -> dict | None:
+    """Texte libre → ids par dimension, résolus **dans dim** (jamais par scan de f) ; ``None`` si trop large."""
+    rows = conn_q(f"SELECT kind, id FROM dim WHERE kind IN ({K_VH}, {K_UA}, {K_URI}, {K_IP}) AND val LIKE ? "
+                  f"ESCAPE '\\' LIMIT {Q_IDS_MAX + 1}", [_like(text)])
+    if len(rows) > Q_IDS_MAX:
+        return None
+    out: dict = {}
+    for kind, ident in rows:
+        out.setdefault(kind, []).append(ident)
+    return out
+
+
+_COLUMNS = frozenset(("vh", "ua", "cls", "fam", "ag", "ip", "st", "uri", "me"))
+
+
+def _cols(exprs) -> set:
+    """Colonnes de faits citées dans des expressions SQL codées en dur (``st / 100`` → ``{st}``)."""
+    return {w for e in exprs if e for w in re.findall(r"[a-z]+", e) if w in _COLUMNS}
+
+
+def _ranges_sql(col: str, ranges: list[tuple[int, int]]) -> tuple[str, list]:
+    if not ranges:
+        return "0", []
+    sql = " OR ".join(f"{col} BETWEEN ? AND ?" for _ in ranges)
+    return "(" + sql + ")", [x for r in ranges for x in r]
+
+
+# --------------------------------------------------------------------------- store
+
+class FacetStore:
+    """Base de facettes d'une lecture. ``add_many`` (thread-safe, bloquant si la file est pleine), puis
+    ``finish()`` (fin d'ingestion), puis ``build()`` (index, rollups ; peut tourner en tâche de fond)."""
+
+    def __init__(self, *, last: int | None = None, since: int | None = None, until: int | None = None,
+                 estimated: int = 0, generation: int = 0):
+        disk_preflight(estimated)
+        base = run_dir()
+        self.dir = os.path.join(base, f"gen-{generation}-{secrets.token_hex(3)}")
+        os.mkdir(self.dir, 0o700)
+        self.path = os.path.join(self.dir, "facets.sqlite")
+        fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        self.last, self.since, self.until = last, since, until
+        self.max_ts: int | None = None
+        self.status = "ingest"
+        self.error: str | None = None
+        self.truncated = False
+        self.collisions = 0
+        self.rows = 0
+        self.lines = 0
+        self.progress = {"step": "lecture", "done": 0, "total": 0}
+        self.rollups: set = set()
+        self.rollup_ratio = 3  # un rollup de plus d'un tiers de f est abandonné (0 : toujours gardé, tests)
+        self.peaks: list = []
+        self.warm: list = []
+        self.logs_hint = "/var/log/nginx/access.log*"
+        self.fmt = "combined"
+        self.view: dict | None = None
+        self.peaks_flag: set = set()
+        self.families: set = set()
+        self._queue: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
+        self._lock = threading.Lock()
+        self._read: sqlite3.Connection | None = None
+        self._deadline = 0.0
+        self._cache: OrderedDict = OrderedDict()
+        self._closed = False
+        self._ready = threading.Event()
+        self._w = self._connect_writer()
+        self._writer = threading.Thread(target=self._write_loop, name="logpeek-facets", daemon=True)
+        self._writer.start()
+        with _LIVE_LOCK:
+            _LIVE.add(self)
+
+    # ---------------------------------------------------------------- écriture
+
+    def _connect_writer(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        for pragma in ("journal_mode=OFF", "synchronous=OFF", "locking_mode=EXCLUSIVE", f"page_size={PAGE_SIZE}",
+                       "cache_size=-8192",  # ingestion = ajouts en fin de table : 8 Mo suffisent ; 32 Mo au build "mmap_size=0", "temp_store=FILE",
+                       f"max_page_count={MAX_DB_BYTES // PAGE_SIZE}", f"hard_heap_limit={HEAP_LIMIT}",
+                       f"soft_heap_limit={SOFT_HEAP}"):
+            conn.execute(f"PRAGMA {pragma}")
+        conn.executescript("""
+            CREATE TABLE f(m INTEGER, vh INTEGER, ua INTEGER, cls INTEGER, fam INTEGER, ag INTEGER, ip INTEGER,
+                           st INTEGER, uri INTEGER, me INTEGER, n INTEGER);
+            CREATE TABLE dim(id INTEGER, kind INTEGER, val TEXT, ip4 INTEGER, ip6hi INTEGER, sens INTEGER);
+            CREATE TABLE uvar(uri INTEGER, h INTEGER);
+            CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
+        """)
+        return conn
+
+    def add_many(self, records, tz: int | None = None) -> None:
+        if self.status != "ingest" or self.truncated:
+            return
+        self._queue.put(list(records))
+
+    def _write_loop(self) -> None:
+        agg: dict = {}
+        dims: list = []
+        uvars: set = set()
+        ids: dict = {k: {} for k in (K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG)}  # valeur → id (objets int partagés)
+        minutes: dict = {}
+        size = [0]
+        uas: dict = {}
+        tax = taxonomy()
+        lo = self.since if self.since is not None else None
+        hi = self.until
+
+        def dim(kind: int, value: str, extra=None) -> int:
+            table = ids[kind]
+            ident = table.get(value)
+            if ident is None:
+                if size[0] >= SEEN_MAX:
+                    for t in ids.values():
+                        t.clear()  # pas d'éviction élément par élément (quadratique) ; doublons dédupliqués au build
+                    uas.clear()
+                    size[0] = 0
+                ident = hid(kind, value)
+                table[value] = ident
+                size[0] += 1
+                if extra is None:
+                    dims.append((ident, kind, value, None, None, 0))
+                else:
+                    dims.append((ident, kind, value, *extra))
+            return ident
+
+        def ip_extra(value: str):
+            try:
+                obj = ipaddress.ip_address(value)
+            except ValueError:
+                return (None, None, 0)
+            if obj.version == 4:
+                return (int(obj), None, 0)
+            return (None, _signed64(int(obj) >> 64), 0)
+
+        def flush() -> None:
+            if not agg and not dims:
+                return
+            try:
+                self._w.execute("BEGIN")
+                self._w.executemany("INSERT INTO dim VALUES (?,?,?,?,?,?)", dims)
+                self._w.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                    [(*k, n) for k, n in agg.items()])
+                if uvars:
+                    self._w.executemany("INSERT INTO uvar VALUES (?,?)", list(uvars))
+                self._w.execute("COMMIT")
+                self.rows += len(agg)
+            except sqlite3.Error as exc:
+                self._abort_ingest(exc)
+            agg.clear()
+            dims.clear()
+            uvars.clear()
+
+        while True:
+            batch = self._queue.get()
+            if batch is None:
+                break
+            if self.truncated:
+                continue
+            for r in batch:
+                ts = r[TS]
+                if hi is not None and ts > hi:
+                    continue
+                if self.max_ts is None or ts > self.max_ts:
+                    self.max_ts = ts
+                    if self.last is not None:
+                        bound = ts - self.last - 60
+                        lo = bound if self.since is None else max(self.since, bound)
+                if lo is not None and ts < lo:
+                    continue
+                self.lines += 1
+                ua = r[UA]
+                info = uas.get(ua)
+                if info is None:
+                    cls, fam, agent = tax.classify(ua)
+                    info = (dim(K_UA, ua), CLASS_INDEX[cls], dim(K_FAM, fam), dim(K_AG, agent))
+                    self.families.add(fam)
+                    if len(uas) > 50_000:
+                        uas.clear()
+                    uas[ua] = info
+                ip = r[IP]
+                ip_id = ids[K_IP].get(ip)
+                if ip_id is None:
+                    ip_id = dim(K_IP, ip, ip_extra(ip))
+                path = r[PATH]
+                uri_id = ids[K_URI].get(path)
+                if uri_id is None:
+                    uri_id = dim(K_URI, path, (None, None, 1 if SENSITIVE.search(path) else 0))
+                vh_id = ids[K_VH].get(r[VHOST])
+                if vh_id is None:
+                    vh_id = dim(K_VH, r[VHOST])
+                if len(r) > 8 and r[8]:
+                    uvars.add((uri_id, r[8]))
+                minute = ts // 60
+                minute = minutes.setdefault(minute, minute)
+                if len(minutes) > 4096:
+                    minutes.clear()
+                key = (minute, vh_id, info[0], info[1], info[2], info[3], ip_id, r[STATUS], uri_id,
+                       METHOD_INDEX.get(r[METHOD], 0))
+                agg[key] = agg.get(key, 0) + 1
+            self.progress["done"] = self.lines
+            if len(agg) >= FLUSH_KEYS or len(uvars) >= FLUSH_KEYS:
+                flush()
+        flush()
+
+    def _abort_ingest(self, exc: Exception) -> None:
+        try:
+            self._w.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        self.truncated = True
+        self.error = "base pleine (4 Go) : vue tronquée" if "full" in str(exc).lower() else "écriture interrompue"
+
+    def finish(self) -> None:
+        """Fin d'ingestion : vide la file et attend le thread écrivain."""
+        if self.status != "ingest":
+            return
+        self._queue.put(None)
+        self._writer.join()
+        self.status = "building"
+
+    # ---------------------------------------------------------------- construction
+
+    def set_view(self, report: dict) -> None:
+        """Aligne la timeline sur le rapport (t0, pas, barres) et mémorise les pics globaux."""
+        series = report.get("series")
+        if series:
+            win = report.get("window") or {}
+            self.view = {"t0": series["t0"], "step": series["step"], "n": series["n"], "tz": report.get("tz", 0),
+                         "start": win.get("start"), "end": win.get("end")}
+            self.peaks_flag = {i for p in report.get("peaks", []) for i in range(p["a"], p["b"] + 1)}
+            self.peaks = [{"id": p["id"], "a": p["a"], "b": p["b"], "label": p["label"], "level": p["level"]}
+                          for p in report.get("peaks", [])]
+            worst = next((p for p in report.get("peaks", []) if p["id"] == (report.get("verdict") or {}).get("peak")),
+                         None)
+            self.warm = [""] + ([f"from={worst['start']}&to={worst['end']}"] if worst else [])
+        else:
+            self.view = None
+            self.peaks = []
+
+    def build(self) -> None:
+        """Index, rollups, ANALYZE puis connexion de lecture. Sûr à lancer dans un thread."""
+        try:
+            self.finish()
+            self._build()
+            self._open_reader()
+            self.status = "ready"
+            for qs in self.warm:  # vue d'accueil (pire pic) et fenêtre entière : déjà en cache au 1er affichage
+                try:
+                    self.query(parse_query(qs))
+                except (QueryError, sqlite3.Error):
+                    pass
+        except Exception as exc:  # noqa: BLE001 (le serveur reste sur le repli Aggregator)
+            if self._closed:
+                return
+            self.status = "failed"
+            self.error = "construction impossible" if not isinstance(exc, sqlite3.Error) else (
+                "base pleine (4 Go)" if "full" in str(exc).lower() else "construction impossible")
+        finally:
+            self._ready.set()
+
+    def build_async(self) -> threading.Thread:
+        thread = threading.Thread(target=self.build, name="logpeek-facets-build", daemon=True)
+        thread.start()
+        return thread
+
+    def wait_ready(self, timeout: float | None = None) -> bool:
+        self._ready.wait(timeout)
+        return self.status == "ready"
+
+    def _step(self, name: str, total: int) -> None:
+        self.progress["step"] = name
+        self.progress["done"] += 1
+        self.progress["total"] = total
+
+    def _build(self) -> None:
+        w = self._w
+        self.progress.update({"step": "index", "done": 0, "total": 9})
+        w.execute("PRAGMA cache_size=-16384")
+        w.execute("CREATE INDEX f_ua ON f(ua, m)")  # avant l'UPDATE : GROUP BY ua, m dans l'ordre de l'index
+        suspicious = CLASS_INDEX["human-suspicious"]
+        # même UA « navigateur » depuis plus de N IP distinctes **dans une même minute** : signature de botnet.
+        # (Sur toute la fenêtre, une version courante de Chrome dépasse vite 500 IP : faux positif massif.)
+        w.execute("UPDATE f SET cls=? WHERE cls=? AND ua IN (SELECT ua FROM f WHERE cls=? GROUP BY ua, m "
+                  "HAVING COUNT(DISTINCT ip) > ?)", (suspicious, CLASS_INDEX["human"], CLASS_INDEX["human"],
+                                                     taxonomy().many_ips))
+        self._step("dictionnaire", 9)
+        w.executescript("""
+            CREATE TABLE d2(id INTEGER PRIMARY KEY, kind INTEGER, val TEXT, ip4 INTEGER, ip6hi INTEGER, sens INTEGER);
+            INSERT OR IGNORE INTO d2 SELECT id, kind, val, ip4, ip6hi, sens FROM dim;
+        """)
+        self.collisions = w.execute("SELECT COUNT(*) FROM (SELECT id FROM dim GROUP BY id "
+                                    "HAVING COUNT(DISTINCT val) > 1)").fetchone()[0]
+        w.executescript("""
+            DROP TABLE dim; ALTER TABLE d2 RENAME TO dim;
+            CREATE INDEX dim_kv ON dim(kind, val);
+            CREATE INDEX dim_ip4 ON dim(ip4) WHERE ip4 IS NOT NULL;
+            CREATE INDEX dim_ip6 ON dim(ip6hi) WHERE ip6hi IS NOT NULL;
+            CREATE TABLE uv AS SELECT uri, COUNT(DISTINCT h) AS v FROM uvar GROUP BY uri;
+            DROP TABLE uvar;
+            CREATE INDEX uv_uri ON uv(uri);
+        """)
+        self._step("faits", 9)
+        for col in ("m", "vh", "cls", "fam", "ag", "ip", "uri", "st"):
+            w.execute(f"CREATE INDEX f_{col} ON f({col}, m)" if col != "m" else "CREATE INDEX f_m ON f(m)")
+        self._step("rollups", 9)
+        frows = max(1, w.execute("SELECT COUNT(*) FROM f").fetchone()[0])
+        v = self.view or {"t0": 0, "step": 60, "n": 0}
+        t0, step = int(v["t0"]), int(v["step"])
+        m_lo, m_hi = t0 // 60, (t0 + v["n"] * step) // 60 - 1
+        specs = {
+            # r : grain = barre d'affichage (toute plage de l'UI est alignée sur les barres)
+            "r": (f"(m * 60 - {t0}) / {step} AS b, vh, cls, fam, ag, st", "b, vh, cls, fam, ag, st",
+                  f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("b", "vh", "fam", "cls", "ag"), "b"),
+            "rh": ("m / 60 AS h, vh, cls, fam, ag, st", "h, vh, cls, fam, ag, st", f"WHERE m BETWEEN {m_lo} AND {m_hi}",
+                   ("h", "vh", "fam", "cls", "ag"), "h"),
+            "rip": ("m / 60 AS h, ip", "h, ip", "", ("h", "ip"), "h"),
+            # ripw : IP sur la fenêtre entière (sans le temps) — vues larges sans plage sélectionnée
+            "ripw": ("vh, cls, fam, ip", "vh, cls, fam, ip", f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("ip",), None),
+            "ruri": ("m / 60 AS h, vh, cls, fam, ag, st, uri, me", "h, vh, cls, fam, ag, st, uri, me", "",
+                     ("h", "vh", "fam", "uri"), "h"),
+        }
+        for name, (select, group, where, idx, time_col) in specs.items():
+            w.execute(f"CREATE TABLE {name} AS SELECT {select}, SUM(n) AS n FROM f {where} GROUP BY {group}")
+            count = w.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+            if self.rollup_ratio and count * self.rollup_ratio > frows:  # rollup inutile (botnet) : abandonné
+                w.execute(f"DROP TABLE {name}")
+                continue
+            for col in idx:
+                suffix = "" if time_col is None or col == time_col else ", " + time_col
+                w.execute(f"CREATE INDEX {name}_{col} ON {name}({col}{suffix})")
+            self.rollups.add(name)
+            self._step("rollups", 9)
+        w.execute("CREATE TABLE tl AS SELECT m, SUM(n) AS n FROM f GROUP BY m")
+        w.execute("CREATE INDEX tl_m ON tl(m)")
+        fams = [row[0] for row in w.execute("SELECT val FROM dim WHERE kind=?", (K_FAM,))]
+        self.families = set(fams)
+        w.execute("ANALYZE")
+        self._step("prêt", 9)
+        w.close()
+        self._w = None
+
+    def _open_reader(self) -> None:
+        uri = "file:" + quote(self.path) + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+        conn.execute("PRAGMA query_only=1")
+        conn.execute("PRAGMA temp_store=FILE")
+        conn.execute("PRAGMA cache_size=-16384")
+        conn.execute("PRAGMA mmap_size=0")
+        conn.set_authorizer(_authorizer)
+        conn.set_progress_handler(self._progress, 2000)
+        self._read = conn
+
+    def _progress(self) -> int:
+        return 1 if self._deadline and time.monotonic() > self._deadline else 0
+
+    @property
+    def reader(self) -> sqlite3.Connection:
+        """Connexion de lecture (tests : vérifier que toute écriture est refusée)."""
+        if self._read is None:
+            raise FacetsUnavailable("base non prête")
+        return self._read
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.status == "ingest":
+            self.truncated = True
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+        for conn in (self._read, self._w):
+            try:
+                if conn is not None:
+                    conn.interrupt()
+                    conn.close()
+            except sqlite3.Error:
+                pass
+        self._read = self._w = None
+        self.status = "closed"
+        shutil.rmtree(self.dir, ignore_errors=True)
+        with _LIVE_LOCK:
+            _LIVE.discard(self)
+
+    # ---------------------------------------------------------------- lecture
+
+    def _q(self, sql: str, params: list) -> list:
+        return self._read.execute(sql, params).fetchall()
+
+    def labels(self, ids) -> dict:
+        ids = [i for i in set(ids) if i is not None]
+        out = {}
+        for k in range(0, len(ids), 500):
+            chunk = ids[k:k + 500]
+            for ident, val in self._q(f"SELECT id, val FROM dim WHERE id IN ({','.join('?' * len(chunk))})", chunk):
+                out[ident] = val
+        return out
+
+    def values(self, facet: str, prefix: str, limit: int = 20) -> list[str]:
+        kinds = {"vhost": K_VH, "ua": K_UA, "uri": K_URI, "ip": K_IP, "fam": K_FAM, "agent": K_AG}
+        if facet not in kinds:
+            raise QueryError(400, "facette inconnue")
+        _printable(prefix)
+        if len(prefix) > MAX_Q:
+            raise QueryError(400, "préfixe trop long")
+        with self._lock:
+            self._deadline = time.monotonic() + BUDGET_S
+            try:
+                rows = self._q("SELECT val FROM dim WHERE kind=? AND val >= ? AND val < ? ORDER BY val LIMIT ?",
+                               [kinds[facet], prefix, prefix + "\U0010ffff", limit])
+            finally:
+                self._deadline = 0.0
+        return [r[0] for r in rows]
+
+    def query(self, query: dict) -> dict:
+        if self.status != "ready" or self._read is None:
+            raise QueryError(503, "base en construction")
+        key = canonical(query)
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                return {**hit, "cached": True}
+            started = time.monotonic()
+            self._deadline = started + BUDGET_S
+            partial = False
+            try:
+                out = _Engine(self, query).run()
+            except sqlite3.OperationalError as exc:
+                if "interrupt" not in str(exc).lower():
+                    raise
+                partial = True
+                out = {"message": "affinez (vhost, bot ou plage)"}
+            finally:
+                self._deadline = 0.0
+            out["partial"] = partial
+            out["truncated"] = self.truncated
+            out["took_ms"] = round((time.monotonic() - started) * 1000, 1)
+            if not partial:
+                self._cache[key] = out
+                while len(self._cache) > LRU_SIZE:
+                    self._cache.popitem(last=False)
+            return out
+
+    # ---------------------------------------------------------------- export
+
+    def export_cube(self, *, mask_ip: bool = False) -> dict:
+        """Cube figé ``[bucket, vh, cls, fam, classe_http, n]`` + tops IP/URI/UA des 10 couples les plus lourds."""
+        if self.status != "ready" or self.view is None:
+            return {}
+        with self._lock:
+            self._deadline = time.monotonic() + 30
+            try:
+                return self._export_cube(mask_ip)
+            finally:
+                self._deadline = 0.0
+
+    def _export_cube(self, mask_ip: bool) -> dict:
+        v = self.view
+        t0, step, n = v["t0"], v["step"], v["n"]
+        m0, m1 = t0 // 60, (t0 + n * step) // 60 - 1
+        if "r" in self.rollups:
+            rows = self._q("SELECT b, vh, cls, fam, st / 100, SUM(n) FROM r WHERE b BETWEEN ? AND ? "
+                           "GROUP BY 1, 2, 3, 4, 5", [0, n - 1])
+        else:
+            rows = self._q("SELECT (m * 60 - ?) / ?, vh, cls, fam, st / 100, SUM(n) FROM f "
+                           "WHERE m BETWEEN ? AND ? GROUP BY 1, 2, 3, 4, 5", [t0, step, m0, m1])
+        totals: dict = {}
+        for _b, vh, _c, _f, _h, cnt in rows:
+            totals[vh] = totals.get(vh, 0) + cnt
+        names = self.labels(list(totals) + [r[3] for r in rows])
+        vh_rank = sorted(totals, key=totals.get, reverse=True)
+        for keep in (len(vh_rank), 15, 8):
+            kept = set(vh_rank[:keep])
+            vh_labels = [names.get(x, "?") for x in vh_rank[:keep]] + (["autres"] if keep < len(vh_rank) else [])
+            vh_index = {x: i for i, x in enumerate(vh_rank[:keep])}
+            other = len(vh_labels) - 1
+            fam_labels: list = []
+            fam_index: dict = {}
+            cube: dict = {}
+            for b, vh, c, fm, h, cnt in rows:
+                fi = fam_index.get(fm)
+                if fi is None:
+                    fi = fam_index[fm] = len(fam_labels)
+                    fam_labels.append(names.get(fm, "?"))
+                hc = h - 2 if 2 <= h <= 5 else 4
+                k = (b, vh_index.get(vh, other) if vh in kept else other, c, fi, hc)
+                cube[k] = cube.get(k, 0) + cnt
+            cells = [[*k, cnt] for k, cnt in cube.items()]
+            size = len(json.dumps(cells, separators=(",", ":")))
+            if size <= EXPORT_MAX * 0.8:
+                break
+        # tops figés des 10 couples (vhost, famille) les plus lourds
+        pairs: dict = {}
+        for _b, vh, _c, fm, _h, cnt in rows:
+            pairs[(vh, fm)] = pairs.get((vh, fm), 0) + cnt
+        pairs = [(vh, fm, cnt) for (vh, fm), cnt in sorted(pairs.items(), key=lambda kv: -kv[1])[:10]]
+        tops = []
+        for vh, fm, cnt in pairs:
+            entry = {"vh": names.get(vh) or self.labels([vh]).get(vh, "?"), "fam": names.get(fm, "?"), "n": cnt}
+            for col, label in (("ip", "ip"), ("uri", "uri"), ("ua", "ua")):
+                top = self._q(f"SELECT {col}, SUM(n) FROM f WHERE vh = ? AND fam = ? AND m BETWEEN ? AND ? "
+                              f"GROUP BY 1 ORDER BY 2 DESC LIMIT 10", [vh, fm, m0, m1])
+                lab = self.labels([t[0] for t in top])
+                values = [[lab.get(t[0], "?"), t[1]] for t in top]
+                if col == "ip" and mask_ip:
+                    values = mask_ips(values)
+                entry[label] = values
+            tops.append(entry)
+        cube_out = {"t0": t0, "step": step, "n": n, "vhosts": vh_labels, "fams": fam_labels,
+                    "classes": list(CLASSES), "cells": cells, "tops": tops, "ghost": None}
+        if len(json.dumps(cube_out, separators=(",", ":"))) > EXPORT_MAX:
+            cube_out["tops"] = []
+        return cube_out
+
+
+def mask_ips(values: list) -> list:
+    """Tronque des IP en /24 (IPv4) ou /48 (IPv6) et regroupe les compteurs."""
+    out: dict = {}
+    for ip, cnt in values:
+        try:
+            obj = ipaddress.ip_address(ip)
+            net = ipaddress.ip_network(f"{obj}/{24 if obj.version == 4 else 48}", strict=False)
+            key = str(net)
+        except ValueError:
+            key = "non-IP"
+        out[key] = out.get(key, 0) + cnt
+    return sorted(([k, v] for k, v in out.items()), key=lambda kv: -kv[1])
+
+
+def _authorizer(action, arg1, arg2, _db, _src):
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in ALLOWED_FUNCTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+# --------------------------------------------------------------------------- moteur d'une requête
+
+class _Engine:
+    """Calcule une vue : totaux W et baseline B, timeline filtrée + fantôme, facettes, verdict, actions."""
+
+    def __init__(self, store: FacetStore, query: dict):
+        self.s = store
+        self.qr = query
+        v = store.view or {}
+        self.t0, self.step, self.n = v.get("t0", 0), v.get("step", 60), v.get("n", 0)
+        self.tz = v.get("tz", 0)
+        self.m_lo, self.m_hi = self.t0 // 60, (self.t0 + self.n * self.step) // 60 - 1
+        self.q_ids = resolve_q(store._q, query["q"]) if query.get("q") else None
+
+    def where(self, skip: set = frozenset()) -> tuple:
+        return build_where(self.qr, skip=skip, q_ids=self.q_ids)
+
+    # -- fenêtres
+
+    def _snap(self) -> tuple[int, int, bool]:
+        """Indices de barres [a, b] de la sélection temporelle (bornée à la timeline)."""
+        q = self.qr
+        if q["from"] is None and q["to"] is None:
+            return 0, self.n - 1, False
+        a = 0 if q["from"] is None else (q["from"] - self.t0) // self.step
+        b = self.n - 1 if q["to"] is None else -(-(q["to"] - self.t0) // self.step) - 1
+        a, b = max(0, min(self.n - 1, a)), max(0, min(self.n - 1, b))
+        if b < a:
+            b = a
+        return a, b, True
+
+    def _minutes(self, a: int, b: int) -> tuple[int, int]:
+        return (self.t0 + a * self.step) // 60, (self.t0 + (b + 1) * self.step) // 60 - 1
+
+    def _idx_ranges(self, idx: list[int]) -> list[tuple[int, int]]:
+        ranges: list = []
+        for i in sorted(idx):
+            if ranges and ranges[-1][1] == i - 1:
+                ranges[-1][1] = i
+            else:
+                ranges.append([i, i])
+        return [self._minutes(a, b) for a, b in ranges]
+
+    # -- primitives SQL
+
+    def _bucket_ranges(self, ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [((m0 * 60 - self.t0) // self.step, ((m1 + 1) * 60 - self.t0) // self.step - 1) for m0, m1 in ranges]
+
+    def _hourly(self, hourly: str | None, cols: set) -> bool:
+        return bool(hourly) and hourly in self.s.rollups and cols <= H_COLS[hourly]
+
+    def _split_hours(self, ranges):
+        hours, edges = [], []
+        for m0, m1 in ranges:
+            h0, h1 = -(-m0 // 60), (m1 + 1) // 60 - 1
+            if h1 >= h0:
+                hours.append((h0, h1))
+                if m0 < h0 * 60:
+                    edges.append((m0, h0 * 60 - 1))
+                if (h1 + 1) * 60 <= m1:
+                    edges.append(((h1 + 1) * 60, m1))
+            else:
+                edges.append((m0, m1))
+        return hours, edges
+
+    def _sum_group(self, group: list[str], where: tuple, ranges: list[tuple[int, int]], *, extra: tuple = ("", []),
+                   order_limit: int | None = None, hourly: str | None = None, timeline: bool = False) -> list:
+        """SUM(n) groupé, routé vers le plus petit rollup compatible : ``r`` (barres), ``rip`` / ``ruri`` (heures
+        pleines + ``f`` aux bords), sinon ``f``. ``timeline`` : 1er groupe = indice de barre."""
+        parts, params, cols = where
+        cols = cols | _cols(group) | _cols([extra[0]])
+        conds = " AND ".join(parts + ([extra[0]] if extra[0] else []))
+        cparams = params + list(extra[1])
+        use_r = "r" in self.s.rollups and cols <= R_COLS
+        if timeline:
+            group = ["b" if use_r else f"(m * 60 - {int(self.t0)}) / {int(self.step)}", *group]
+        gl = ", ".join(group)
+        tail = (f" GROUP BY {gl}" + (f" ORDER BY SUM(n) DESC LIMIT {int(order_limit)}" if order_limit else "")) \
+            if group else ""
+        lead = gl + ", " if group else ""
+        if not use_r and not timeline and hourly is None and "ruri" in self.s.rollups and cols <= H_COLS["ruri"]:
+            hourly = "ruri"  # ex. filtre URI : heures pleines depuis ruri plutôt qu'un scan de f
+        if not use_r and not timeline and self._hourly(hourly, cols):
+            hours, edges = self._split_hours(ranges)
+            hsql, hp = _ranges_sql("h", hours)
+            esql, ep = _ranges_sql("m", edges)
+            where_h = " AND ".join([hsql] + ([conds] if conds else []))
+            where_e = " AND ".join([esql] + ([conds] if conds else []))
+            select = ", ".join(sorted(_cols(group)) + ["n"])  # colonnes brutes ; expressions dans la requête externe
+            sql = (f"SELECT {lead}SUM(n) FROM (SELECT {select} FROM {hourly} WHERE {where_h} "
+                   f"UNION ALL SELECT {select} FROM f WHERE {where_e}){tail}")
+            return self.s._q(sql, hp + cparams + ep + cparams)
+        if use_r and not timeline and "rh" in self.s.rollups:
+            hours, edges = self._split_hours(ranges)
+            if hours:  # heures pleines depuis rh, bords (alignés sur les barres) depuis r
+                hsql, hp = _ranges_sql("h", hours)
+                esql, ep = _ranges_sql("b", self._bucket_ranges(edges))
+                where_h = " AND ".join([hsql] + ([conds] if conds else []))
+                where_e = " AND ".join([esql] + ([conds] if conds else []))
+                select = ", ".join(sorted(_cols(group)) + ["n"])  # colonnes brutes ; expressions dans la requête externe
+                sql = (f"SELECT {lead}SUM(n) FROM (SELECT {select} FROM rh WHERE {where_h} "
+                       f"UNION ALL SELECT {select} FROM r WHERE {where_e}){tail}")
+                return self.s._q(sql, hp + cparams + ep + cparams)
+        if use_r:
+            tsql, tp = _ranges_sql("b", self._bucket_ranges(ranges))
+            table = "r"
+        else:
+            tsql, tp = _ranges_sql("m", ranges)
+            table = "f"
+        where_sql = " AND ".join([tsql] + ([conds] if conds else []))
+        return self.s._q(f"SELECT {lead}SUM(n) FROM {table} WHERE {where_sql}{tail}", tp + cparams)
+
+    # -- calcul
+
+    def run(self) -> dict:
+        q = self.qr
+        a, b, selected = self._snap()
+        win = [self._minutes(a, b)]
+        full = [(self.m_lo, self.m_hi)]
+        where = self.where()
+        # baseline D11 : reference_window() existante, repli médiane
+        if selected:
+            ref_idx, side = analyzer.reference_window(a, b, self.n, self.s.peaks_flag, self.step)
+            base = self._idx_ranges(ref_idx)
+            base_minutes = len(ref_idx) * self.step / 60
+            base_label = self._base_label(ref_idx, side)
+        else:
+            ref_idx, side, base, base_minutes, base_label = [], "median", [], 0, "médiane de la fenêtre"
+        w_minutes = (b - a + 1) * self.step / 60
+
+        # timeline filtrée (sans le temps) + fantôme
+        tl_cls = [[0] * 5 for _ in range(self.n)]
+        for bi, h, cnt in self._sum_group(["st / 100"], where, full, timeline=True):
+            if 0 <= bi < self.n:
+                tl_cls[bi][h - 2 if 2 <= h <= 5 else 4] += cnt
+        ghost = [0] * self.n
+        for bi, cnt in self.s._q(f"SELECT (m * 60 - ?) / ?, SUM(n) FROM tl WHERE m BETWEEN ? AND ? GROUP BY 1",
+                                 [self.t0, self.step, self.m_lo, self.m_hi]):
+            if 0 <= bi < self.n:
+                ghost[bi] += cnt
+        series = [sum(c) for c in tl_cls]
+        c5 = [c[3] for c in tl_cls]
+        windows, med, _thr = analyzer.detect_peaks(series, c5, self.step / 60, 3.0)
+        peaks = [{"id": i + 1, "a": pa, "b": pb, "label": self._span(pa, pb),
+                  "level": "crit" if sum(c5[pa:pb + 1]) >= 0.15 * max(1, sum(series[pa:pb + 1])) else "warn"}
+                 for i, (pa, pb) in enumerate(windows)]
+
+        # totaux W et B
+        tot = self._totals(where, win)
+        tot["minutes"] = w_minutes
+        tot["global_n"] = sum(ghost[a:b + 1])
+        tot["max_rpm"] = round(max(series[a:b + 1] or [0]) / (self.step / 60), 1)
+        tot["median_rpm"] = round(med / (self.step / 60), 1) if series else 0
+        btot = self._totals(where, base) if base else None
+        if btot is not None:
+            btot["minutes"] = base_minutes
+            btot["max_rpm"] = round(max([series[i] for i in ref_idx] or [0]) / (self.step / 60), 1)
+            btot["global_n"] = sum(ghost[i] for i in ref_idx)
+        self.passes = {}
+        ip_pass = self._pass("ip", where, win)
+        tot.update({"ips": ip_pass["count"], "nets": ip_pass["nets"], "nets_capped": ip_pass.get("nets_capped", False)})
+        uri_pass = self._pass("uri", where, win)
+        tot["uris"] = uri_pass["count"]
+        if "ip" not in q["inc"] and "ip" not in q["exc"]:
+            self.passes["ip"] = ip_pass  # mêmes filtres : la facette IP réutilise la passe
+        if "uri" not in q["inc"] and "uri" not in q["exc"]:
+            self.passes["uri"] = uri_pass
+
+        facets = {}
+        for name in q["facets"]:
+            facets[name] = self._facet(name, win, base, q["top"])
+        sens = self._sensitive(where, win, base)
+        vh_all = self.s._q("SELECT COUNT(*) FROM dim WHERE kind=?", [K_VH])[0][0]
+        tot["vhosts_total"] = vh_all
+
+        from . import actions as actions_mod
+        from . import verdict as verdict_mod
+        ctx = {"w": tot, "b": btot, "facets": facets, "sensitive": sens, "base_label": base_label,
+               "selected": selected, "query": q}
+        verdict = verdict_mod.evaluate(ctx)
+        kpis = verdict_mod.kpis(ctx)
+        acts = actions_mod.for_view(q, facets, verdict, logs_hint=self.s.logs_hint, fmt=self.s.fmt)
+        return {
+            "window": {"a": a, "b": b, "selected": selected, "from": self.t0 + a * self.step,
+                       "to": self.t0 + (b + 1) * self.step, "label": self._span(a, b)},
+            "baseline": {"label": base_label, "side": side, "minutes": base_minutes,
+                         "a": min(ref_idx) if ref_idx else None, "b": max(ref_idx) if ref_idx else None},
+            "totals": tot, "base_totals": btot,
+            "timeline": {"t0": self.t0, "step": self.step, "n": self.n, "cls": tl_cls, "ghost": ghost,
+                         "peaks": peaks, "global_peaks": self.s.peaks},
+            "facets": facets, "sensitive": sens, "verdict": verdict, "kpis": kpis, "actions": acts,
+            "unverified": UNVERIFIED, "collisions": self.s.collisions,
+        }
+
+    def _span(self, a: int, b: int) -> str:
+        return f"{analyzer.hhmm(self.t0 + a * self.step, self.tz)}–{analyzer.hhmm(self.t0 + (b + 1) * self.step, self.tz)}"
+
+    def _base_label(self, ref_idx: list, side: str) -> str:
+        if not ref_idx:
+            return "sans période de référence"
+        minutes = len(ref_idx) * self.step / 60
+        dur = f"{minutes / 60:g} h" if minutes >= 60 and minutes % 30 == 0 else f"{minutes:g} min"
+        return f"{dur} {'avant' if side == 'avant' else 'après'}"
+
+    def _totals(self, where, ranges) -> dict:
+        cls = [0] * 5
+        codes = {"429": 0, "444": 0, "499": 0}
+        n = 0
+        bots = 0
+        rows = self._sum_group(["st", "cls"], where, ranges)
+        for st, c, cnt in rows:
+            n += cnt
+            k = st // 100 - 2 if 200 <= st < 600 else 4
+            cls[k] += cnt
+            if str(st) in codes:
+                codes[str(st)] += cnt
+            if CLASSES[c] in NON_HUMAN:
+                bots += cnt
+        vh = self._sum_group(["vh"], where, ranges)
+        return {"n": n, "cls": cls, "codes": codes, "bots_n": bots, "vhosts_hit": len(vh)}
+
+    def _pass(self, col: str, where, ranges) -> dict:
+        """Une seule passe en flux groupée par IP (ou URI) : nombre distinct, réseaux /24|/64 distincts (plafonnés),
+        top-N (tas borné), grain réseau. Le curseur est itéré : la RAM ne dépend pas du nombre d'IP."""
+        inner, params = self._inner_sql(col, where, ranges)
+        top = max(self.qr["top"], 15)
+        heap: list = []
+        count = 0
+        if col == "uri":
+            for k, n in self.s._read.execute(f"SELECT k, n FROM ({inner})", params):
+                count += 1
+                _keep(heap, top, n, k)
+            return {"count": count, "nets": 0, "top": _top(heap), "net": []}
+        nets: set = set()
+        capped = False
+        grain = self.qr["net"]
+        s4, s6 = (8, 0) if grain == "24" else (16, 16)
+        agg: dict = {}
+        for k, n, ip4, ip6 in self.s._read.execute(
+                f"SELECT x.k, x.n, d.ip4, d.ip6hi FROM ({inner}) x LEFT JOIN dim d ON d.id = x.k", params):
+            count += 1
+            _keep(heap, top, n, k)
+            if not capped and (ip4 is not None or ip6 is not None):
+                nets.add((ip4 >> 8, 0) if ip4 is not None else (ip6, 1))
+                capped = len(nets) >= NETS_MAX
+            if grain != "ip" and len(agg) < NETS_MAX:
+                key = (None if ip4 is None else ip4 >> s4, None if ip6 is None else ip6 >> s6)
+                agg[key] = agg.get(key, 0) + n
+        net_rows = heapq.nlargest(top, agg.items(), key=_SECOND) if grain != "ip" else []
+        return {"count": count, "nets": len(nets), "nets_capped": capped, "top": _top(heap),
+                "net": [(_net_label(k4, k6, s4, s6), n) for (k4, k6), n in net_rows]}
+
+    def _inner_sql(self, col: str, where, ranges) -> tuple[str, list]:
+        """``SELECT col AS k, SUM(n) AS n … GROUP BY col`` (rollup horaire si possible) — pour sous-requête."""
+        parts, params, cols = where
+        cols = cols | {col}
+        conds = " AND ".join(parts)
+        hourly = {"ip": "rip", "uri": "ruri"}.get(col)
+        if col == "ip" and "ripw" in self.s.rollups and cols <= W_COLS and ranges == [(self.m_lo, self.m_hi)]:
+            wsql = " AND ".join(parts) or "1"
+            return f"SELECT ip AS k, SUM(n) AS n FROM ripw WHERE {wsql} GROUP BY ip", list(params)
+        if self._hourly(hourly, cols):
+            hours, edges = self._split_hours(ranges)
+            hsql, hp = _ranges_sql("h", hours)
+            esql, ep = _ranges_sql("m", edges)
+            wh = " AND ".join([hsql] + ([conds] if conds else []))
+            we = " AND ".join([esql] + ([conds] if conds else []))
+            return (f"SELECT {col} AS k, SUM(n) AS n FROM (SELECT {col}, n FROM {hourly} WHERE {wh} UNION ALL "
+                    f"SELECT {col}, n FROM f WHERE {we}) GROUP BY {col}", hp + params + ep + params)
+        tsql, tp = _ranges_sql("m", ranges)
+        wsql = " AND ".join([tsql] + ([conds] if conds else []))
+        return f"SELECT {col} AS k, SUM(n) AS n FROM f WHERE {wsql} GROUP BY {col}", tp + params
+
+    def _facet(self, name: str, win, base, top: int) -> dict:
+        q = self.qr
+        where = self.where(FACET_OWN[name])
+        total = self._sum_group([], where, win)[0][0] or 0
+        rows_out: list = []
+        if name == "vhost":
+            rows = self._sum_group(["vh"], where, win, order_limit=top)
+            ids = [r[0] for r in rows]
+            by_cls = {}
+            if ids:
+                extra = (f"vh IN ({','.join('?' * len(ids))})", ids)
+                for vh, h, cnt in self._sum_group(["vh", "st / 100"], where, win, extra=extra):
+                    row = by_cls.setdefault(vh, [0] * 5)
+                    row[h - 2 if 2 <= h <= 5 else 4] += cnt
+            basec = self._base_counts(["vh"], where, base, "vh", ids)
+            lab = self.s.labels(ids)
+            for vh, cnt in rows:
+                rows_out.append({"v": lab.get(vh, "?"), "n": cnt, "b": basec.get((vh,)), "cls": by_cls.get(vh)})
+        elif name == "bot":
+            rows = self._sum_group(["cls", "fam", "ag"], where, win, order_limit=max(top * 4, 60))
+            ags = [r[2] for r in rows]
+            basec = self._base_counts(["cls", "fam", "ag"], where, base, "ag", ags)
+            lab = self.s.labels([r[1] for r in rows] + ags)
+            tax = taxonomy()
+            for c, fm, ag, cnt in rows:
+                agent = lab.get(ag, "?")
+                meta = tax.meta(agent)
+                rows_out.append({"cls": CLASSES[c], "fam": lab.get(fm, "?"), "v": agent, "n": cnt,
+                                 "b": basec.get((c, fm, ag)), "robots": meta.get("robots"),
+                                 "no_ua_block": meta.get("no_ua_block", False),
+                                 "verified": False if CLASSES[c] in NON_HUMAN and c != CLASS_INDEX["empty"] else None})
+        elif name == "status":
+            rows = self._sum_group(["st"], where, win, order_limit=max(top, 20))
+            basec = self._base_counts(["st"], where, base, "st", [r[0] for r in rows])
+            for st, cnt in rows:
+                rows_out.append({"v": str(st), "n": cnt, "b": basec.get((st,))})
+        elif name == "uri":
+            pas = self.passes.get("uri") or self._pass("uri", where, win)
+            rows = pas["top"][:top]
+            ids = [r[0] for r in rows]
+            basec = self._base_counts(["uri"], where, base, "uri", ids, hourly="ruri")
+            lab = self.s.labels(ids)
+            variants = {}
+            if ids:
+                variants = dict(self.s._q(f"SELECT uri, v FROM uv WHERE uri IN ({','.join('?' * len(ids))})", ids))
+            for uri, cnt in rows:
+                rows_out.append({"v": lab.get(uri, "?"), "n": cnt, "b": basec.get((uri,)),
+                                 "variants": variants.get(uri, 0)})
+        elif name == "ip":
+            pas = self.passes.get("ip") or self._pass("ip", where, win)
+            if q["net"] == "ip":
+                rows = pas["top"][:top]
+                ids = [r[0] for r in rows]
+                basec = self._base_counts(["ip"], where, base, "ip", ids, hourly="rip")
+                lab = self.s.labels(ids)
+                for ip, cnt in rows:
+                    rows_out.append({"v": lab.get(ip, "?"), "n": cnt, "b": basec.get((ip,))})
+            else:
+                for label, cnt in pas["net"][:top]:
+                    rows_out.append({"v": label, "n": cnt, "b": None})
+        for row in rows_out:
+            row["share"] = round(row["n"] / total, 4) if total else 0
+        return {"rows": rows_out, "total": total}
+
+    def _base_counts(self, group: list[str], where, base, col: str, ids: list, hourly: str | None = None) -> dict:
+        if not base or not ids:
+            return {}
+        ids = list(dict.fromkeys(ids))[:200]
+        extra = (f"{col} IN ({','.join('?' * len(ids))})", ids)
+        rows = self._sum_group(group, where, base, extra=extra, hourly=hourly)
+        return {tuple(r[:-1]): r[-1] for r in rows}
+
+    def _sensitive(self, where, win, base) -> dict:
+        """URI sensibles (``/.env``, ``/.git``…) par code, et POST de brute-force (wp-login, xmlrpc)."""
+        extra = (f"uri IN (SELECT id FROM dim WHERE kind={K_URI} AND sens = 1)", [])
+        rows = self._sum_group(["uri", "st", "me"], where, win, extra=extra, order_limit=200, hourly="ruri")
+        lab = self.s.labels([r[0] for r in rows])
+        hits: dict = {}
+        post_bf = 0
+        for uri, st, me, cnt in rows:
+            label = lab.get(uri, "?")
+            entry = hits.setdefault(label, {"v": label, "n": 0, "ok": 0, "secret": bool(SECRET_PATHS.search(label))})
+            entry["n"] += cnt
+            if 200 <= st < 300:
+                entry["ok"] += cnt
+            if METHODS[me] == "POST" and re.search(r"wp-login\.php|xmlrpc\.php", label):
+                post_bf += cnt
+        return {"hits": sorted(hits.values(), key=lambda e: (-(e["ok"] > 0 and e["secret"]), -e["n"]))[:20],
+                "post_bf": post_bf}
+
+
+NETS_MAX = 100_000
+
+
+def _keep(heap: list, size: int, n: int, key) -> None:
+    """Tas borné des ``size`` plus gros compteurs."""
+    if len(heap) < size:
+        heapq.heappush(heap, (n, key))
+    elif n > heap[0][0]:
+        heapq.heapreplace(heap, (n, key))
+
+
+def _top(heap: list) -> list:
+    return [(k, n) for n, k in sorted(heap, reverse=True)]
+
+
+def _net_label(k4, k6, s4: int, s6: int) -> str:
+    if k4 is not None:
+        return f"{ipaddress.IPv4Address((k4 << s4) & 0xFFFFFFFF)}/{32 - s4}"
+    if k6 is not None:
+        hi = (k6 << s6) & 0xFFFFFFFFFFFFFFFF
+        return f"{ipaddress.IPv6Address(hi << 64)}/{64 - s6}"
+    return "non-IP"
+
+
+def cube_from_report(report: dict) -> dict:
+    """Cube de repli (sans classes de bots) depuis la série vhost × classe de l'Aggregator."""
+    s = report.get("series")
+    if not s:
+        return {}
+    vhosts = list(s.get("vhosts") or [])
+    other = len(vhosts)
+    cells = []
+    for i in range(s["n"]):
+        known = [0] * 5
+        for row in s["vcls"][i]:
+            j, counts = row[0], row[1:]
+            for k, c in enumerate(counts):
+                if c:
+                    cells.append([i, j, -1, -1, k, c])
+                    known[k] += c
+        for k in range(5):
+            rest = s["cls"][i][k] - known[k]
+            if rest > 0:
+                cells.append([i, other, -1, -1, k, rest])
+    return {"t0": s["t0"], "step": s["step"], "n": s["n"], "vhosts": vhosts + ["autres"], "fams": [],
+            "classes": list(CLASSES), "cells": cells, "tops": [], "fallback": True}
+
+
+BOT_CLASS_SET = frozenset(BOT_CLASSES)

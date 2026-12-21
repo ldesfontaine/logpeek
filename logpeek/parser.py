@@ -6,9 +6,14 @@ Formats reconnus :
 - ``json`` (Nginx ``escape=json``, Traefik, Caddy) ;
 - regex personnalisée (``--format``) à groupes nommés.
 
-Un enregistrement est un tuple ``(ts, node, vhost, ip, method, path, status, ua)`` :
+Un enregistrement est un tuple ``(ts, node, vhost, ip, method, path, status, ua, var)`` :
 ``ts`` en secondes epoch UTC, chaînes déjà nettoyées des caractères de contrôle
 (aucune séquence ANSI ni caractère bidi ne ressort dans le terminal ou la page).
+
+``path`` est l'URI **normalisée** au parsing (décision D7) : paramètres de tracking retirés (``fbclid``,
+``utm_*``…), clés de query conservées et triées, valeurs masquées en ``*``, segments variables remplacés par
+``{n}``, ``{uuid}`` et ``{hex}``. La valeur brute n'est jamais conservée : ``var`` n'en garde qu'une empreinte
+CRC32 (0 si l'URI était déjà sous forme normale), pour compter les variantes d'un motif.
 """
 
 from __future__ import annotations
@@ -17,12 +22,18 @@ import calendar
 import json
 import re
 import sys
+import zlib
 
 FORMATS = ("vhost_combined", "combined", "json")
-TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA = range(8)
+TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA, VAR = range(9)
 NO_VHOST = "—"
 MAX_FIELD = 300
 MAX_PATH = 160
+MAX_QUERY_KEYS = 12
+TRACKING = frozenset(("fbclid", "gclid", "gbraid", "wbraid", "msclkid", "mc_cid", "mc_eid", "_ga", "igshid",
+                      "yclid", "srsltid", "dclid", "twclid", "ttclid", "li_fat_id", "_gl"))
+_DIGIT = re.compile(r"\d")
+_KEY = re.compile(r"[^A-Za-z0-9_.\[\]%-]")
 
 _Q = r'"((?:[^"\\]|\\.)*)"'
 _CORE = r"(\S+) \S+ (\S+) \[([^\]]+)\] " + _Q + r" (\d{3}) (\S+)(?: " + _Q + " " + _Q + ")?"
@@ -100,17 +111,55 @@ def parse_any_time(value: object) -> tuple[int, int]:
     return parse_iso_time(text)
 
 
-def split_request(request: str) -> tuple[str, str]:
-    """``GET /a?b=1 HTTP/1.1`` → (``GET``, ``/a?…``) ; requête illisible → (``-``, extrait)."""
+def split_request(request: str) -> tuple[str, str, int]:
+    """``GET /a?b=1 HTTP/1.1`` → (``GET``, ``/a?b=*``, empreinte) ; requête illisible → (``-``, extrait, 0)."""
     parts = request.split(" ")
     if len(parts) >= 2 and parts[0].isalpha() and parts[0].isupper() and len(parts[0]) <= 10:
-        return parts[0], normalize_path(parts[1])
-    return "-", clean(request, 60) or "-"
+        return (parts[0], *normalize_uri(parts[1]))
+    return "-", clean(request, 60) or "-", 0
+
+
+_SEGMENT = re.compile(r"(?<=/)(?:(\d+)|([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+                      r"|([0-9a-fA-F]{16,}))(?=/|$)")
+
+
+def _segment(match) -> str:
+    return "{n}" if match.group(1) else "{uuid}" if match.group(2) else "{hex}"
+
+
+def normalize_uri(uri: str) -> tuple[str, int]:
+    """URI brute → (motif normalisé, empreinte CRC32 de la brute ou 0 si déjà normale).
+
+    ``/shop/?filter_color=red&orderby=price&fbclid=x`` → ``/shop/?filter_color=*&orderby=*`` ;
+    ``/order/123/item/550e8400-e29b-41d4-a716-446655440000`` → ``/order/{n}/item/{uuid}``.
+    """
+    base, sep, query = uri.partition("?")
+    if "#" in base:
+        base = base.partition("#")[0]
+    if _DIGIT.search(base):
+        base = _SEGMENT.sub(_segment, base)
+    out = clean(base, MAX_PATH)
+    if sep:
+        keys = set()
+        for pair in query.partition("#")[0].split("&"):
+            key = pair.partition("=")[0].strip()
+            if not key:
+                continue
+            low = key.lower()
+            if low in TRACKING or low.startswith("utm_"):
+                continue
+            keys.add(_KEY.sub("_", key[:40]))
+        if keys:
+            ordered = sorted(keys)
+            out += "?" + "&".join(k + "=*" for k in ordered[:MAX_QUERY_KEYS]) + ("&…" if len(ordered) > MAX_QUERY_KEYS else "")
+    if out == uri:
+        return out, 0
+    return out, zlib.crc32(uri.encode("utf-8", "surrogatepass"))
 
 
 def normalize_path(path: str) -> str:
-    base, sep, _ = path.partition("?")
-    return clean(base, MAX_PATH) + ("?…" if sep else "")
+    """Motif normalisé seul (voir ``normalize_uri``)."""
+    return normalize_uri(path)[0]
 
 
 def vhost_from_filename(name: str) -> str | None:
@@ -128,8 +177,8 @@ def vhost_from_filename(name: str) -> str | None:
 def _from_clf(groups, offset_g: int, node: str, vhost: str):
     ip, _user, when, request, status, _size, _ref, ua = groups[offset_g:offset_g + 8]
     ts, tz = parse_clf_time(when)
-    method, path = split_request(request)
-    return (ts, node, vhost, clean(ip, 64), method, path, int(status), clean(ua or "-")), tz
+    method, path, var = split_request(request)
+    return (ts, node, vhost, clean(ip, 64), method, path, int(status), clean(ua or "-"), var), tz
 
 
 def parse_combined(line: str, node: str, vhost: str = NO_VHOST):
@@ -177,10 +226,10 @@ def parse_json(line: str, node: str, vhost: str = NO_VHOST):
     path = _jget(req, "uri") or _jget(data, "request_uri", "RequestPath", "uri", "path")
     request = data.get("request")
     if (method is None or path is None) and isinstance(request, str):
-        method, path = split_request(request)
+        method, path, var = split_request(request)
     else:
         method = clean(str(method or "-"), 10)
-        path = normalize_path(str(path or "-"))
+        path, var = normalize_uri(str(path or "-"))
     ua = _jget(data, "http_user_agent", "request_User-Agent", "user_agent", "useragent", "agent")
     if ua is None and headers:
         raw = headers.get("User-Agent") or headers.get("user-agent")
@@ -195,7 +244,7 @@ def parse_json(line: str, node: str, vhost: str = NO_VHOST):
         return None
     if host:
         vhost = clean(str(host).lower().rsplit(":", 1)[0] if str(host).count(":") == 1 else str(host).lower(), 120)
-    return (ts, node, vhost, clean(str(ip), 64), method, path, code, clean(str(ua or "-"))), tz
+    return (ts, node, vhost, clean(str(ip), 64), method, path, code, clean(str(ua or "-")), var), tz
 
 
 PARSERS = {"combined": parse_combined, "vhost_combined": parse_vhost_combined, "json": parse_json}
@@ -226,12 +275,13 @@ def compile_custom(pattern: str):
         except (TypeError, ValueError):
             return None
         if fields.get("request") is not None:
-            method, path = split_request(fields["request"])
+            method, path, var = split_request(fields["request"])
         else:
-            method, path = clean(fields.get("method") or "-", 10), normalize_path(fields.get("path") or "-")
+            method = clean(fields.get("method") or "-", 10)
+            path, var = normalize_uri(fields.get("path") or "-")
         host = fields.get("vhost")
         return (ts, node, clean(host.lower(), 120) if host else vhost, clean(fields["ip"], 64), method, path,
-                code, clean(fields.get("ua") or "-")), tz
+                code, clean(fields.get("ua") or "-"), var), tz
 
     return parse_custom
 
@@ -256,5 +306,6 @@ def detect(lines: list[str]) -> str | None:
 
 def intern_record(record: tuple) -> tuple:
     """Partage les chaînes répétées (IP, vhost, UA, URL) pour limiter la mémoire."""
-    ts, node, vhost, ip, method, path, status, ua = record
-    return (ts, node, sys.intern(vhost), sys.intern(ip), sys.intern(method), sys.intern(path), status, sys.intern(ua))
+    ts, node, vhost, ip, method, path, status, ua, *rest = record
+    return (ts, node, sys.intern(vhost), sys.intern(ip), sys.intern(method), sys.intern(path), status,
+            sys.intern(ua), *rest)

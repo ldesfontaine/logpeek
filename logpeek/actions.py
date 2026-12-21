@@ -1,0 +1,324 @@
+"""Mitigations générées depuis le filtre actif (touche ``c`` = action principale).
+
+Onglets : Vérifier (``zgrep``) · Nginx · robots.txt · Apache · Caddy · Traefik · fail2ban · nft.
+Trois niveaux : observer → ralentir → bloquer. Chaque action fournit la commande de test, le retour arrière et
+le rechargement.
+
+Règles :
+- valeurs hostiles neutralisées : UA réduit à ``[A-Za-z0-9_-]`` (tout autre caractère → ``.`` joker de regex,
+  donc ni guillemet, ni ``$``, ni ``;``, ni espace, ni saut de ligne), arguments shell via ``shlex.quote``,
+  IP / CIDR validés par ``ipaddress`` ;
+- jamais de blocage par UA pour Googlebot, bingbot, Applebot (suicide SEO) ni pour ``bot-monitor`` ;
+  ``facebookexternalhit`` (ignore ``robots.txt``, aperçus de liens) est **ralenti** (429), pas bloqué ;
+- aucune règle sur ``/.well-known/acme-challenge/`` ; aucune règle par ASN (décision D6).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import shlex
+
+from .classify import taxonomy
+
+RELOAD = "nginx -t && systemctl reload nginx"
+ACME = "/.well-known/acme-challenge/"
+_SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]{0,120}$")
+
+
+def ua_regex(value: str) -> str:
+    """Motif regex sûr partout (Nginx, Apache, Caddy, Traefik, fail2ban) : ``[A-Za-z0-9_\\-.\\\\]`` seulement."""
+    out = []
+    for ch in value[:120]:
+        if ch.isascii() and (ch.isalnum() or ch in "_-"):
+            out.append(ch)
+        elif ch == ".":
+            out.append("\\.")
+        else:
+            out.append(".")
+    text = "".join(out).strip(".") or "."
+    return text.replace("-", "\\-")
+
+
+def slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")[:24] or "x"
+
+
+def _net(value: str):
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+
+
+def _tab(name: str, code: str, note: str = "") -> dict:
+    return {"name": name, "code": code, "note": note}
+
+
+def _zgrep(needles: list[str], logs: str, tail: str = "wc -l") -> str:
+    """``zcat -f LOGS | grep -F -- a | grep -F -- b | wc -l`` (chaque motif passe par ``shlex.quote``)."""
+    parts = [f"zcat -f {logs}"] + [f"grep -F -- {shlex.quote(n)}" for n in needles if n]
+    return " | ".join(parts + [tail])
+
+
+def _status_awk(fmt: str, status: str) -> str:
+    col = 10 if fmt == "vhost_combined" else 9
+    if status.endswith("xx"):
+        return f"awk '${col} ~ /^{int(status[0])}/'"
+    return f"awk '${col} == {int(status)}'"
+
+
+def verify_command(query: dict, logs: str, fmt: str, tail: str = "wc -l") -> str:
+    """Pipeline de vérification du filtre actif (``Mod+⇧L``) : compte, ou échantillon avec ``head``."""
+    inc = query.get("inc") or {}
+    needles = []
+    for dim in ("vhost", "agent", "ua", "uri"):
+        for v in inc.get(dim, [])[:1]:
+            needles.append(v.split("?", 1)[0].split("{", 1)[0] if dim == "uri" else v)
+    for v in inc.get("ip", [])[:1]:
+        net = _net(v)
+        if net is not None and net.num_addresses == 1:
+            needles.append(str(net.network_address) + " ")
+    cmd = _zgrep(needles, logs, tail="")
+    cmd = cmd.rstrip(" |")
+    for v in inc.get("status", [])[:1]:
+        if fmt in ("combined", "vhost_combined"):
+            cmd += " | " + _status_awk(fmt, v)
+        else:
+            cmd += " | grep -E -- " + shlex.quote(f'"status": ?"?{v[0]}' + ("" if v.endswith("xx") else v[1:]))
+    return cmd + " | " + tail
+
+
+def _ua_block(agents: list[str], vhost: str | None, logs: str, fmt: str, robots: bool) -> dict:
+    rx = [ua_regex(a) for a in agents]
+    key = slug(agents[0])
+    host = vhost or "example.com"
+    nginx = ("# bloc http {}\n"
+             f"map $http_user_agent $logpeek_block_{key} {{\n    default 0;\n"
+             + "".join(f'    "~*{r}" 1;\n' for r in rx) + "}\n"
+             "# bloc server {} du vhost\n"
+             f"location ^~ {ACME} {{ }}  # jamais bloqué\n"
+             f"if ($logpeek_block_{key}) {{ return 444; }}")
+    alt = "|".join(rx)
+    tabs = [
+        _tab("Vérifier", _zgrep([agents[0]], logs), "requêtes de cet agent dans les logs"),
+        _tab("Nginx", nginx, "444 : connexion fermée sans réponse"),
+    ]
+    if robots:
+        tabs.append(_tab("robots.txt", "".join(f"User-agent: {re.sub(r'[^A-Za-z0-9_-]', '', a)}\n" for a in agents)
+                         + "Disallow: /", "effet en heures, ne stoppe pas l'incident"))
+    tabs += [
+        _tab("Apache", f"RewriteEngine On\nRewriteCond %{{REQUEST_URI}} !^{ACME.replace('.', chr(92) + '.')}\n"
+                       f"RewriteCond %{{HTTP_USER_AGENT}} ({alt}) [NC]\nRewriteRule .* - [F,L]", "403"),
+        _tab("Caddy", f"@logpeek_{key} {{\n    header_regexp User-Agent (?i)({alt})\n    not path {ACME}*\n}}\n"
+                      f"abort @logpeek_{key}"),
+        _tab("Traefik", "http:\n  routers:\n"
+                        f"    logpeek-block-{key.replace('_', '-')}:\n"
+                        f"      rule: \"HeaderRegexp(`User-Agent`, `(?i)({alt})`) && !PathPrefix(`{ACME}`)\"\n"
+                        "      priority: 10000\n      service: noop@internal",
+             "router prioritaire sans backend (configuration dynamique)"),
+        _tab("fail2ban", _fail2ban(key, alt, logs, fmt), "bannit les IP qui insistent (pare-feu)"),
+    ]
+    return {"id": f"block-ua-{key}", "level": "bloquer", "title": f"Bloquer {agents[0]} (Nginx 444)",
+            "tabs": tabs,
+            "test": f"curl -s -o /dev/null -w '%{{http_code}}\\n' -A {shlex.quote(agents[0])} "
+                    f"{shlex.quote('https://' + host + '/')}   # 000 attendu (444)",
+            "rollback": f"retirer le map $logpeek_block_{key} et le if du vhost, puis : {RELOAD}",
+            "reload": RELOAD, "warning": ""}
+
+
+def _fail2ban(key: str, alt: str, logs: str, fmt: str) -> str:
+    prefix = r"^\S+ " if fmt == "vhost_combined" else "^"
+    logpath = logs.split("*")[0].rstrip(".") or "/var/log/nginx/access.log"
+    return (f"# /etc/fail2ban/filter.d/logpeek-{key}.conf\n[Definition]\n"
+            f'failregex = {prefix}<HOST> \\S+ \\S+ \\[[^]]+\\] "[^"]*" \\d{{3}} \\S+ "[^"]*" "[^"]*(?i:{alt})\n\n'
+            f"# /etc/fail2ban/jail.d/logpeek-{key}.local\n[logpeek-{key}]\nenabled = true\nport = http,https\n"
+            f"filter = logpeek-{key}\nlogpath = {logpath}\nmaxretry = 60\nfindtime = 60\nbantime = 3600\n"
+            f"# fail2ban-client reload && fail2ban-client status logpeek-{key}")
+
+
+def _ua_limit(agents: list[str], fam: str, vhost: str | None, logs: str) -> dict:
+    rx = [ua_regex(a) for a in agents]
+    key = slug(fam)
+    host = vhost or "example.com"
+    alt = "|".join(rx)
+    nginx = ("# bloc http {}\n"
+             f"map $http_user_agent $logpeek_{key}_key {{\n    default \"\";\n"
+             + "".join(f'    "~*{r}" {key};\n' for r in rx) + "}\n"
+             f"limit_req_zone $logpeek_{key}_key zone=logpeek_{key}:10m rate=2r/s;\n"
+             "# bloc server {} du vhost\n"
+             f"limit_req zone=logpeek_{key} burst=10 nodelay;\nlimit_req_status 429;")
+    tabs = [
+        _tab("Vérifier", _zgrep([agents[0]], logs), "requêtes de cet agent"),
+        _tab("Nginx", nginx, "clé vide = non limité : seuls ces agents partagent 2 req/s"),
+        _tab("Apache", "# Apache n'a pas de limite de débit native par UA (mod_evasive / mod_qos)\n"
+                       f"# blocage seulement après confirmation :\nRewriteCond %{{HTTP_USER_AGENT}} ({alt}) [NC]\n"
+                       "RewriteRule .* - [R=429,L]", "429 sans limitation : casse les aperçus"),
+        _tab("Caddy", "# Caddy : limitation via le module caddy-ratelimit (non standard)\n"
+                      f"# blocage seulement après confirmation :\n@logpeek_{key} header_regexp User-Agent (?i)({alt})\n"
+                      f"respond @logpeek_{key} 429"),
+        _tab("Traefik", "http:\n  middlewares:\n"
+                        f"    logpeek-{key.replace('_', '-')}-ratelimit:\n      rateLimit:\n        average: 2\n"
+                        "        burst: 10\n        sourceCriterion:\n          requestHeaderName: User-Agent",
+             "à attacher au router du vhost"),
+    ]
+    return {"id": f"limit-ua-{key}", "level": "ralentir", "title": f"Ralentir {fam} social (Nginx 429)",
+            "tabs": tabs,
+            "test": f"for i in $(seq 30); do curl -s -o /dev/null -w '%{{http_code}} ' -A {shlex.quote(agents[0])} "
+                    f"{shlex.quote('https://' + host + '/')}; done; echo   # des 429 attendus",
+            "rollback": f"retirer map, limit_req_zone et limit_req, puis : {RELOAD}", "reload": RELOAD,
+            "warning": f"{agents[0]} ignore robots.txt (aperçus de liens) : bloquer casse les aperçus "
+                       "Facebook / Instagram / WhatsApp. Blocage 444 seulement après confirmation explicite."}
+
+
+def _ip_block(nets: list, logs: str) -> dict:
+    cidrs = [str(n.network_address) if n.num_addresses == 1 else str(n) for n in nets][:20]
+    v4 = [c for c in cidrs if ":" not in c]
+    v6 = [c for c in cidrs if ":" in c]
+    nft = ["nft add table inet logpeek",
+           "nft add chain inet logpeek input '{ type filter hook input priority -10; }'"]
+    if v4:
+        nft += ["nft add set inet logpeek block4 '{ type ipv4_addr; flags interval, timeout; }'",
+                "nft add rule inet logpeek input ip saddr @block4 drop",
+                f"nft add element inet logpeek block4 '{{ {', '.join(c + ' timeout 1h' for c in v4)} }}'"]
+    if v6:
+        nft += ["nft add set inet logpeek block6 '{ type ipv6_addr; flags interval, timeout; }'",
+                "nft add rule inet logpeek input ip6 saddr @block6 drop",
+                f"nft add element inet logpeek block6 '{{ {', '.join(c + ' timeout 1h' for c in v6)} }}'"]
+    first = cidrs[0]
+    tabs = [
+        _tab("Vérifier", _zgrep([str(nets[0].network_address) + " "] if nets[0].num_addresses == 1 else [], logs,
+                                "wc -l") if nets[0].num_addresses == 1 else
+             f"zcat -f {logs} | awk '{{print $1}}' | sort | uniq -c | sort -rn | head -20",
+             "IP observées dans les logs filtrés"),
+        _tab("Nginx", "\n".join(f"deny {c};" for c in cidrs), "bloc server {} ou http {}"),
+        _tab("Apache", "<RequireAll>\n    Require all granted\n" + "".join(f"    Require not ip {c}\n" for c in cidrs)
+             + "</RequireAll>"),
+        _tab("Caddy", f"@logpeek_ip remote_ip {' '.join(cidrs)}\nabort @logpeek_ip"),
+        _tab("Traefik", "http:\n  routers:\n    logpeek-block-ip:\n"
+                        f"      rule: \"{' || '.join(f'ClientIP(`{c}`)' for c in cidrs)}\"\n"
+                        "      priority: 10000\n      service: noop@internal"),
+        _tab("nft", "\n".join(nft), "expire seul après 1 h · retour : nft delete table inet logpeek"),
+    ]
+    return {"id": "block-ip", "level": "bloquer", "title": f"Bloquer {first}" + (f" (+{len(cidrs) - 1})" if len(cidrs) > 1 else ""),
+            "tabs": tabs, "test": f"zcat -f {logs} | grep -c -F -- {shlex.quote(str(nets[0].network_address))}",
+            "rollback": f"retirer les deny puis : {RELOAD} · nft delete table inet logpeek", "reload": RELOAD,
+            "warning": "IP derrière un CDN ou un proxy : vérifier que c'est bien l'IP client"}
+
+
+def _uri_limit(uri: str, logs: str) -> dict | None:
+    path = uri.split("?", 1)[0].split("{", 1)[0]
+    if path.startswith(ACME) or not _SAFE_PATH.match(path):
+        return None
+    tabs = [_tab("Vérifier", _zgrep([path], logs, "awk '{print $1}' | sort | uniq -c | sort -rn | head"),
+                 "qui appelle cette URI")]
+    if re.search(r"xmlrpc\.php$", path):
+        nginx = "location = /xmlrpc.php { return 403; }"
+        title = "Fermer xmlrpc.php (403)"
+        level = "bloquer"
+    else:
+        nginx = ("# bloc http {}\nlimit_req_zone $binary_remote_addr zone=logpeek_uri:10m rate=5r/s;\n"
+                 f"# bloc server {{}} : dans la location existante qui sert {path}\n"
+                 "limit_req zone=logpeek_uri burst=20 nodelay;\nlimit_req_status 429;")
+        title = f"Ralentir {path} par IP (429)"
+        level = "ralentir"
+    tabs += [_tab("Nginx", nginx),
+             _tab("Apache", f"<Location \"{path}\">\n    # mod_qos / mod_evasive requis pour limiter le débit\n"
+                            "    Require all granted\n</Location>"),
+             _tab("Caddy", f"# limitation : module caddy-ratelimit\n@logpeek_uri path {path}*"),
+             _tab("Traefik", "http:\n  middlewares:\n    logpeek-uri-ratelimit:\n      rateLimit:\n"
+                             "        average: 5\n        burst: 20")]
+    return {"id": "limit-uri", "level": level, "title": title, "tabs": tabs,
+            "test": f"tail -f /var/log/nginx/access.log | grep -F -- {shlex.quote(path)} | grep -E '\" (429|403) '",
+            "rollback": f"retirer limit_req / location puis : {RELOAD}", "reload": RELOAD, "warning": ""}
+
+
+def _observe(query: dict, logs: str, fmt: str, title: str, extra: str = "") -> dict:
+    tabs = [_tab("Vérifier", verify_command(query, logs, fmt), "compte des lignes du filtre actif"),
+            _tab("Échantillon", verify_command(query, logs, fmt, tail="head -n 10"), "10 lignes brutes")]
+    if extra:
+        tabs.append(_tab("Hors logs", extra))
+    return {"id": "observe", "level": "observer", "title": title, "tabs": tabs,
+            "test": verify_command(query, logs, fmt), "rollback": "—", "reload": "", "warning": ""}
+
+
+CHECKLIST = ("systemctl status 'php*-fpm' nginx --no-pager\njournalctl -u nginx --since '-30 min' --no-pager | tail -50\n"
+             "df -h\ndmesg | grep -i oom | tail")
+
+
+def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None = None, fmt: str = "combined") -> list:
+    """Actions classées (la première est l'action principale, touche ``c``)."""
+    logs = logs_hint or "/var/log/nginx/access.log*"
+    inc = query.get("inc") or {}
+    tax = taxonomy()
+    vhost = (inc.get("vhost") or [None])[0]
+    bot_rows = (facets.get("bot") or {}).get("rows") or []
+    ip_rows = (facets.get("ip") or {}).get("rows") or []
+    out: list = []
+
+    # cible = agents du filtre actif, sinon ceux du verdict
+    agents = list(inc.get("agent") or [])
+    if not agents and inc.get("fam"):
+        agents = [r["v"] for r in bot_rows if r["fam"] in inc["fam"]][:6]
+    if not agents and inc.get("cls"):
+        agents = [r["v"] for r in bot_rows if r["cls"] in inc["cls"]][:6]
+    if not agents and not inc and verdict.get("isolate") and verdict["isolate"].get("agent"):
+        agents = [verdict["isolate"]["agent"]]
+
+    if agents:
+        metas = {a: tax.meta(a) for a in agents}
+        rows = {r["v"]: r for r in bot_rows}
+        cls_of = {a: metas[a].get("cls") or (rows.get(a) or {}).get("cls") for a in agents}
+        protected = [a for a in agents if metas[a].get("no_ua_block") or cls_of[a] == "bot-monitor"]
+        social = [a for a in agents if cls_of[a] == "bot-social" and a not in protected]
+        blockable = [a for a in agents if a not in protected and a not in social
+                     and cls_of[a] not in ("human", "human-suspicious", None, "unknown")]
+        if social:
+            fam = metas[social[0]].get("fam") or "social"
+            same = [a for a, m in tax.agents.items() if m["fam"] == fam and m["cls"] == "bot-social"]
+            out.append(_ua_limit(sorted(set(social) | set(same), key=lambda a: a not in social), fam, vhost, logs))
+        if blockable:
+            robots = all(metas[a].get("robots") in ("respected", None) for a in blockable)
+            out.append(_ua_block(blockable, vhost, logs, fmt, robots))
+        if protected:
+            top_ips = [r["v"] for r in ip_rows[:5] if _net(r["v"]) is not None]
+            rdns = "\n".join(f"host {shlex.quote(ip)}   # puis host <nom> doit redonner {ip}" for ip in top_ips) or \
+                "host <ip>"
+            act = _observe(query, logs, fmt, f"Vérifier {protected[0]} (rDNS) avant toute action", extra=rdns)
+            act["warning"] = (f"{protected[0]} : jamais de blocage par UA (SEO / supervision). Si le rDNS ne confirme "
+                              "pas, agir sur les IP observées.")
+            out.append(act)
+            if top_ips:
+                spoof = _ip_block([_net(ip) for ip in top_ips], logs)
+                spoof["title"] = "Si spoof confirmé : " + spoof["title"]
+                out.append(spoof)
+
+    nets = [_net(v) for v in inc.get("ip", [])]
+    nets = [n for n in nets if n is not None]
+    if nets:
+        out.insert(0, _ip_block(nets, logs))
+
+    uris = inc.get("uri") or ([verdict["isolate"]["uri"]] if verdict.get("isolate") and
+                              verdict["isolate"].get("uri") and not inc else [])
+    for uri in uris[:1]:
+        act = _uri_limit(uri, logs)
+        if act:
+            out.append(act)
+
+    status = inc.get("status") or []
+    if any(s.startswith("5") for s in status) and not agents and not nets:
+        out.insert(0, _observe(query, logs, fmt, "Vérifier les 5xx (backend)", extra=CHECKLIST))
+
+    if not out:
+        names = verdict.get("scenarios") or []
+        if names and names[0]["name"] == "scanner":
+            top = [_net(r["v"]) for r in ip_rows[:5]]
+            top = [n for n in top if n is not None]
+            if top:
+                out.append(_ip_block(top, logs))
+        out.append(_observe(query, logs, fmt, "Vérifier le filtre actif"))
+    else:
+        out.append(_observe(query, logs, fmt, "Vérifier le filtre actif"))
+    for i, act in enumerate(out):
+        act["primary"] = i == 0
+    return out

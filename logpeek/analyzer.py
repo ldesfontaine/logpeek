@@ -128,7 +128,7 @@ def commands_for(kind: str, value: str, tpl: dict, fmt: str) -> list[dict]:
             out += [{"label": tpl["ip_deny"]["label"], "cmd": tpl["ip_deny"]["cmd"].replace("{v}", ip)},
                     {"label": tpl["ip_opn"]["label"], "cmd": tpl["ip_opn"]["cmd"].replace("{v}", ip)}]
     elif kind == "req":
-        path = value.split(" ", 1)[-1].removesuffix("?…")
+        path = value.split(" ", 1)[-1].split("?", 1)[0]
         out = [_fill(tpl, "req_who", path)]
     elif kind in ("status", "conc"):
         code = value.split("/")[0]

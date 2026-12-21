@@ -80,7 +80,7 @@ class HtmlTests(unittest.TestCase):
         for c in colors:
             r, g, b = (int(c[i:i + 2], 16) for i in (0, 2, 4))
             self.assertFalse(g > r and g > b, f"couleur verte : #{c}")
-        for token in ("#18131f", "#201927", "#2a2132", "#69407b", "#b999c7", "#d96542", "#f05a5a", "#f5f1f4", "#aaa1ae"):
+        for token in ("#18131f", "#201927", "#2a2132", "#69407b", "#b999c7", "#d96542", "#f2555a", "#f5f1f4", "#aaa1ae"):
             self.assertIn(token, page)
         self.assertEqual(PALETTE["mauve-light"], "#b999c7")
 
@@ -99,7 +99,7 @@ class CliRenderTests(unittest.TestCase):
         self.assertIn("Brute-force probable", text)
         self.assertNotIn("\x1b", text)
         colored = render_cli(report, color=True)
-        self.assertIn("\x1b[1;38;2;240;90;90m", colored)
+        self.assertIn("\x1b[1;38;2;242;85;90m", colored)
         data = json.loads(render_json(report))
         self.assertNotIn("dims", data)
         self.assertEqual(data["peaks"][0]["findings"][0]["level"], "crit")

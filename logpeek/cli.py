@@ -13,12 +13,13 @@ from dataclasses import asdict
 
 from . import __version__
 from .analyzer import Aggregator, analyze
+from .facets import FacetStore, FacetsUnavailable
 from .parser import FormatError, compile_custom, parse_iso_time
 from .render_cli import render as render_cli
 from .render_cli import render_json, use_color
 from .render_html import render as render_html
 from .server import ReportServer
-from .sources import (DEFAULT_GLOB, GZ_RATIO, SSH_RATE, LoadOptions, SourceError, load_all, parse_source,
+from .sources import (DEFAULT_GLOB, GZ_RATIO, SSH_RATE, LoadOptions, SourceError, Tee, load_all, parse_source,
                       plan_sources, preflight, validate_glob)
 
 EXIT_CODES = {"ok": 0, "info": 0, "warn": 1, "crit": 2}
@@ -134,7 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--format-name", choices=("combined", "vhost_combined", "json"), help="forcer un format connu")
     p.add_argument("--glob", type=_glob, default=DEFAULT_GLOB, help=f"fichiers d'un dossier (défaut : {DEFAULT_GLOB})")
     p.add_argument("--factor", type=_factor, default=3.0, help="seuil de pic en × médiane (défaut : 3)")
-    p.add_argument("--export", metavar="FICHIER", help="écrit un rapport HTML autonome")
+    p.add_argument("--export", metavar="FICHIER", help="écrit un rapport HTML autonome (cube figé ≤ 2 Mo)")
+    p.add_argument("--export-mask-ip", action="store_true", help="export : IP tronquées en /24 (IPv4) et /48 (IPv6)")
+    p.add_argument("--no-facets", action="store_true",
+                   help="sans moteur de filtres SQLite (~/.cache/logpeek) : UI sur le rapport seul")
     out = p.add_mutually_exclusive_group()
     out.add_argument("--cli", action="store_true", help="sortie terminal")
     out.add_argument("--json", action="store_true", help="sortie JSON")
@@ -203,6 +207,11 @@ def _interactive(sources) -> bool:
 
 
 def run(args, gate: bool = True) -> dict:
+    return run_with_facets(args, gate, facets=False)[0]
+
+
+def run_with_facets(args, gate: bool = True, *, facets: bool = True):
+    """Lecture + rapport ; avec ``facets``, alimente aussi un ``FacetStore`` (en T). Retourne ``(report, store)``."""
     sources = [parse_source(s) for s in args.sources]
     if sum(s.kind == "stdin" for s in sources) > 1:
         raise SourceError("stdin (-) ne peut être donné qu'une fois")
@@ -211,10 +220,26 @@ def run(args, gate: bool = True) -> dict:
                           last=None if (args.all or args.since) else args.last, since=args.since,
                           ssh_rate=getattr(args, "rate_limit", SSH_RATE), max_lines=getattr(args, "max_lines", None))
     plans = plan_sources(sources, options)
-    if gate and not volume_gate(preflight(plans), args, interactive=_interactive(sources)):
+    pf = preflight(plans)
+    if gate and not volume_gate(pf, args, interactive=_interactive(sources)):
         raise VolumeRefused()
     agg = Aggregator(last=options.last, since=options.since)
-    _, reports = load_all(sources, options, agg, plans=plans)
+    store = None
+    if facets:
+        try:
+            store = FacetStore(last=options.last, since=options.since, estimated=pf["estimated"],
+                               generation=getattr(args, "_generation", 0))
+        except (FacetsUnavailable, OSError) as exc:
+            print(f"logpeek : filtres dynamiques désactivés ({exc if isinstance(exc, FacetsUnavailable) else 'cache illisible'}).",
+                  file=sys.stderr)
+    try:
+        _, reports = load_all(sources, options, Tee(agg, store), plans=plans)
+    except BaseException:
+        if store is not None:
+            store.close()
+        raise
+    if store is not None:
+        store.finish()
     if any(r.truncated for r in reports):
         print(f"logpeek : --max-lines {args.max_lines} atteint : analyse partielle.", file=sys.stderr)
     src_dicts = []
@@ -229,8 +254,15 @@ def run(args, gate: bool = True) -> dict:
     fmt = max(formats, key=formats.get) if formats else (args.format_name or "combined")
     tz = next((r.tz for r in reports if r.tz is not None), 0)
     window = {"last": options.last, "since": options.since, "all": bool(args.all)}
-    return analyze(agg, sources=src_dicts, window=window, factor=args.factor, fmt=fmt,
-                   logs_hint=_logs_hint(sources), tz=tz)
+    report = analyze(agg, sources=src_dicts, window=window, factor=args.factor, fmt=fmt,
+                     logs_hint=_logs_hint(sources), tz=tz)
+    if store is not None:
+        store.set_view(report)
+        store.logs_hint, store.fmt = report["logs_hint"], fmt
+        if report.get("empty"):
+            store.close()
+            store = None
+    return report, store
 
 
 def _exit_code(report: dict) -> int:
@@ -248,8 +280,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.port and not 1024 <= args.port <= 65535:
         print("logpeek : --port entre 1024 et 65535", file=sys.stderr)
         return EXIT_USAGE
+    serve = not (args.cli or args.json or args.export)
     try:
-        report = run(args)
+        report, store = run_with_facets(args, facets=(serve or bool(args.export)) and not args.no_facets)
     except (SourceError, FormatError) as exc:
         print(f"logpeek : {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -260,8 +293,17 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     if args.export:
         path = os.path.abspath(args.export)
+        cube = view = None
+        if store is not None:
+            store.build()
+            if store.status == "ready":
+                cube = store.export_cube(mask_ip=args.export_mask_ip)
+                view = store.query(default_query(report, store))
+            store.close()
+            store = None
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write(render_html(report, nonce=secrets.token_urlsafe(18), export=True))
+            fh.write(render_html(report, nonce=secrets.token_urlsafe(18), export=True, cube=cube, view=view,
+                                 mask_ip=args.export_mask_ip))
         print(f"Rapport : {path}", file=sys.stderr)
     if args.json:
         sys.stdout.write(render_json(report))
@@ -271,11 +313,17 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(render_cli(report, color=use_color(sys.stdout)))
         return _exit_code(report)
     if any(s == "-" for s in args.sources):
-        args.sources = [s for s in args.sources]  # stdin déjà consommé : pas de relecture possible
-        reload = None
+        reload = None  # stdin déjà consommé : pas de relecture possible
     else:
-        reload = lambda: run(args, gate=False)  # noqa: E731
-    server = ReportServer(report, reload, port=args.port)
+        def reload():
+            args._generation = getattr(args, "_generation", 0) + 1
+            fresh, fresh_store = run_with_facets(args, gate=False, facets=not args.no_facets)
+            if fresh_store is not None:
+                fresh_store.build()
+            return fresh, fresh_store
+    if store is not None:
+        store.build_async()
+    server = ReportServer(report, reload, port=args.port, store=store, mask_ip=args.export_mask_ip)
     print(f"logpeek : {server.url}  (Ctrl+C pour quitter)", file=sys.stderr)
     if not args.no_open:
         webbrowser.open(server.url)
@@ -285,4 +333,13 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        server.close_store()
     return _exit_code(report)
+
+
+def default_query(report: dict, store=None) -> dict:
+    """Vue d'accueil (D9) : le pire pic pré-sélectionné, sans autre filtre."""
+    from .facets import parse_query
+    peak = next((p for p in report.get("peaks", []) if p["id"] == (report.get("verdict") or {}).get("peak")), None)
+    qs = f"from={peak['start']}&to={peak['end']}" if peak else ""
+    return parse_query(qs)

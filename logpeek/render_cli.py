@@ -9,9 +9,9 @@ import time
 from .analyzer import fmt_factor, fmt_int, fmt_pct
 
 # Palette perso en couleurs 24 bits (aucun vert) ; désactivée hors TTY ou avec NO_COLOR.
-_RGB = {"ok": (185, 153, 199), "warn": (217, 101, 66), "crit": (240, 90, 90), "info": (170, 161, 174),
+_RGB = {"ok": (185, 153, 199), "warn": (217, 101, 66), "crit": (242, 85, 90), "info": (170, 161, 174),
         "muted": (170, 161, 174), "text": (245, 241, 244)}
-_ICON = {"ok": "●", "warn": "▲", "crit": "■", "info": "·"}
+_ICON = {"ok": "●", "warn": "▲", "crit": "✕", "info": "◆"}
 _BARS = " ▁▂▃▄▅▆▇█"
 
 
@@ -53,7 +53,7 @@ def render(report: dict, color: bool = False) -> str:
     out.append(p("logpeek", "ok", True) + "  " + p(" · ".join(head), "muted"))
     for src in report.get("sources", []):
         if src.get("error"):
-            out.append(p(f"  ■ {src['node']} : {src['error']}", "crit"))
+            out.append(p(f"  ✕ {src['node']} : {src['error']}", "crit"))
     verdict = report["verdict"]
     out.append(p(f"{_ICON[verdict['level']]} {' + '.join(verdict['badges'])}", verdict["level"], True)
                + "  " + verdict["line"])

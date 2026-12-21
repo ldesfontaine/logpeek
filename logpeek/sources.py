@@ -11,8 +11,8 @@ Protection du serveur distant :
   TCP/SSH ralentit ``cat`` sans rien installer sur le serveur ;
 - les fichiers d'un même hôte sont lus l'un après l'autre (jamais deux ``cat`` simultanés).
 
-Mémoire : les lignes sont parsées puis transmises par lots à un collecteur (``Aggregator``) ;
-aucun enregistrement n'est conservé ici.
+Mémoire : les lignes sont parsées puis transmises par lots à un collecteur (``Aggregator``, ou ``Tee`` vers
+``Aggregator`` + ``FacetStore``) ; aucun enregistrement n'est conservé ici.
 
 Anti-injection :
 - hôte, utilisateur, port, chemin et motif validés par listes blanches strictes ;
@@ -431,6 +431,17 @@ def iter_lines(stream, limit: int = MAX_LINE):
             yield None
             continue
         yield line.decode("utf-8", "replace").rstrip("\r\n")
+
+
+class Tee:
+    """Collecteur en T : chaque lot part vers tous les collecteurs (ex. ``Aggregator`` puis ``FacetStore``)."""
+
+    def __init__(self, *sinks):
+        self.sinks = [s for s in sinks if s is not None]
+
+    def add_many(self, records, tz=None) -> None:
+        for sink in self.sinks:
+            sink.add_many(records, tz)
 
 
 class RecordList(list):

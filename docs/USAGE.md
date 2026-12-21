@@ -26,6 +26,8 @@ fenêtre.
 | `--glob '*access*.log*'` | fichiers retenus dans un dossier |
 | `--factor 3` | seuil de pic en × médiane |
 | `--cli` · `--json` · `--export F` · `--no-open` · `--port N` | sorties |
+| `--export-mask-ip` | export : IP tronquées en /24 (IPv4) et /48 (IPv6) |
+| `--no-facets` | sans moteur de filtres SQLite : UI sur le rapport seul (vhost et classes de codes) |
 | `--warn-mb 200` | pre-flight : avertit et demande `o/N` au-delà de 200 Mo sur disque ou 1,5 Go décompressés estimés |
 | `--max-bytes 10G` | plafond dur (estimé décompressé) quand logpeek tourne sans terminal et sans `--yes` |
 | `--max-lines N` | arrête la lecture après N lignes au total (analyse partielle, signalée sur stderr) |
@@ -48,16 +50,119 @@ quels (`BatchMode=yes` : clé ou agent requis).
 
 Sans vhost dans la ligne, il est déduit du nom de fichier (`boutique.example.com.access.log`).
 
-## Dans la page
+## Dans la page : 2 secondes, 3 clics
 
-- **Verdict** sur une ligne, chiffres clés, **timeline** (zones orange = pics, pointillé = seuil).
-- Clic sur un pic ou une barre, ou glisser pour sélectionner une période : tout se met à jour sur place.
-- À gauche, **ce qui a changé** vs la période précédente (4 × la durée, 30 min min., hors pics) :
-  `203.0.113.66 · 73 % du pic · 0 % avant`, `blog.example.com · +495 req/min`,
-  `502/504 · 100 % sur api.example.com`. Filtres vhost / classe de code pour la timeline.
-- À droite, Top IPs / URLs / vhosts / codes de la fenêtre ; clic sur une IP ou un vhost pour son profil.
-  Chaque fiche a un `Comment vérifier ▸` replié : `zcat | awk` de contrôle, `deny <ip>;` Nginx,
-  ajout à un alias OPNsense (`pfctl -t logpeek_block -T add <ip>`).
+Écran d'accueil (tient en 1366×768 sans scroll) :
+
+```
+✕ CAUSE crawl Meta · meta-externalagent ×14 · 61 % → EFFETS 5xx 23 % · 4/23 vhosts     [Isoler ↵] [Mitiger c]
+  ◆ UA déclaré · non vérifié (RDNS/ASN) · 61 % du trafic de la fenêtre
+Filtrer… (/)  [⏱ 14:02–14:22 ×] [+ vhost: shop.example.com ×] [− classe: bot-search ×]       Effacer ⇧Esc
+VOLUME · valeur · % du total · ×baseline   DÉBIT   ERREURS   ORIGINES
+TIMELINE [Pic 1][● Pic 2][Tout]   silhouette fantôme = total, devant = trafic filtré (2xx 3xx 4xx 5xx)
+VHOSTS · BOTS & UA (classe › famille › agent) · CODES HTTP · URI (motifs) · IP [IP | /24·/64 | /16·/48]
+ACTION : [Copier c] Bloquer meta-externalagent (Nginx 444) · ▾ détails      zgrep Ctrl+⇧L    Actions Ctrl+K
+```
+
+- **Verdict** `CAUSE → EFFETS` calculé contre une baseline explicite (« ×14 vs 40 min avant » : même durée juste
+  avant la sélection, hors pics ; à défaut la médiane de la fenêtre). Le pire pic est pré-sélectionné (chip `⏱`).
+  Scénarios : crawl storm, flood L7 (mono-source, brute-force `POST wp-login|xmlrpc`), panne backend, scanner
+  (un **200 sur `/.env`, `/.git`…** passe en tête, `✕`), boucle de redirections.
+- **Chips** : `+` inclure (fond mauve), `−` exclure (bordure orange pointillée), `⏱` période. Plusieurs valeurs d'une
+  même dimension : **OU** ; dimensions différentes : **ET** ; exclusions : **ET NON**. Clic sur `+`/`−` : inverser ;
+  `×` : retirer. Résultat vide : le dernier chip est désigné, `Esc` le retire. L'état vit dans le fragment d'URL
+  (lien partageable).
+- **4 KPI** recalculés à chaque filtre : valeur · % du total de la même fenêtre · ×baseline du même filtre. Clic sur
+  `5xx` → `+ code: 5xx` ; clic sur Origines → bots seuls, `Alt+clic` → humains seuls. Bande passante et latence ne
+  sont pas dans le format de log actuel : affichées « non loggé », jamais 0.
+- **Timeline** : glisser = plage, clic sur un pic = pic entier, double-clic = tout. Ligne de lecture fixe dessous.
+- **Facettes** : chaque facette est calculée avec tous les filtres **sauf le sien**. Tri par ×baseline (ce qui a
+  changé d'abord), 5 lignes puis `+ N autres`. Clic = inclure ; bouton `−` (au survol ou au focus) ou `Alt+clic` =
+  exclure. Codes : 3xx en gris (`--muted`), 4xx orange, 5xx rouge `--crit`, forme en plus de la couleur.
+- **Action** : la mitigation suit le filtre actif ; `▾ détails` ouvre les onglets, la commande de test et le
+  retour arrière.
+
+### Clavier (AZERTY sans Vim, souris équivalente)
+
+| Intention | Clavier | Souris |
+| --- | --- | --- |
+| Rechercher / ajouter un filtre (toutes dimensions) | `/` | clic sur la barre |
+| Inclure la ligne focalisée · sinon isoler le verdict | `↵` | clic |
+| Exclure | `-` ou `Alt+↵` | bouton `−`, `Alt+clic` |
+| Se déplacer | `↑↓` dans une facette, `←→` entre facettes, `Tab` | — |
+| Inverser le chip focalisé | `i` | clic sur `+`/`−` |
+| Reculer d'une couche | `Esc` : panneau → vider la recherche → quitter la recherche → dernier chip | `×` |
+| Tout effacer · annuler | `⇧Esc` (`⌘Esc` macOS) · `Ctrl+Z` (`⌘Z`) | Effacer |
+| Pic N · tout | `1`–`9` · `0` (touches physiques : pas de `⇧` en AZERTY) | pilules `Pic N` |
+| Copier la mitigation · `zgrep` · résumé Markdown | `c` · `Ctrl+⇧L` · `Ctrl+⇧M` | Copier |
+| Relire les logs · commande d'échantillon (10 lignes) | `r` · `l` | ↻ |
+| Toutes les actions et l'aide | `Ctrl+K` (`⌘K`) | Actions |
+
+Les touches seules sont inactives pendant la saisie. Aucune navigation `hjkl`, pas de `?`, pas d'`AltGr`.
+
+## Filtres dynamiques (moteur `FacetStore`)
+
+En UI locale (et pour `--export`), chaque lot de lignes part en T vers l'agrégateur du rapport et vers une base
+SQLite **sur disque** : faits au grain minute, dictionnaire des valeurs (id = hash 63 bits), rollups au grain des
+barres d'affichage (`r`), à l'heure par IP (`rip`) et par URI (`ruri`), index composites. Un seul thread écrit, la
+file est bornée (contre-pression).
+
+- **Emplacement** : `${XDG_CACHE_HOME:-~/.cache}/logpeek/run-<pid>-<hex>/` (0700, base 0600). **Jamais `/tmp`**
+  (tmpfs = RAM) : un `XDG_CACHE_HOME` sous `/tmp`, `/dev/shm` ou `/run` est ignoré ; `SQLITE_TMPDIR` pointe sur ce
+  répertoire. Supprimé à la sortie (`Ctrl+C`, `SIGTERM`, `SIGHUP`) ; les répertoires laissés par un `kill -9` sont
+  balayés au lancement suivant.
+- **Disque** : refus (l'UI reste sur le rapport) si l'espace libre est inférieur à 2 × l'estimation
+  (1,6 × le volume décompressé) ; base plafonnée à 4 Go, au-delà la vue est marquée tronquée.
+- **Pendant la construction** (index, rollups : quelques secondes), l'UI affiche le rapport et bascule seule.
+- **API locale** `GET /api/query?vhost=…&cls=bot-ai&no_cls=bot-search&status=5xx&ip=203.0.113.0/24&uri=…&from=…&to=…&q=…`
+  (préfixe `no_` = exclure ; valeurs multiples = OU) et `GET /api/values?facet=vhost&prefix=sh` (autocomplétion).
+  Budget de 1,5 s par requête (au-delà : réponse partielle, « affinez »), cache des 64 dernières vues.
+- Classification spéciale : un UA « navigateur » identique vu depuis plus de 500 IP **dans une même minute** passe en
+  `human-suspicious` (sur toute la fenêtre, une version courante de Chrome dépasserait ce seuil).
+
+Mesures (`python3 tests/fixtures/bench_facets.py`, 1 M lignes sur 24 h, ~65 k IP, 20 vhosts, VM 4 vCPU chargée) :
+processus entier ≈ 135 Mo au pic (dont ≈ 25 Mo pour le rapport), base ≈ 320 Mo sur disque, ingestion ≈ 22 s et
+construction ≈ 17 s (les deux en parallèle de l'UI) ; une vue complète `/api/query` (≈ 15 requêtes SQL) prend
+50 à 170 ms dès qu'une plage, un vhost ou un code est filtré, p50 250 ms et p95 600 ms toutes vues confondues (vues
+sur 24 h sans plage comprises). La vue d'accueil et la fenêtre entière sont pré-calculées à la fin de la construction.
+Cas adversarial (`--adversarial`, ~700 k IPv6 distinctes) : les rollups IP sont abandonnés et les vues les plus
+larges atteignent le budget de 1,5 s (réponse partielle, « affinez »).
+
+## Bots : taxonomie et vérité
+
+Classification par **User-Agent déclaré** (`logpeek/data/ua-taxonomy.json`, versionné et daté ; surcharge locale
+`${XDG_CONFIG_HOME:-~/.config}/logpeek/ua-taxonomy.json`, évaluée en premier), en 14 classes : `empty` · `scanner` ·
+`bot-ai` · `bot-social` · `bot-search` · `bot-seo` · `bot-monitor` · `bot-feed` · `script` · `script-headless` ·
+`bot-unknown` · `human` · `human-suspicious` · `unknown`, affichées `classe › famille › agent`.
+
+- Meta : une famille, deux classes. `meta-externalagent` (`bot-ai`, respecte `robots.txt`) → bloqué en 444 ;
+  `facebookexternalhit`, `facebookcatalog`, `Facebot` (`bot-social`, ignorent `robots.txt` : aperçus de liens) →
+  **ralentis** (`limit_req` 429), jamais bloqués par défaut.
+- Aucun ASN ni plage IP n'est embarqué : chaque famille porte le badge **« UA déclaré · non vérifié (RDNS/ASN) »**.
+  Googlebot, bingbot, Applebot et la supervision ne reçoivent jamais de blocage par UA : l'action proposée est un
+  contrôle rDNS, puis un blocage des IP observées si le spoof est confirmé.
+
+## URI normalisées
+
+Au parsing : paramètres de tracking retirés (`fbclid`, `gclid`, `utm_*`, `msclkid`, `_ga`, `igshid`, `srsltid`…),
+clés de query conservées et triées, valeurs masquées (`/shop/?filter_color=red&fbclid=…` → `/shop/?filter_color=*`),
+segments variables remplacés par `{n}`, `{uuid}`, `{hex}`. La valeur brute n'est jamais stockée ; seule une empreinte
+sert à compter les variantes d'un motif.
+
+## Mitigations
+
+Générées depuis le filtre actif, en trois niveaux (observer → ralentir → bloquer), avec commande de test, retour
+arrière et `nginx -t && systemctl reload nginx` : onglets Vérifier (`zgrep`), Nginx (`map` → 444, `limit_req` → 429,
+`deny`), `robots.txt` (« effet en heures, ne stoppe pas l'incident »), Apache, Caddy, Traefik, fail2ban, nft (set
+avec expiration d'1 h). Valeurs neutralisées : motif d'UA réduit à `[A-Za-z0-9_-]` (autres caractères → `.`),
+arguments shell via `shlex.quote`, IP/CIDR validés. Jamais de règle sur `/.well-known/acme-challenge/`, jamais d'ASN.
+
+## Export
+
+`--export rapport.html` (ou le bouton Exporter, qui reprend les filtres affichés) : fichier autonome avec la vue
+figée et un **cube `[barre, vhost, classe, famille, classe HTTP, n]` ≤ 2 Mo**, filtré dans le navigateur
+(vhost, classe, famille, classe de code, période) ; les tops IP/URI sont un instantané de la vue exportée. Aucune
+ligne brute, aucune requête réseau (`connect-src 'none'`). `--export-mask-ip` tronque les IP.
 
 ## Garde-fous : RAM du poste
 
@@ -107,6 +212,11 @@ logpeek ne doit jamais charger un serveur de production, ni en CPU, ni en I/O di
   les commandes proposées, règle de blocage seulement pour une IP valide.
 - UI locale : `127.0.0.1` seulement, `Host` vérifié (anti DNS-rebinding), relecture en `POST` avec cookie
   `SameSite=Strict`, jeton CSRF HMAC et contrôle d'`Origin`.
+- `GET /api/query` / `/api/values` : cookie de session `SameSite=Strict` exigé, `Sec-Fetch-Site` ∈ {same-origin,
+  none}, en-tête `X-Logpeek: 1` obligatoire (une page tierce ne peut pas le poser sans préflight CORS ; aucun en-tête
+  CORS n'est servi) ; query string ≤ 4 Ko (413), paramètres validés par liste blanche (400). Côté SQLite : valeurs
+  toujours en paramètres `?`, noms de colonnes codés en dur, connexion de lecture `mode=ro` + `query_only` +
+  `set_authorizer` (lecture et fonctions d'agrégat seulement : ni écriture, ni `ATTACH`, ni `load_extension`).
 - Export : aucun chemin local ni utilisateur SSH, aucune ressource externe.
 
 ## Installation, désinstallation
@@ -122,7 +232,11 @@ python3 -m unittest discover -s tests
 python3 tests/fixtures/gen_demo.py /tmp/demo && ./bin/logpeek /tmp/demo/web1 /tmp/demo/web2 /tmp/demo/web3
 ```
 
-La suite comprend un test d'intégration avec un vrai OpenSSH (`sshd` éphémère sur 127.0.0.1, ignoré s'il est absent)
-et un test de charge mémoire (250 000 lignes sous `tracemalloc`). La fixture simule 3 nœuds, 8 vhosts et trois
+La suite comprend un test d'intégration avec un vrai OpenSSH (`sshd` éphémère sur 127.0.0.1, ignoré s'il est absent),
+un test de charge mémoire (250 000 lignes sous `tracemalloc`), les filtres croisés comparés à une évaluation de
+référence en Python pur (avec et sans rollups), la sécurité de l'API (Host, cookie, `Sec-Fetch-Site`, `X-Logpeek`,
+fuzz sans erreur 500), le cycle de vie de la base (`~/.cache`, `SIGTERM`, `kill -9`), le verrou `set_authorizer`, la
+taxonomie (60 UA), les mitigations (UA hostiles, moteurs de recherche jamais bloqués) et l'UI (zéro vert, zéro Vim).
+`python3 tests/fixtures/bench_facets.py [lignes]` mesure le moteur de filtres. La fixture simule 3 nœuds, 8 vhosts et trois
 incidents (scan, crawler, brute-force `wp-login` + panne d'amont en 502/504), avec uniquement des adresses et
 domaines réservés à la documentation.

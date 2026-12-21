@@ -7,12 +7,17 @@ Défenses :
   (HMAC-SHA256, comparaison à temps constant) + contrôle d'``Origin`` + corps borné ;
 - CSP à nonce renouvelé à chaque page, ``frame-ancestors 'none'``, ``nosniff``, ``no-store`` ;
 - ``/export`` sert la version expurgée (aucune donnée du poste) avec une CSP ``sandbox``.
+- ``GET /api/query`` et ``/api/values`` (lecture seule, idempotents, décision D2) : ``Host`` contrôlé, cookie de
+  session ``SameSite=Strict`` exigé, ``Sec-Fetch-Site`` ∈ {same-origin, none} et en-tête ``X-Logpeek: 1``
+  obligatoire (impossible à poser depuis une page tierce sans préflight CORS, et aucun en-tête CORS n'est servi) ;
+  query string ≤ 4 Ko (413), paramètres validés (400), base en construction (503 + progression).
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 import threading
 import time
@@ -22,6 +27,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+from .facets import MAX_QS, QueryError, cube_from_report, parse_query
 from .render_html import csp, render
 
 MAX_FORM_BYTES = 2048
@@ -48,11 +54,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _get(self, with_body: bool) -> None:
         if not self._host_ok(with_body):
             return
-        path = self.path.split("?", 1)[0]
+        path, _, qs = self.path.partition("?")
         if path == "/":
             self._page(with_body)
         elif path == "/export":
-            self._export(with_body)
+            self._export(with_body, qs)
+        elif path in ("/api/query", "/api/values"):
+            self._api(path, qs, with_body)
         else:
             self._plain(404, "Introuvable", with_body)
 
@@ -111,15 +119,80 @@ class _Handler(BaseHTTPRequestHandler):
         if new_cookie:
             session = self.server.new_session()
         nonce = secrets.token_urlsafe(18)
-        body = render(self.server.report, nonce=nonce, toolbar={"csrf": self.server.csrf_token(session)}).encode()
+        store = self.server.store
+        live = store is not None
+        body = render(self.server.report, nonce=nonce, toolbar={"csrf": self.server.csrf_token(session), "live": live},
+                      cube=cube_from_report(self.server.report)).encode()
         self.send_response(200)
         if new_cookie:
             self.send_header("Set-Cookie", f"{self.server.cookie_name}={session}; Path=/; HttpOnly; SameSite=Strict")
-        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True))
+        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=live))
 
-    def _export(self, with_body: bool) -> None:
+    def _api_allowed(self) -> str | None:
+        """Motif de refus (403) d'un appel d'API, ou ``None``."""
+        if self._session() is None:
+            return "session absente"
+        site = self.headers.get("Sec-Fetch-Site")
+        if site is not None and site.strip().lower() not in ("same-origin", "none"):
+            return "requête inter-sites refusée"
+        if (self.headers.get("X-Logpeek") or "").strip() != "1":
+            return "en-tête X-Logpeek requis"
+        return None
+
+    def _api(self, path: str, qs: str, with_body: bool) -> None:
+        refused = self._api_allowed()
+        if refused:
+            self._json(403, {"error": refused}, with_body)
+            return
+        if len(qs) > MAX_QS:
+            self._json(413, {"error": "requête trop longue"}, with_body)
+            return
+        store = self.server.store
+        if store is None:
+            self._json(503, {"error": "filtres dynamiques désactivés", "disabled": True}, with_body)
+            return
+        if store.status != "ready":
+            failed = store.status in ("failed", "closed")
+            self._json(503, {"error": store.error or "base en construction", "failed": failed,
+                             "progress": dict(store.progress)}, with_body)
+            return
+        try:
+            if path == "/api/values":
+                fields = dict(parse_qs(qs, max_num_fields=4))
+                if set(fields) - {"facet", "prefix"}:
+                    raise QueryError(400, "paramètre inconnu")
+                values = store.values((fields.get("facet") or [""])[0], (fields.get("prefix") or [""])[0])
+                self._json(200, {"values": values}, with_body)
+                return
+            query = parse_query(qs, families=store.families)
+            self._json(200, store.query(query), with_body)
+        except QueryError as exc:
+            self._json(exc.status, {"error": str(exc)}, with_body)
+        except ValueError:
+            self._json(400, {"error": "requête invalide"}, with_body)
+        except Exception:  # noqa: BLE001 (jamais de trace ni de chemin local dans la réponse)
+            self._json(500, {"error": "erreur interne"}, with_body)
+
+    def _json(self, status: int, data: dict, with_body: bool) -> None:
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        self.send_response(status)
+        self._finish(body, "application/json; charset=utf-8", with_body, "default-src 'none'")
+
+    def _export(self, with_body: bool, qs: str = "") -> None:
         nonce = secrets.token_urlsafe(18)
-        body = render(self.server.report, nonce=nonce, export=True).encode()
+        store = self.server.store
+        cube = view = None
+        if store is not None and store.status == "ready":
+            try:
+                query = parse_query(qs, families=store.families)
+                view = store.query(query)
+            except QueryError:
+                view = None
+            cube = store.export_cube(mask_ip=self.server.mask_ip)
+        if not cube:
+            cube = cube_from_report(self.server.report)
+        body = render(self.server.report, nonce=nonce, export=True, cube=cube, view=view,
+                      mask_ip=self.server.mask_ip).encode()
         stamp = time.strftime("%Y%m%d-%H%M", time.gmtime())
         self.send_response(200)
         self.send_header("Content-Disposition", f'attachment; filename="logpeek-{stamp}.html"')
@@ -151,9 +224,12 @@ class _Handler(BaseHTTPRequestHandler):
 class ReportServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, report: dict, reload: Callable[[], dict] | None = None, port: int = 0):
+    def __init__(self, report: dict, reload: Callable[[], dict] | None = None, port: int = 0, *, store=None,
+                 mask_ip: bool = False):
         super().__init__(("127.0.0.1", port), _Handler)
         self.report = report
+        self.store = store
+        self.mask_ip = mask_ip
         self._reload = reload
         self._secret = secrets.token_bytes(32)
         self._sessions: OrderedDict[str, None] = OrderedDict()
@@ -198,4 +274,17 @@ class ReportServer(ThreadingHTTPServer):
         if self._reload is None:
             return
         with self._reload_lock:  # une relecture à la fois
-            self.report = self._reload()
+            result = self._reload()
+            if isinstance(result, tuple):
+                report, store = result
+                old, self.store = self.store, store  # bascule du pointeur, puis suppression de l'ancienne base
+                self.report = report
+                if old is not None and old is not store:
+                    old.close()
+            else:
+                self.report = result
+
+    def close_store(self) -> None:
+        if self.store is not None:
+            self.store.close()
+            self.store = None

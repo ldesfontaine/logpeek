@@ -1,39 +1,49 @@
-"""Rendu HTML autonome : UI locale et rapport exporté (même moteur, aucune ressource externe).
+"""Rendu HTML autonome : UI locale « zéro friction » et rapport exporté (même moteur JS, aucune ressource externe).
 
-Mise en page : verdict sur une ligne, chiffres clés, timeline SVG interactive (clic sur une barre
-ou un pic, glisser pour sélectionner), puis 2 colonnes dès 700 px : à gauche « Ce qui a changé »
-et les filtres, à droite (sticky) les fiches de la fenêtre ou le profil d'une IP / d'un vhost.
-Aucun saut de scroll : tout se met à jour sur place.
+Écran « 2 secondes » (1366×768, sans scroll) : verdict ``CAUSE → EFFETS`` + barre sticky de filtres en chips
+``+`` / ``−`` + 4 KPI (valeur · % du global · ×baseline) + timeline à silhouette fantôme (total en fond, trafic
+filtré devant) + 5 facettes cliquables (Vhosts, Bots & UA, Codes, URI, IP / réseaux) + barre d'action unique.
+
+Parcours « 3 clics » : clic = inclure ``+`` ; bouton ``−`` ou ``Alt+clic`` = exclure ; touche ``c`` = copier la
+mitigation adaptée au filtre actif. Clavier AZERTY sans Vim (Item 32) : ``/`` recherche, ``Esc`` par couches,
+flèches, ``1``–``9`` via ``event.code``, ``Mod+K`` aide et actions ; aucune touche ``hjkl`` de navigation.
+
+Sources de données : en UI locale, ``GET /api/query`` (``FacetStore`` SQLite) ; en attendant la base, ou en export,
+un cube figé ``[barre, vhost, classe, famille, classe HTTP, n]`` filtré côté navigateur.
 
 Sécurité (les logs sont des données hostiles : User-Agent et URL contrôlés par n'importe qui) :
 - côté Python, toute valeur passe par ``_e`` (``html.escape``, guillemets compris) ;
 - les données sont embarquées en JSON inerte (``<``, ``>``, ``&``, U+2028/9 échappés) ;
 - côté JS, construction DOM uniquement (``textContent`` / ``createElement``), jamais ``innerHTML`` ;
-- CSP ``default-src 'none'`` + style et script à nonce, aucun ``style=`` inline ;
-- en export : aucun chemin local, aucun utilisateur SSH, aucune requête possible vers l'extérieur.
+- CSP ``default-src 'none'`` + style et script à nonce, aucun ``style=`` inline ; ``connect-src`` limité à
+  l'UI locale (``'none'`` en export) ;
+- en export : aucun chemin local, aucun utilisateur SSH, aucune ligne brute, aucune requête vers l'extérieur.
 """
 
 from __future__ import annotations
 
 import copy
 import html
+import ipaddress
 import json
 import time
 
-from .analyzer import fmt_factor, fmt_int, fmt_pct
+from .classify import CLASSES, NON_HUMAN, UNVERIFIED
 
 PALETTE = {"ink": "#18131f", "ink-raised": "#201927", "ink-high": "#2a2132", "mauve": "#69407b",
-           "mauve-light": "#b999c7", "orange": "#d96542", "orange-hover": "#ed7752", "red": "#f05a5a",
+           "mauve-light": "#b999c7", "orange": "#d96542", "orange-hover": "#ed7752", "crit": "#f2555a",
            "text": "#f5f1f4", "text-soft": "#ded6e0", "muted": "#aaa1ae"}
+GLYPHS = {"ok": "●", "info": "◆", "warn": "▲", "crit": "✕"}
 
 
 def _e(value: object) -> str:
     return html.escape("—" if value is None else str(value), quote=True)
 
 
-def csp(nonce: str, *, forms: bool = False) -> str:
-    """CSP stricte ; ``forms`` n'autorise l'envoi de formulaires que vers l'UI locale elle-même."""
+def csp(nonce: str, *, forms: bool = False, connect: bool = False) -> str:
+    """CSP stricte ; ``forms`` / ``connect`` n'autorisent formulaires et ``fetch`` que vers l'UI locale."""
     return (f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; img-src data:; "
+            f"connect-src {chr(39) + 'self' + chr(39) if connect else chr(39) + 'none' + chr(39)}; "
             "base-uri 'none'; form-action " + ("'self'" if forms else "'none'"))
 
 
@@ -56,6 +66,62 @@ def redact_for_export(report: dict) -> dict:
             src["spec"] = str(src.get("spec") or "").rstrip("/").rsplit("/", 1)[-1] or "fichier"
         src.pop("path", None)
         src.pop("user", None)
+    return out
+
+
+def _mask(value: str) -> str:
+    try:
+        obj = ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    return str(ipaddress.ip_network(f"{obj}/{24 if obj.version == 4 else 48}", strict=False))
+
+
+def mask_report_ips(report: dict) -> dict:
+    """``--export-mask-ip`` : IP du rapport tronquées en /24 et /48 (tops, constats, séries, profils)."""
+    out = copy.deepcopy(report)
+    top = out.get("top") or {}
+    if "ip" in top:
+        merged: dict = {}
+        for ip, n in top["ip"]:
+            merged[_mask(ip)] = merged.get(_mask(ip), 0) + n
+        top["ip"] = sorted(([k, v] for k, v in merged.items()), key=lambda kv: -kv[1])
+    for peak in out.get("peaks", []):
+        for f in peak.get("findings", []):
+            if f.get("kind") == "ip":
+                f["label"] = _mask(f["label"])
+                f["verify"] = []
+    dims = out.get("dims") or {}
+    if "ip" in dims:
+        dims["ip"]["l"] = [_mask(x) for x in dims["ip"]["l"]]
+    if out.get("profiles"):
+        out["profiles"]["ip"] = {}
+    verdict = out.get("verdict") or {}
+    if verdict.get("line"):
+        verdict["line"] = " · ".join(_mask(part) for part in verdict["line"].split(" · "))
+    return out
+
+
+def mask_view(view: dict) -> dict:
+    """Vue exportée avec ``--export-mask-ip`` : IP des facettes tronquées, actions ciblant des IP retirées."""
+    out = copy.deepcopy(view)
+    ip = (out.get("facets") or {}).get("ip")
+    if ip:
+        merged: dict = {}
+        for row in ip["rows"]:
+            key = _mask(row["v"])
+            cur = merged.setdefault(key, {**row, "v": key, "n": 0, "b": None, "share": 0})
+            cur["n"] += row["n"]
+            cur["share"] = round(cur["share"] + (row.get("share") or 0), 4)
+        ip["rows"] = sorted(merged.values(), key=lambda r: -r["n"])
+    out["actions"] = [a for a in out.get("actions", []) if "ip" not in a.get("id", "")]
+    verdict = out.get("verdict") or {}
+    for key in ("line", "facts", "cause", "effects"):
+        if isinstance(verdict.get(key), str):
+            verdict[key] = " ".join(_mask(w) for w in verdict[key].split(" "))
+    for sc in verdict.get("scenarios") or []:
+        sc["facts"] = [" ".join(_mask(w) for w in f.split(" ")) for f in sc.get("facts", [])]
+        sc["cause"] = " ".join(_mask(w) for w in sc.get("cause", "").split(" "))
     return out
 
 
@@ -86,64 +152,74 @@ def _header(report: dict, toolbar: dict | None) -> str:
     chips.append(f'<span class="chip">{_e(report.get("format", "?"))}</span>')
     for src in report.get("sources", []):
         if src.get("error"):
-            chips.append(f'<span class="chip chip-crit" title="{_e(src["error"])}">{_e(src["node"])} : '
+            chips.append(f'<span class="chip chip-crit" title="{_e(src["error"])}">✕ {_e(src["node"])} : '
                          f'{_e(src["error"][:60])}</span>')
     tools = ""
     if toolbar:
-        tools = (f'<form method="post" action="/refresh" class="tools"><input type="hidden" name="csrf" '
-                 f'value="{_e(toolbar["csrf"])}"><button type="submit" class="btn">Relire les logs</button>'
-                 f'<a class="btn" href="/export">Exporter</a></form>')
+        tools = (f'<form method="post" action="/refresh" class="tools" id="refresh-form"><input type="hidden" '
+                 f'name="csrf" value="{_e(toolbar["csrf"])}"><button type="submit" class="btn">↻ Relire les logs '
+                 f'<kbd>r</kbd></button></form><form method="get" action="/export" class="tools" id="export-form">'
+                 f'<button type="submit" class="btn">Exporter</button></form>')
     return (f'<header class="top"><span class="brand">logpeek</span>{"".join(chips)}'
             f'<span class="grow"></span>{tools}</header>')
 
 
 def _verdict(report: dict) -> str:
     v = report["verdict"]
-    badges = "".join(f'<span class="badge b-{_e(v["level"])}">{_e(b)}</span>' for b in v["badges"])
-    return f'<section class="verdict" aria-label="Verdict">{badges}<span class="vline">{_e(v["line"])}</span></section>'
+    level = v.get("level", "info")
+    glyph = GLYPHS.get(level, "◆")
+    badges = "".join(f'<span class="badge b-{_e(level)}">{_e(b)}</span>' for b in v.get("badges", []))
+    return (f'<section class="verdict" id="verdict" aria-live="polite"><div class="vrow">'
+            f'<span class="glyph g-{_e(level)}">{glyph}</span>{badges}<span class="vline">{_e(v["line"])}</span>'
+            f'</div></section>')
 
 
-def _kpis(report: dict) -> str:
-    t = report.get("totals") or {}
-    if not t.get("requests"):
-        return ""
-    peaks = report.get("peaks", [])
-    worst = max((p["factor"] or 0 for p in peaks), default=0)
-    items = [(fmt_int(t["requests"]), "requêtes", ""), (fmt_int(t["ips"]), "IPs uniques", ""),
-             (fmt_pct(t["rate_5xx"]), "réponses 5xx", "crit" if t["rate_5xx"] >= 0.05 else ""),
-             (fmt_int(t["median_rpm"]), "req/min médian", ""),
-             (str(len(peaks)), "pic" + ("s" if len(peaks) > 1 else ""), "warn" if peaks else ""),
-             (fmt_factor(worst) if worst else "—", "pire pic", "warn" if worst else "")]
-    cells = "".join(f'<div class="kpi{" k-" + cls if cls else ""}"><b>{_e(v)}</b><span>{_e(label)}</span></div>'
-                    for v, label, cls in items)
-    return f'<section class="kpis">{cells}</section>'
-
-
-def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | None = None) -> str:
-    """Page complète. ``export=True`` : fichier autonome expurgé, sans formulaire."""
+def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | None = None, cube: dict | None = None,
+           view: dict | None = None, mask_ip: bool = False) -> str:
+    """Page complète. ``export=True`` : fichier autonome expurgé (cube figé, sans formulaire ni requête)."""
     if export:
         report, toolbar = redact_for_export(report), None
-    title = f"logpeek · {' + '.join(report['verdict']['badges'])}"
-    body = _header(report, toolbar) + _verdict(report) + _kpis(report)
+        if mask_ip:
+            report = mask_report_ips(report)
+    if cube is None:
+        from .facets import cube_from_report
+        cube = cube_from_report(report)
+    if view is not None and export and mask_ip:
+        view = mask_view(view)
+    mode = "export" if export else ("live" if toolbar and toolbar.get("live") else "static")
+    data = dict(report)
+    data["_ui"] = {"mode": mode, "cube": cube, "view": view, "unverified": UNVERIFIED, "classes": list(CLASSES),
+                   "bots": list(NON_HUMAN), "mask_ip": bool(mask_ip)}
+    title = f"logpeek · {' + '.join(report['verdict'].get('badges', []))}"
+    body = _header(report, toolbar) + '<div id="banner" class="banner" role="status"></div>' + _verdict(report)
+    if export:
+        body += ('<div class="banner b-info-static">◆ Export figé : filtres vhost / classe / famille / codes recalculés '
+                 'sur le cube ; filtres IP/URI : instantané de la vue exportée. Aucune ligne brute.</div>')
     if report.get("series"):
-        body += f"""
+        body += """
+<div class="fbar" id="bar">
+  <div class="search"><input id="q" type="search" placeholder="Filtrer… (/)" autocomplete="off" spellcheck="false"
+    aria-label="Filtrer : vhost, bot, code, URI, IP"><div id="sugg" class="sugg" role="listbox" hidden></div></div>
+  <div id="chips" class="chips" aria-label="Filtres actifs"></div>
+  <button type="button" class="btn ghost" id="clear">Effacer <kbd>⇧Esc</kbd></button>
+</div>
+<section class="kpis" id="kpis" aria-live="polite"></section>
 <section class="card tl" aria-label="Timeline">
-  <div class="tl-head"><h2>Requêtes / min</h2><div id="peaks" class="peaks"></div><span class="grow"></span>
+  <div class="tl-head"><h2>Timeline</h2><div id="peaks" class="peaks"></div><span class="grow"></span>
     <div class="legend" id="legend"></div></div>
-  <div id="tl"><svg id="tl-svg" role="img" aria-label="Timeline des requêtes" tabindex="0"></svg></div>
+  <div id="tl"><svg id="tl-svg" role="img" aria-label="Timeline : silhouette fantôme = total, devant = trafic filtré"
+    tabindex="0"></svg></div>
   <div class="readout" id="readout"></div>
 </section>
-<div class="grid">
-  <div class="left">
-    <section class="card" id="changes" aria-live="polite"></section>
-    <section class="card" id="filters"></section>
-  </div>
-  <aside class="right" id="detail" aria-label="Détail" aria-live="polite"></aside>
-</div>"""
+<div class="grid" id="facets"></div>
+<div class="actionbar" id="actionbar"></div>
+<div class="panel" id="panel" hidden></div>
+<div class="palette" id="palette" role="dialog" aria-label="Actions et aide" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>"""
     tz = _tz_label(report.get("tz", 0))
     body += (f'<footer>logpeek {_e(report.get("version"))} · lecture seule · heure des logs {tz}'
-             f' · seuil pic ×{_e(report.get("factor"))} médiane</footer>')
-    meta_csp = csp(nonce, forms=bool(toolbar))
+             f' · seuil pic ×{_e(report.get("factor"))} médiane · <kbd>Mod+K</kbd> actions et aide</footer>')
+    meta_csp = csp(nonce, forms=bool(toolbar), connect=mode == "live")
     referrer = "same-origin" if toolbar else "no-referrer"
     return f"""<!doctype html>
 <html lang="fr">
@@ -160,7 +236,7 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
 <div class="wrap">
 {body}
 </div>
-<script type="application/json" id="lp-data">{json_for_html(report)}</script>
+<script type="application/json" id="lp-data">{json_for_html(data)}</script>
 <script nonce="{_e(nonce)}">{_JS}</script>
 </body>
 </html>
@@ -169,126 +245,174 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
 
 _CSS = """
 :root{--ink:#18131f;--ink-raised:#201927;--ink-high:#2a2132;--mauve:#69407b;--mauve-light:#b999c7;
---orange:#d96542;--orange-hover:#ed7752;--red:#f05a5a;--text:#f5f1f4;--text-soft:#ded6e0;--muted:#aaa1ae;
---line:rgb(185 153 199 / 0.16);--line-strong:rgb(185 153 199 / 0.34);--radius:14px;
+--orange:#d96542;--orange-hover:#ed7752;--crit:#f2555a;--text:#f5f1f4;--text-soft:#ded6e0;--muted:#aaa1ae;
+--line:rgb(185 153 199 / 0.16);--line-strong:rgb(185 153 199 / 0.34);--ghost:rgb(185 153 199 / 0.14);--radius:14px;
 --font-display:"Bricolage Grotesque Variable",ui-sans-serif,system-ui,sans-serif;
 --font-sans:"DM Sans Variable",ui-sans-serif,system-ui,sans-serif;--font-mono:"JetBrains Mono",ui-monospace,monospace;
-color-scheme:dark}
+--ease:cubic-bezier(0.2,0.7,0.2,1);color-scheme:dark}
 *{box-sizing:border-box}
 html{overflow-anchor:none;scroll-behavior:auto}
-body{margin:0;background:var(--ink);color:var(--text);font:14px/1.45 var(--font-sans)}
-.wrap{max-width:1280px;margin:0 auto;padding:14px 16px 24px}
+body{margin:0;background:var(--ink);color:var(--text);font:13.5px/1.4 var(--font-sans)}
+.wrap{max-width:1360px;margin:0 auto;padding:8px 14px 64px}
 .grow{flex:1}
-.top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.brand{font:700 19px/1 var(--font-display);letter-spacing:-.01em;margin-right:4px}
-.chip{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border:1px solid var(--line-strong);
+kbd{font:600 10.5px var(--font-mono);color:var(--text-soft);background:var(--ink);border:1px solid var(--line-strong);
+border-radius:4px;padding:0 4px;margin-left:4px}
+.top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:30px}
+.brand{font:700 18px/1 var(--font-display);letter-spacing:-.01em;margin-right:4px}
+.chip{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border:1px solid var(--line-strong);
 border-radius:999px;color:var(--text-soft);font-size:12px;background:var(--ink-raised);white-space:nowrap}
-.chip-crit{border-color:var(--red);color:var(--red)}
+.chip-crit{border-color:var(--crit);color:var(--crit)}
 .tools{display:flex;gap:6px;margin:0}
 .btn{font:600 12px var(--font-sans);color:var(--text);background:var(--ink-high);border:1px solid var(--line-strong);
-border-radius:8px;padding:5px 10px;cursor:pointer;text-decoration:none}
+border-radius:8px;padding:4px 9px;cursor:pointer;white-space:nowrap}
 .btn:hover{border-color:var(--mauve-light)}
+.btn.ghost{background:transparent}
+.btn.primary{background:var(--mauve);border-color:var(--mauve-light)}
+.banner{font-size:12.5px;color:var(--text-soft);margin-top:6px}
+.banner:empty{display:none}
+.b-info-static{border:1px solid var(--line);border-radius:8px;padding:3px 8px}
 .badge{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:700;white-space:nowrap}
 .b-ok{background:var(--mauve);color:var(--text)}
 .b-info{background:var(--ink-high);color:var(--text-soft)}
 .b-warn{background:var(--orange);color:var(--ink)}
-.b-crit{background:var(--red);color:var(--ink)}
-.b-tag{background:transparent;border:1px solid var(--line-strong);color:var(--text-soft);font-weight:600}
-.verdict{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:14px 0 10px}
-.vline{font:600 16px/1.3 var(--font-display)}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px}
-.kpi{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:8px 12px}
-.kpi b{display:block;font:700 21px/1.2 var(--font-display)}
-.kpi span{color:var(--muted);font-size:12px}
-.k-warn b{color:var(--orange)}
-.k-crit b{color:var(--red)}
-.card{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;margin-top:12px}
-.card h2,.card h3{font:600 11.5px var(--font-sans);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0 0 8px}
-.card h3{margin-top:12px}
-.tl-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:28px}
-.tl-head h2{margin:0}
+.b-crit{background:var(--crit);color:var(--ink)}
+.verdict{margin:6px 0 4px}
+.vrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.glyph{font:700 16px/1 var(--font-sans);width:18px;text-align:center}
+.g-ok{color:var(--mauve-light)}
+.g-info{color:var(--text-soft)}
+.g-warn{color:var(--orange)}
+.g-crit{color:var(--crit)}
+.vline{font:600 15.5px/1.3 var(--font-display);min-width:0}
+.vsub{display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:var(--text-soft);font-size:12.5px;margin:2px 0 0 26px}
+.truth{color:var(--text-soft)}
+.fbar{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--ink);
+padding:6px 0;border-bottom:1px solid var(--line)}
+.search{position:relative;flex:0 1 230px;min-width:160px}
+.search input{width:100%;font:13px var(--font-sans);color:var(--text);background:var(--ink-raised);
+border:1px solid var(--line-strong);border-radius:8px;padding:5px 9px}
+.search input:focus{outline:2px solid var(--mauve-light);outline-offset:1px}
+.sugg{position:absolute;left:0;top:calc(100% + 4px);z-index:20;width:min(460px,90vw);background:var(--ink-raised);
+border:1px solid var(--line-strong);border-radius:10px;padding:4px;max-height:300px;overflow:auto}
+.sugg button{all:unset;display:flex;gap:8px;width:100%;box-sizing:border-box;padding:4px 8px;border-radius:6px;cursor:pointer;
+font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sugg button[aria-selected=true],.sugg button:hover{background:var(--ink-high)}
+.sugg .d{color:var(--muted);min-width:62px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;flex:1;min-width:0}
+.fchip{display:inline-flex;align-items:center;border-radius:999px;font-size:12px;max-width:420px;overflow:hidden;
+border:1px solid var(--mauve-light);background:var(--mauve);color:var(--text)}
+.fchip.neg{background:var(--ink-high);border:1px dashed var(--orange)}
+.fchip.time{background:var(--ink-high);border-color:var(--line-strong)}
+.fchip button{all:unset;cursor:pointer;padding:1px 7px}
+.fchip .pre{font-weight:700;border-right:1px solid var(--line-strong)}
+.fchip .lab{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 4px 1px 6px}
+.fchip .x{color:var(--text-soft)}
+.fchip button:focus-visible,.fchip:focus-within{outline:2px solid var(--text);outline-offset:1px}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px}
+@media (max-width:760px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.kpi{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:6px 10px;min-width:0}
+.kpi h3{font:600 10.5px var(--font-sans);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0}
+.kpi .v{display:block;font:700 18px/1.25 var(--font-display);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .s,.kpi .r{display:block;font-size:12px;color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .r{color:var(--muted)}
+.kpi button.lk{all:unset;cursor:pointer;border-bottom:1px dotted var(--line-strong)}
+.kpi button.lk:hover,.kpi button.lk:focus-visible{color:var(--text);border-bottom-color:var(--mauve-light)}
+.k-crit .v{color:var(--crit)}
+.k-warn .v{color:var(--orange)}
+.card{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:8px 12px;margin-top:8px;min-width:0}
+.card h2{font:600 11px var(--font-sans);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0}
+.tl-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:24px}
 .peaks{display:flex;gap:6px;flex-wrap:wrap}
-.pk{font:600 12px var(--font-sans);border-radius:999px;padding:2px 10px;cursor:pointer;background:var(--ink-high);
+.pk{font:600 12px var(--font-sans);border-radius:999px;padding:1px 9px;cursor:pointer;background:var(--ink-high);
 color:var(--text-soft);border:1px solid var(--line-strong)}
 .pk.warn{border-color:var(--orange)}
-.pk.crit{border-color:var(--red)}
+.pk.crit{border-color:var(--crit)}
 .pk[aria-pressed=true]{background:var(--text);color:var(--ink)}
-.legend{display:flex;gap:10px;font-size:11.5px;color:var(--muted)}
+.legend{display:flex;gap:10px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
-#tl{margin-top:6px}
-#tl-svg{display:block;width:100%;height:170px;touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
+#tl{margin-top:4px}
+#tl-svg{display:block;width:100%;height:132px;touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
 #tl-svg:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px;border-radius:6px}
-.readout{height:18px;margin-top:4px;font:12px/18px var(--font-mono);color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.grid{display:grid;gap:0 12px;grid-template-columns:minmax(0,1fr)}
-@media (min-width:700px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
-.right{position:sticky;top:0;align-self:start;max-height:100vh;overflow:auto;overscroll-behavior:contain}}
-.selhead{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
-.selhead .t{font:600 15px var(--font-display)}
-.muted{color:var(--muted)}
-.mono{font-family:var(--font-mono);font-size:12.5px}
-.fact{padding:7px 0;border-top:1px solid var(--line)}
-.fact-l{display:grid;grid-template-columns:86px minmax(0,1fr) auto;gap:4px 10px;align-items:center}
-.fact-l .badge{justify-self:start}
-@media (max-width:520px){.fact-l{grid-template-columns:86px minmax(0,1fr)}.fact-l .nums{grid-column:2;text-align:left;white-space:normal}}
-.val{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nums{text-align:right;white-space:nowrap;font-size:12.5px}
-.nums b{font-weight:700}
-.nums span{color:var(--muted);margin-left:6px}
-button.lk{all:unset;cursor:pointer;color:var(--mauve-light);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-font-family:var(--font-mono);font-size:12.5px;border-bottom:1px dotted var(--line-strong);justify-self:start;max-width:100%}
-button.lk:hover{color:var(--text)}
-button.lk:focus-visible,.pk:focus-visible,.fchip:focus-visible,.btn:focus-visible,summary:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px}
-.tags{display:inline-flex;gap:4px;margin-left:6px}
-details.verify{margin-top:4px}
-details.verify summary{cursor:pointer;color:var(--muted);font-size:12px;list-style:none;width:max-content}
-details.verify summary::-webkit-details-marker{display:none}
-details.verify summary:hover{color:var(--mauve-light)}
-.cmd{margin:6px 0 4px}
-.cmd .cl{font-size:12px;color:var(--text-soft);display:flex;justify-content:space-between;gap:8px;align-items:center}
-.cmd pre{margin:3px 0 0;font:12px/1.45 var(--font-mono);background:var(--ink);border:1px solid var(--line);border-radius:8px;
+.readout{height:17px;margin-top:2px;font:12px/17px var(--font-mono);color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grid{display:grid;gap:0 8px;grid-template-columns:minmax(0,1fr)}
+@media (min-width:700px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+@media (min-width:1100px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.fhead{display:flex;align-items:center;gap:6px;min-height:22px;flex-wrap:wrap}
+.fhead .tog{all:unset;cursor:pointer;font-size:11px;color:var(--muted);padding:0 5px;border-radius:5px;border:1px solid transparent}
+.fhead .tog[aria-pressed=true]{color:var(--text);border-color:var(--line-strong)}
+.truth-b{font-size:11px;color:var(--text-soft)}
+.frow{display:grid;grid-template-columns:minmax(0,1fr) 58px 40px 58px 22px;gap:6px;align-items:center;min-height:22px;
+border-radius:6px;padding:0 2px}
+.frow.sub{padding-left:14px}
+.frow:hover,.frow:focus-within{background:var(--ink-high)}
+.frow.on-inc{box-shadow:inset 2px 0 0 var(--mauve-light)}
+.frow.on-exc{box-shadow:inset 2px 0 0 var(--orange);opacity:.75}
+.fv{all:unset;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12.5px var(--font-mono);
+color:var(--text)}
+.fv:focus-visible{outline:2px solid var(--mauve-light);outline-offset:1px;border-radius:3px}
+.fv .tag{font:600 10.5px var(--font-sans);color:var(--muted);margin-right:5px}
+.fcell{display:flex;align-items:center;gap:2px;min-width:0}
+.fcell .fv{flex:1}
+.unfold{all:unset;cursor:pointer;width:14px;text-align:center;color:var(--muted);font-size:11px}
+.unfold:focus-visible{outline:2px solid var(--mauve-light)}
+.fv .sw{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px}
+.frow .n,.frow .p,.frow .x{text-align:right;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.frow .p{color:var(--muted)}
+.frow .x{color:var(--text-soft)}
+.frow .x.up{color:var(--orange)}
+.fx{all:unset;cursor:pointer;visibility:hidden;text-align:center;border-radius:5px;color:var(--orange);font-weight:700}
+.frow:hover .fx,.frow:focus-within .fx{visibility:visible}
+.fx:focus-visible{visibility:visible;outline:2px solid var(--orange)}
+.more{all:unset;cursor:pointer;font-size:12px;color:var(--mauve-light);padding:2px 2px}
+.empty{color:var(--muted);font-size:12.5px;padding:4px 0}
+.zero{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.actionbar{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+padding:6px 14px;background:var(--ink-raised);border-top:1px solid var(--line-strong);font-size:12.5px}
+.actionbar .lab{color:var(--muted);font:600 11px var(--font-sans);text-transform:uppercase;letter-spacing:.07em}
+.actionbar .t{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.panel{position:fixed;left:14px;right:14px;bottom:44px;z-index:7;max-height:52vh;overflow:auto;background:var(--ink-raised);
+border:1px solid var(--line-strong);border-radius:var(--radius);padding:10px 12px;overscroll-behavior:contain}
+.tabs{display:flex;gap:4px;flex-wrap:wrap;margin:6px 0}
+.tabs button{all:unset;cursor:pointer;font-size:12px;padding:2px 9px;border-radius:999px;border:1px solid var(--line-strong);color:var(--text-soft)}
+.tabs button[aria-selected=true]{background:var(--mauve);border-color:var(--mauve-light);color:var(--text)}
+.tabs button:focus-visible{outline:2px solid var(--mauve-light)}
+pre.code{margin:4px 0;font:12px/1.45 var(--font-mono);background:var(--ink);border:1px solid var(--line);border-radius:8px;
 padding:6px 8px;white-space:pre-wrap;word-break:break-all;color:var(--text)}
-.copy{all:unset;cursor:pointer;font-size:11.5px;color:var(--mauve-light)}
-.fchips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
-.fchip{font:12px var(--font-sans);border-radius:999px;padding:2px 9px;cursor:pointer;background:var(--ink-high);
-color:var(--text-soft);border:1px solid var(--line);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fchip[aria-pressed=true]{background:var(--mauve);border-color:var(--mauve-light);color:var(--text)}
-.rows{display:grid;gap:2px}
-.row{display:grid;grid-template-columns:minmax(0,1fr) 64px 46px;gap:8px;align-items:center;padding:3px 0}
-.row .n{text-align:right;font-size:12.5px;font-variant-numeric:tabular-nums}
-.row .s{text-align:right;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-.bar{grid-column:1/-1;height:3px;background:var(--ink-high);border-radius:2px;overflow:hidden;margin-top:-1px}
-.bar i{display:block;height:100%;background:var(--mauve-light)}
-.bar.crit i{background:var(--red)}
-.bar.warn i{background:var(--orange)}
-.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;font-size:13px}
-.kv dt{color:var(--muted)}
-.kv dd{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dhead{display:flex;align-items:center;gap:8px;margin-bottom:8px;min-width:0}
-.dhead .t{font:600 15px var(--font-display);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.codes{display:flex;flex-wrap:wrap;gap:6px}
-.code{display:inline-flex;gap:6px;align-items:center;font-size:12.5px;padding:2px 8px;border-radius:6px;background:var(--ink-high)}
-.code i{width:8px;height:8px;border-radius:2px;display:inline-block}
-.empty{color:var(--muted);font-size:13px;padding:6px 0}
-footer{margin-top:18px;color:var(--muted);font-size:11.5px}
+.note{font-size:12px;color:var(--text-soft)}
+.warn-l{font-size:12px;color:var(--orange)}
+.palette{position:fixed;left:50%;top:12vh;transform:translateX(-50%);z-index:30;width:min(560px,92vw);background:var(--ink-raised);
+border:1px solid var(--line-strong);border-radius:var(--radius);padding:8px}
+.palette input{width:100%;font:14px var(--font-sans);color:var(--text);background:var(--ink);border:1px solid var(--line-strong);
+border-radius:8px;padding:6px 9px}
+.palette .list{max-height:50vh;overflow:auto;margin-top:6px}
+.palette button{all:unset;display:flex;justify-content:space-between;gap:10px;width:100%;box-sizing:border-box;padding:5px 8px;
+border-radius:6px;cursor:pointer;font-size:13px}
+.palette button[aria-selected=true],.palette button:hover{background:var(--ink-high)}
+.toast{position:fixed;right:16px;bottom:52px;z-index:40;color:var(--mauve-light);background:var(--ink-high);border:1px solid var(--line-strong);
+border-radius:8px;padding:4px 10px;font-size:12.5px;opacity:0;transition:opacity .15s var(--ease);pointer-events:none}
+.toast.on{opacity:1}
+footer{margin-top:14px;color:var(--muted);font-size:11.5px}
 """
 
 _JS = r"""
 (() => {
 "use strict";
 const D = JSON.parse(document.getElementById("lp-data").textContent);
+const UI = D._ui || {};
 if (!D.series) return;
-const S = D.series, step = S.step, stepMin = step / 60, tz = D.tz || 0, N = S.n;
-const NS = "http://www.w3.org/2000/svg";
-const COLORS = ["#b999c7", "#69407b", "#d96542", "#f05a5a", "#aaa1ae"];
-const CLS = ["2xx", "3xx", "4xx", "5xx", "autre"];
-const MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-const KEYS = {ip: "IP", req: "URL", vhost: "Vhost", ua: "User-Agent", status: "Code", node: "Nœud"};
-const LIMITS = {ip: 3, req: 3, vhost: 2, ua: 2, status: 3, node: 1};
-const ORDER = {crit: 0, warn: 1, info: 2, ok: 3};
-const SENSITIVE = /wp-login|xmlrpc|\/wp-admin|\/\.env|\/\.git|phpmyadmin|\/admin|\/login|\/user\/login|\/administrator|\/api\/auth|\/signin|\/cgi-bin|\.php\b/i;
-const BOT = /bot|crawl|spider|slurp|python|curl|wget|go-http|java\/|okhttp|libwww|scrapy|httpclient|zgrab|masscan|nmap|nikto|sqlmap|nuclei|headless|^-$/i;
 const $ = (id) => document.getElementById(id);
-const st = {a: 0, b: N - 1, peak: null, vhost: null, cls: null, prof: null};
+const NS = "http://www.w3.org/2000/svg";
+const MODE = UI.mode;
+const C = UI.cube || {};
+const N = C.n || D.series.n, STEP = C.step || D.series.step, T0 = C.t0 || D.series.t0, TZ = D.tz || 0;
+const HCLS = ["2xx", "3xx", "4xx", "5xx", "autre"];
+const HCOL = ["#b999c7", "#aaa1ae", "#d96542", "#f2555a", "#69407b"];
+const GHOST_FILL = "#b999c7", GHOST_OPACITY = 0.14;
+const GLYPH = {ok: "●", info: "◆", warn: "▲", crit: "✕"};
+const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "URI", status: "code", method: "méthode", q: "texte"};
+const BOTS = new Set(UI.bots || []);
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
+const MODK = IS_MAC ? "⌘" : "Ctrl";
 
 // ------------------------------------------------------------------ utilitaires (DOM sûr uniquement)
 function el(tag, cls, ...kids) {
@@ -297,6 +421,13 @@ function el(tag, cls, ...kids) {
   for (const k of kids) if (k !== null && k !== undefined && k !== false) e.append(k);
   return e;
 }
+function btn(cls, text, onClick, title) {
+  const b = el("button", cls, text);
+  b.type = "button";
+  if (title) b.title = title;
+  if (onClick) b.addEventListener("click", onClick);
+  return b;
+}
 function sv(tag, attrs) {
   const e = document.createElementNS(NS, tag);
   for (const k in attrs) e.setAttribute(k, String(attrs[k]));
@@ -304,412 +435,847 @@ function sv(tag, attrs) {
 }
 const nf = (v) => Math.round(v).toLocaleString("fr-FR").replace(/\s/g, "\u202f");
 function pct(s) { const p = s * 100; return (p >= 10 || p === 0 ? p.toFixed(0) : p.toFixed(1).replace(".", ",")) + "\u00a0%"; }
+function fx(x) { if (x === null || x === undefined) return "—"; if (x === Infinity) return "nouveau"; return "×" + (x >= 10 ? x.toFixed(0) : x.toFixed(1).replace(".", ",")); }
 const pad = (x) => String(x).padStart(2, "0");
-const dt = (ts) => new Date((ts + tz) * 1000);
+const dt = (ts) => new Date((ts + TZ) * 1000);
 const hm = (ts) => { const d = dt(ts); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); };
 const dm = (ts) => { const d = dt(ts); return pad(d.getUTCDate()) + "/" + pad(d.getUTCMonth() + 1); };
-const tsOf = (i) => S.t0 + i * step;
+const tsOf = (i) => T0 + i * STEP;
 const span = (a, b) => hm(tsOf(a)) + "–" + hm(tsOf(b + 1));
-const shq = (s) => s === "" ? "''" : /^[A-Za-z0-9_@%+=:,.\/-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\"'\"'") + "'";
-const isIP = (v) => (/^(\d{1,3}\.){3}\d{1,3}$/.test(v) && v.split(".").every((x) => +x <= 255)) || (/^[0-9a-fA-F:.]+$/.test(v) && v.includes(":"));
-function badge(text, level) { return el("span", "badge b-" + level, text); }
+const isTyping = (t) => t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+let toastTimer = 0;
+function toast(text) {
+  const t = $("toast"); t.textContent = text; t.classList.add("on");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 1600);
+}
+function copy(text, label) {
+  const ok = () => toast("● Copié" + (label ? " · " + label : ""));
+  if (navigator.clipboard && window.isSecureContext !== false) navigator.clipboard.writeText(text).then(ok, () => fallbackCopy(text));
+  else fallbackCopy(text);
+}
+function fallbackCopy(text) {
+  const ta = el("textarea", null); ta.value = text; ta.setAttribute("readonly", ""); document.body.append(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  ta.remove(); toast(ok ? "● Copié" : "◆ Copie refusée par le navigateur : sélectionnez le texte");
+}
 
-function fill(key, v) {
-  const t = D.commands[key];
-  return t ? {label: t.label, cmd: t.cmd.split("{v}").join(shq(v))} : null;
+// ------------------------------------------------------------------ état (fragment d'URL partageable)
+let st = {inc: {}, exc: {}, from: null, to: null, q: "", net: "ip"};
+let order = [];                 // LIFO des chips : "inc|dim|val", "exc|dim|val", "time", "q"
+const undoStack = [];
+let R = null, seq = 0, pollTimer = 0, sortBy = "base";
+const open = {facets: {}, fams: {}};
+let panelState = null;          // {action, tab}
+
+function qsOf(s) {
+  const p = new URLSearchParams();
+  for (const side of ["inc", "exc"]) for (const dim of Object.keys(s[side]).sort()) for (const v of s[side][dim]) p.append((side === "exc" ? "no_" : "") + dim, v);
+  if (s.from !== null) p.set("from", String(s.from));
+  if (s.to !== null) p.set("to", String(s.to));
+  if (s.q) p.set("q", s.q);
+  if (s.net !== "ip") p.set("net", s.net);
+  return p.toString();
 }
-function commandsFor(kind, v) {
-  const json = D.format === "json";
-  let out = [];
-  if (kind === "ip") {
-    out = [fill("ip_count", json ? '"' + v + '"' : v), fill("ip_urls", v)];
-    if (isIP(v)) for (const k of ["ip_deny", "ip_opn"]) out.push({label: D.commands[k].label, cmd: D.commands[k].cmd.replace("{v}", v)});
-  } else if (kind === "req") {
-    let path = v.includes(" ") ? v.slice(v.indexOf(" ") + 1) : v;
-    if (path.endsWith("?…")) path = path.slice(0, -2);
-    out = [fill("req_who", path)];
-  } else if (kind === "status" || kind === "conc") {
-    const c = v.split("/")[0];
-    if (/^\d+$/.test(c)) out = [fill("status_where", json ? '"status": ?' + c : c)];
-  } else if (kind === "ua") out = [fill("ua_who", v)];
-  else if (kind === "vhost" && v !== "—") out = [fill("vhost_codes", json ? '"' + v + '"' : v)];
-  return out.filter(Boolean);
-}
-function verifyBlock(cmds) {
-  if (!cmds.length) return null;
-  const d = el("details", "verify");
-  d.append(el("summary", null, "Comment vérifier ▸"));
-  for (const c of cmds) {
-    const copy = el("button", "copy", "Copier");
-    copy.type = "button";
-    const pre = el("pre", null, c.cmd);
-    copy.addEventListener("click", () => {
-      const done = () => { copy.textContent = "Copié"; setTimeout(() => { copy.textContent = "Copier"; }, 1200); };
-      if (navigator.clipboard) navigator.clipboard.writeText(c.cmd).then(done, () => selectText(pre));
-      else selectText(pre);
-    });
-    d.append(el("div", "cmd", el("div", "cl", el("span", null, c.label), copy), pre));
+function loadHash() {
+  const raw = location.hash.slice(1);
+  if (!raw) return false;
+  const p = new URLSearchParams(raw);
+  const s = {inc: {}, exc: {}, from: null, to: null, q: "", net: "ip"}, o = [];
+  for (const [k, v] of p) {
+    if (k === "from" || k === "to") { if (/^\d{9,11}$/.test(v)) s[k] = +v; continue; }
+    if (k === "q") { s.q = v.slice(0, 128); o.push("q"); continue; }
+    if (k === "net") { if (["ip", "24", "16"].includes(v)) s.net = v; continue; }
+    const neg = k.startsWith("no_"), dim = neg ? k.slice(3) : k;
+    if (!(dim in DIM_LABEL) || dim === "q") continue;
+    const side = neg ? "exc" : "inc";
+    (s[side][dim] = s[side][dim] || []).includes(v) || s[side][dim].push(v);
+    o.push(side + "|" + dim + "|" + v);
   }
-  return d;
+  if (s.from !== null || s.to !== null) o.unshift("time");
+  st = s; order = o;
+  return true;
 }
-function selectText(node) { const r = document.createRange(); r.selectNodeContents(node); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
-function lk(text, onClick) {
-  const b = el("button", "lk", text);
-  b.type = "button"; b.title = text;
-  b.addEventListener("click", onClick);
-  return b;
+function saveHash() { history.replaceState(null, "", "#" + qsOf(st)); }
+function snapshot() { return JSON.stringify({st, order}); }
+function commit(fn) {
+  undoStack.push(snapshot());
+  if (undoStack.length > 60) undoStack.shift();
+  fn();
+  saveHash();
+  refresh();
+}
+function undo() {
+  const prev = undoStack.pop();
+  if (!prev) { toast("◆ Rien à annuler"); return; }
+  const s = JSON.parse(prev); st = s.st; order = s.order; saveHash(); refresh(); toast("● Annulé");
+}
+function dropOrder(key) { order = order.filter((k) => k !== key); }
+function addFilter(dim, value, neg) {
+  if (value === null || value === undefined || value === "" || value === "non-IP") return;
+  commit(() => {
+    const side = neg ? "exc" : "inc", other = neg ? "inc" : "exc";
+    if (st[other][dim]) { st[other][dim] = st[other][dim].filter((v) => v !== value); if (!st[other][dim].length) delete st[other][dim]; dropOrder(other + "|" + dim + "|" + value); }
+    const list = st[side][dim] = st[side][dim] || [];
+    if (list.includes(value)) { st[side][dim] = list.filter((v) => v !== value); if (!st[side][dim].length) delete st[side][dim]; dropOrder(side + "|" + dim + "|" + value); return; }
+    if (list.length >= 20) { toast("▲ 20 valeurs au plus par filtre"); return; }
+    list.push(value); order.push(side + "|" + dim + "|" + value);
+  });
+}
+function removeKey(key) {
+  if (key === "time") { st.from = st.to = null; dropOrder("time"); return; }
+  if (key === "q") { st.q = ""; dropOrder("q"); return; }
+  const [side, dim, ...rest] = key.split("|"), v = rest.join("|");
+  if (st[side][dim]) { st[side][dim] = st[side][dim].filter((x) => x !== v); if (!st[side][dim].length) delete st[side][dim]; }
+  dropOrder(key);
+}
+function removeDim(side, dim) { commit(() => { for (const v of st[side][dim] || []) dropOrder(side + "|" + dim + "|" + v); delete st[side][dim]; }); }
+function invertDim(side, dim) {
+  commit(() => {
+    const other = side === "inc" ? "exc" : "inc";
+    for (const v of st[side][dim] || []) {
+      dropOrder(side + "|" + dim + "|" + v);
+      const list = st[other][dim] = st[other][dim] || [];
+      if (!list.includes(v)) { list.push(v); order.push(other + "|" + dim + "|" + v); }
+    }
+    delete st[side][dim];
+  });
+}
+function setTime(a, b) {
+  commit(() => { st.from = tsOf(a); st.to = tsOf(b + 1); dropOrder("time"); order.push("time"); });
+}
+function clearTime() { commit(() => removeKey("time")); }
+function clearAll() { commit(() => { st = {inc: {}, exc: {}, from: null, to: null, q: "", net: st.net}; order = []; }); toast("● Filtres effacés"); }
+function removeLast() {
+  const key = order[order.length - 1];
+  if (!key) return false;
+  commit(() => removeKey(key));
+  return true;
 }
 
-// ------------------------------------------------------------------ agrégats côté navigateur
-function range(a, b) { const r = []; for (let i = a; i <= b; i++) r.push(i); return r; }
-function sumDim(d, idx) {
-  const m = new Map(), B = D.dims[d].b;
-  for (const i of idx) { const f = B[i]; for (let k = 0; k < f.length; k += 2) m.set(f[k], (m.get(f[k]) || 0) + f[k + 1]); }
-  const L = D.dims[d].l, out = new Map();
-  for (const [j, c] of m) out.set(L[j], c);
+// ------------------------------------------------------------------ données : API locale ou cube figé
+function refresh() {
+  clearTimeout(pollTimer);
+  if (MODE === "live" && !UI.disabled) fetchApi(); else { R = localQuery(); renderAll(); }
+}
+function banner(text) { $("banner").textContent = text || ""; }
+async function fetchApi() {
+  const my = ++seq;
+  let res, data;
+  try {
+    res = await fetch("/api/query?" + qsOf(st), {headers: {"X-Logpeek": "1"}, credentials: "same-origin", cache: "no-store"});
+    data = await res.json();
+  } catch (e) {
+    if (my !== seq) return;
+    banner("▲ UI locale injoignable : vue figée du rapport"); R = localQuery(); renderAll(); return;
+  }
+  if (my !== seq) return;
+  if (res.status === 503) {
+    if (data.disabled || data.failed) { UI.disabled = true; banner("◆ " + (data.error || "filtres dynamiques indisponibles") + " : vue du rapport (vhost et codes seulement)"); }
+    else { const p = data.progress || {}; banner("◆ Moteur de filtres en préparation (" + (p.step || "…") + ") : vue du rapport en attendant"); pollTimer = setTimeout(refresh, 700); }
+    R = localQuery(); renderAll(); return;
+  }
+  if (!res.ok) { toast("✕ " + (data.error || "requête refusée")); return; }
+  if (data.partial) { banner("▲ Résultat partiel (budget 1,5 s dépassé) : affinez (vhost, bot ou plage)"); return; }
+  banner(data.truncated ? "▲ Base pleine (4 Go) : vue tronquée" : "");
+  R = data; renderAll();
+}
+
+function expandCls(vals) {
+  const out = new Set();
+  for (const v of vals) {
+    if (v === "bot-*" || v === "bots") for (const c of BOTS) out.add(c);
+    else if (v === "human-*" || v === "humans") { out.add("human"); out.add("human-suspicious"); }
+    else out.add(v);
+  }
   return out;
 }
-const sorted = (m) => [...m.entries()].sort((x, y) => y[1] - x[1]);
-const total = (idx) => idx.reduce((s, i) => s + S.total[i], 0);
-function clsSum(idx) { const c = [0, 0, 0, 0, 0]; for (const i of idx) for (let k = 0; k < 5; k++) c[k] += S.cls[i][k]; return c; }
+function sameAsView() {
+  const view = UI.view;
+  return !!(view && view.window && st.from === (view.window.selected ? view.window.from : null) && st.to === (view.window.selected ? view.window.to : null)
+    && !Object.keys(st.inc).length && !Object.keys(st.exc).length && !st.q && st.net === "ip");
+}
+function localQuery() {
+  if (sameAsView()) return Object.assign({}, UI.view, {local: true, ignored: []});  // export : vue figée exacte
+  const cells = C.cells || [], vIdx = new Map((C.vhosts || []).map((v, i) => [v, i]));
+  const fIdx = new Map((C.fams || []).map((v, i) => [v, i])), cIdx = new Map((C.classes || []).map((v, i) => [v, i]));
+  const ignored = new Set();
+  function pred(skip) {
+    const tests = [];
+    for (const side of ["inc", "exc"]) for (const dim of Object.keys(st[side])) {
+      if (skip.has(dim)) continue;
+      const vals = st[side][dim];
+      let f = null;
+      if (dim === "vhost") { const s = new Set(vals.map((v) => vIdx.get(v))); f = (c) => s.has(c[1]); }
+      else if (dim === "cls" && !C.fallback) { const s = new Set([...expandCls(vals)].map((v) => cIdx.get(v))); f = (c) => s.has(c[2]); }
+      else if (dim === "fam" && !C.fallback) { const s = new Set(vals.map((v) => fIdx.get(v))); f = (c) => s.has(c[3]); }
+      else if (dim === "status") { const s = new Set(vals.map((v) => HCLS.indexOf(/xx$/.test(v) ? v : v[0] + "xx"))); f = (c) => s.has(c[4]); }
+      if (!f) { ignored.add(DIM_LABEL[dim]); continue; }
+      tests.push(side === "inc" ? f : (c) => !f(c));
+    }
+    if (st.q) ignored.add("texte");
+    return (c) => tests.every((t) => t(c));
+  }
+  let a = 0, b = N - 1;
+  const selected = st.from !== null || st.to !== null;
+  if (selected) {
+    a = st.from === null ? 0 : Math.max(0, Math.min(N - 1, Math.floor((st.from - T0) / STEP)));
+    b = st.to === null ? N - 1 : Math.max(a, Math.min(N - 1, Math.ceil((st.to - T0) / STEP) - 1));
+  }
+  const all = pred(new Set()), tl = Array.from({length: N}, () => [0, 0, 0, 0, 0]), ghost = new Array(N).fill(0);
+  for (const c of cells) { if (c[0] < 0 || c[0] >= N) continue; ghost[c[0]] += c[5]; if (all(c)) tl[c[0]][c[4]] += c[5]; }
+  const series = tl.map((r) => r[0] + r[1] + r[2] + r[3] + r[4]);
+  const sum = (arr, x, y) => { let s = 0; for (let i = x; i <= y; i++) s += arr[i]; return s; };
+  const [ref, side] = refWindow(a, b);
+  const n = sum(series, a, b), g = sum(ghost, a, b);
+  const cls = [0, 0, 0, 0, 0]; for (let i = a; i <= b; i++) for (let k = 0; k < 5; k++) cls[k] += tl[i][k];
+  const bn = ref.reduce((s, i) => s + series[i], 0), bcls = [0, 0, 0, 0, 0];
+  for (const i of ref) for (let k = 0; k < 5; k++) bcls[k] += tl[i][k];
+  const wMin = (b - a + 1) * STEP / 60, bMin = ref.length * STEP / 60;
+  const ratio = (x, y) => (!selected || !bMin) ? null : (y === 0 ? (x ? Infinity : null) : (x / wMin) / (y / bMin));
+  const sorted = [...series].sort((x, y) => x - y), med = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+  const maxRpm = Math.max(0, ...series.slice(a, b + 1)) / (STEP / 60);
+  const baseLabel = selected ? (ref.length ? (bMin >= 60 && bMin % 30 === 0 ? bMin / 60 + " h" : bMin + " min") + " " + side : "sans période de référence") : "médiane de la fenêtre";
+  let bots = 0;
+  if (!C.fallback) for (const c of cells) if (c[0] >= a && c[0] <= b && all(c) && BOTS.has(C.classes[c[2]])) bots += c[5];
+  // facettes
+  function group(skipDim, key) {
+    const p = pred(new Set(skipDim)), m = new Map(), bm = new Map(); let tot = 0;
+    for (const c of cells) {
+      if (!p(c)) continue;
+      const k = key(c);
+      if (c[0] >= a && c[0] <= b) { m.set(k, (m.get(k) || 0) + c[5]); tot += c[5]; }
+      else if (ref.includes(c[0])) bm.set(k, (bm.get(k) || 0) + c[5]);
+    }
+    return {m, bm, tot};
+  }
+  const facets = {};
+  {
+    const {m, bm, tot} = group(["vhost"], (c) => c[1]), per = new Map(), pv = pred(new Set(["vhost"]));
+    for (const c of cells) if (c[0] >= a && c[0] <= b && pv(c)) { const r = per.get(c[1]) || [0, 0, 0, 0, 0]; r[c[4]] += c[5]; per.set(c[1], r); }
+    facets.vhost = {total: tot, rows: [...m].sort((x, y) => y[1] - x[1]).slice(0, 15).map(([k, v]) => ({v: C.vhosts[k], n: v, b: selected ? bm.get(k) || null : null, share: tot ? v / tot : 0, cls: per.get(k)}))};
+  }
+  if (!C.fallback) {
+    const {m, bm, tot} = group(["cls", "fam", "agent", "ua"], (c) => c[2] + "|" + c[3]);
+    facets.bot = {total: tot, rows: [...m].sort((x, y) => y[1] - x[1]).slice(0, 60).map(([k, v]) => { const [ci, fi] = k.split("|").map(Number); return {cls: C.classes[ci], fam: C.fams[fi], v: C.fams[fi], famOnly: true, n: v, b: selected ? bm.get(k) || null : null, share: tot ? v / tot : 0, verified: BOTS.has(C.classes[ci]) ? false : null}; })};
+  } else facets.bot = {total: 0, rows: [], note: "classes de bots : disponibles dès que la base est prête"};
+  {
+    const {m, bm, tot} = group(["status"], (c) => c[4]);
+    facets.status = {total: tot, rows: [...m].sort((x, y) => y[1] - x[1]).map(([k, v]) => ({v: HCLS[k], n: v, b: selected ? bm.get(k) || null : null, share: tot ? v / tot : 0}))};
+  }
+  const tops = frozenTops();
+  facets.uri = {total: tops.total, rows: tops.uri, note: "instantané"};
+  facets.ip = {total: tops.total, rows: tops.ip, note: "instantané"};
+  const sh5 = n ? cls[3] / n : 0, b5 = bn ? bcls[3] / bn : null;
+  const lvl5 = sh5 >= 0.05 ? "crit" : sh5 >= 0.01 ? "warn" : "ok";
+  const xv = ratio(n, bn), xr = selected && bMin && bn ? maxRpm / (bn / bMin) : (med ? maxRpm / (med / (STEP / 60)) : null);
+  const kpis = [
+    {id: "volume", title: "Volume", value: nf(n) + " req", level: "info", sub: (g ? pct(n / g) : "—") + " du total", ratio_label: xv === null ? "— (" + baseLabel + ")" : fx(xv) + " vs " + baseLabel},
+    {id: "rate", title: "Débit", value: nf(maxRpm) + " req/min pic", level: "info", sub: "médiane " + nf(med / (STEP / 60)) + " req/min", ratio_label: xr === null ? "—" : fx(xr) + " vs " + (selected && bn ? baseLabel : "médiane")},
+    {id: "errors", title: "Erreurs", value: pct(sh5) + " 5xx", level: lvl5, glyph: GLYPH[lvl5], click: {status: "5xx"}, sub: "4xx " + pct(n ? cls[2] / n : 0), ratio_label: b5 ? fx(sh5 / b5) + " vs " + baseLabel : "—"},
+    {id: "origins", title: "Origines", value: (D.totals.ips ? nf(D.totals.ips) + " IP (fenêtre)" : "—"), level: "info", click: {cls: "bot-*"}, alt_click: {cls: "human-*"}, sub: C.fallback ? "classes : base en préparation" : pct(n ? bots / n : 0) + " bots", ratio_label: "bande passante : non loggé → ajoutez $body_bytes_sent / $request_time"},
+  ];
+  const peaks = (D.peaks || []).map((p) => ({id: p.id, a: p.a, b: p.b, label: p.label, level: p.level}));
+  const view = UI.view;
+  let verdict;
+  if (!n) verdict = {level: "info", line: "0 requête pour cette combinaison", empty: true};
+  else verdict = {level: D.verdict.level === "info" ? "info" : D.verdict.level, line: D.verdict.line, facts: "verdict du rapport (vue figée) · " + pct(g ? n / g : 0) + " du trafic de la fenêtre"};
+  return {local: true, ignored: [...ignored], window: {a, b, selected, from: tsOf(a), to: tsOf(b + 1), label: span(a, b)},
+    baseline: {label: baseLabel, a: ref.length ? Math.min(...ref) : null, b: ref.length ? Math.max(...ref) : null},
+    totals: {n, cls, global_n: g}, timeline: {cls: tl, ghost, peaks, global_peaks: peaks}, facets, verdict, kpis,
+    actions: (view && view.actions) || [], unverified: UI.unverified};
+}
+function frozenTops() {
+  // tops figés (export) des couples (vhost, famille) qui correspondent aux filtres ; sinon top global du rapport
+  const vh = st.inc.vhost, fam = st.inc.fam, m = {ip: new Map(), uri: new Map()};
+  let total = 0, used = false;
+  for (const t of C.tops || []) {
+    if (vh && !vh.includes(t.vh)) continue;
+    if (fam && !fam.includes(t.fam)) continue;
+    used = true; total += t.n;
+    for (const [v, c] of t.ip || []) m.ip.set(v, (m.ip.get(v) || 0) + c);
+    for (const [v, c] of t.uri || []) m.uri.set(v, (m.uri.get(v) || 0) + c);
+  }
+  if (!used) {
+    total = D.totals.requests || 0;
+    for (const [v, c] of (D.top || {}).ip || []) m.ip.set(v, c);
+    for (const [v, c] of (D.top || {}).req || []) { const u = v.includes(" ") ? v.slice(v.indexOf(" ") + 1) : v; m.uri.set(u, (m.uri.get(u) || 0) + c); }
+  }
+  const rows = (mm) => [...mm].sort((x, y) => y[1] - x[1]).slice(0, 15).map(([v, n]) => ({v, n, b: null, share: total ? n / total : 0}));
+  return {total, ip: rows(m.ip), uri: rows(m.uri)};
+}
 function refWindow(a, b) {
-  const want = Math.max(4 * (b - a + 1), Math.ceil(1800 / step));
-  let r = [];
-  for (let i = Math.max(0, a - want); i < a; i++) if (!S.flag[i]) r.push(i);
+  const flag = (D.series && D.series.flag) || [];
+  const want = Math.max(4 * (b - a + 1), Math.ceil(1800 / STEP));
+  const r = [];
+  for (let i = Math.max(0, a - want); i < a; i++) if (!flag[i]) r.push(i);
   if (r.length) return [r, "avant"];
-  for (let i = b + 1; i < Math.min(N, b + 1 + want); i++) if (!S.flag[i]) r.push(i);
+  for (let i = b + 1; i < Math.min(N, b + 1 + want); i++) if (!flag[i]) r.push(i);
   return [r, "après"];
 }
-function diffJS(a, b) {
-  const idx = range(a, b), [ref, side] = refWindow(a, b);
-  const pt = total(idx), rt = total(ref), pm = idx.length * stepMin, rm = ref.length * stepMin;
-  const out = [];
-  if (!pt) return {findings: out, ref, side, cls: clsSum(idx), pt};
-  for (const d of ["ip", "req", "vhost", "ua", "status", "node"]) {
-    if (d === "node" && (D.nodes || []).length < 2) continue;
-    const P = sumDim(d, idx), R = sumDim(d, ref);
-    let kept = 0;
-    for (const [label, count] of sorted(P).slice(0, 12)) {
-      if (d === "status" && +label < 400) continue;
-      const share = count / pt, prev = R.get(label) || 0, sb = rt ? prev / rt : 0;
-      const rate = count / pm, rb = rm ? prev / rm : 0;
-      const surge = d === "vhost" && rate >= 3 * Math.max(rb, 0.5) && share >= 0.2;
-      if (share < 0.1 || !(share - sb >= (d === "node" ? 0.2 : 0.1) || surge)) continue;
-      const tags = [];
-      if (d === "req" && SENSITIVE.test(label)) tags.push("sensible");
-      if (d === "ua" && BOT.test(label)) tags.push("bot");
-      const level = d === "status" && +label >= 500 ? "crit" : "warn";
-      const main = d === "vhost" ? "+" + nf(rate - rb) + " req/min" : pct(share) + " du pic";
-      const sub = d === "vhost" ? pct(share) + " du pic" : pct(sb) + " " + side;
-      out.push({kind: d, key: KEYS[d], label, main, sub, level, tags, share});
-      if (++kept >= LIMITS[d]) break;
+
+// ------------------------------------------------------------------ rendu
+function renderAll() {
+  if (!R) return;
+  renderVerdict(); renderChips(); renderKpis(); draw(); renderPeaks(); renderFacets(); renderActionBar();
+  if (panelState) renderPanel();
+}
+function renderVerdict() {
+  const box = $("verdict"); box.replaceChildren();
+  const v = R.verdict || {}, level = v.level || "info";
+  const row = el("div", "vrow", el("span", "glyph g-" + level, v.glyph || GLYPH[level] || "◆"), el("span", "vline", v.line || ""));
+  row.append(el("span", "grow"));
+  if (v.isolate) row.append(btn("btn", "Isoler ", isolate, "Appliquer le filtre du verdict (↵)"));
+  if ((R.actions || []).length) row.append(btn("btn primary", "Mitiger ", () => copyPrimary(), "Copier la mitigation (c)"));
+  for (const b of row.querySelectorAll("button")) b.append(el("kbd", null, b.textContent.startsWith("Isoler") ? "↵" : "c"));
+  box.append(row);
+  const sub = el("div", "vsub");
+  const botish = (v.scenarios || []).some((s) => s.unverified) || ["cls", "fam", "agent", "ua"].some((d) => st.inc[d]);
+  if (botish) sub.append(el("span", "truth", "◆ " + (R.unverified || UI.unverified)));
+  if (v.facts) sub.append(el("span", null, v.facts));
+  for (const o of v.also || []) sub.append(el("span", null, "+ " + o));
+  if (R.ignored && R.ignored.length) sub.append(el("span", "warn-l", "▲ filtres non appliqués ici : " + R.ignored.join(", ")));
+  if (v.empty || (R.totals && R.totals.n === 0)) {
+    const last = order[order.length - 1];
+    const z = el("span", "zero", el("span", null, "0 requête pour cette combinaison" + (last ? " · dernier filtre : " + chipName(last) : "")));
+    if (last) z.append(btn("btn", "Retirer le dernier (Esc)", () => removeLast()));
+    sub.append(z);
+  }
+  if (sub.childNodes.length) box.append(sub);
+}
+function chipName(key) {
+  if (key === "time") return "⏱ période";
+  if (key === "q") return "texte « " + st.q + " »";
+  const [side, dim, ...v] = key.split("|");
+  return (side === "exc" ? "− " : "+ ") + DIM_LABEL[dim] + ": " + v.join("|");
+}
+function isolate() {
+  const f = R && R.verdict && R.verdict.isolate;
+  if (!f) return;
+  commit(() => { for (const [dim, v] of Object.entries(f)) { const l = st.inc[dim] = st.inc[dim] || []; if (!l.includes(v)) { l.push(v); order.push("inc|" + dim + "|" + v); } } });
+}
+function renderChips() {
+  const box = $("chips"); box.replaceChildren();
+  const seen = new Set();
+  for (const key of order) {
+    if (key === "time") {
+      const w = R.window || {};
+      const c = el("span", "fchip time", el("span", "lab", "⏱ " + (w.label || "période")));
+      c.append(btn("x", "×", () => clearTime(), "Retirer la période"));
+      box.append(c); continue;
     }
+    if (key === "q") {
+      const c = el("span", "fchip", el("span", "lab", "« " + st.q + " »"));
+      c.append(btn("x", "×", () => commit(() => removeKey("q")), "Retirer"));
+      box.append(c); continue;
+    }
+    const [side, dim] = key.split("|"), gk = side + "|" + dim;
+    if (seen.has(gk) || !st[side][dim]) continue;
+    seen.add(gk);
+    const neg = side === "exc";
+    const c = el("span", "fchip" + (neg ? " neg" : ""));
+    c.dataset.side = side; c.dataset.dim = dim;
+    const pre = btn("pre", neg ? "−" : "+", () => invertDim(side, dim), "Inverser inclure / exclure (i)");
+    c.append(pre, el("span", "lab", DIM_LABEL[dim] + ": " + st[side][dim].join(", ")), btn("x", "×", () => removeDim(side, dim), "Retirer (Esc retire le dernier)"));
+    c.title = (neg ? "ET NON " : "") + DIM_LABEL[dim] + " ∈ {" + st[side][dim].join(" OU ") + "}";
+    box.append(c);
   }
-  const C = sumDim("conc", idx);
-  let t5 = 0; const byV = new Map(), codes = new Map();
-  for (const [k, c] of C) {
-    const cut = k.lastIndexOf("|"), v = k.slice(0, cut), code = k.slice(cut + 1);
-    t5 += c; byV.set(v, (byV.get(v) || 0) + c);
-    if (!codes.has(v)) codes.set(v, new Map());
-    codes.get(v).set(code, (codes.get(v).get(code) || 0) + c);
+  if (!box.childNodes.length) box.append(el("span", "empty", "Aucun filtre · clic = inclure, − ou Alt+clic = exclure"));
+}
+function renderKpis() {
+  const box = $("kpis"); box.replaceChildren();
+  for (const k of R.kpis || []) {
+    const card = el("div", "kpi k-" + (k.level || "info"));
+    card.append(el("h3", null, k.title));
+    const value = (k.glyph ? k.glyph + " " : "") + k.value;
+    if (k.click) {
+      const b = btn("lk v", value, (ev) => { const f = ev.altKey && k.alt_click ? k.alt_click : k.click; for (const [d, v] of Object.entries(f)) addFilter(d, v, false); },
+        "Clic : filtrer" + (k.alt_click ? " · Alt+clic : humains seuls" : ""));
+      card.append(b);
+    } else card.append(el("span", "v", value));
+    card.append(el("span", "s", k.sub || ""), el("span", "r", k.ratio_label || ""));
+    box.append(card);
   }
-  if (t5 >= 10) {
-    const [v, c] = sorted(byV)[0];
-    if (c / t5 >= 0.6 && v !== "—") out.push({kind: "conc", key: "5xx", label: sorted(codes.get(v)).slice(0, 2).map((x) => x[0]).join("/"),
-      main: pct(c / t5) + " sur " + v, sub: nf(c) + " réponses", level: "crit", tags: [], share: c / t5, vhost: v});
-  }
-  const cls = clsSum(idx);
-  const ips = out.filter((f) => f.kind === "ip" && f.share >= 0.3);
-  const ham = out.filter((f) => f.kind === "req" && f.share >= 0.3 && (f.tags.includes("sensible") || f.label.startsWith("POST ")));
-  const badges = [];
-  if (ips.length && cls[2] / pt >= 0.5) badges.push("Scan probable");
-  else if (ips.length && ham.length) badges.push("Brute-force probable");
-  if (badges.length) for (const f of ips.concat(ham)) f.level = "crit";
-  else if (out.some((f) => f.kind === "ua" && f.tags.includes("bot") && f.share >= 0.3)) badges.push("Bot");
-  if (cls[3] / pt >= 0.15) badges.push("Erreurs 5xx");
-  out.sort((x, y) => ORDER[x.level] - ORDER[y.level] || y.share - x.share);
-  for (const f of out) f.verify = commandsFor(f.kind, f.label);
-  const level = out.some((f) => f.level === "crit") || cls[3] / pt >= 0.15 ? "crit" : out.length ? "warn" : "ok";
-  return {findings: out.slice(0, 7), ref, side, cls, pt, badges: badges.length ? badges : [out.length ? "Écart" : "Rien de saillant"], level};
 }
 
-// ------------------------------------------------------------------ timeline
+// ------------------------------------------------------------------ timeline (silhouette fantôme)
 const svg = $("tl-svg");
-const vIndex = (v) => S.vhosts.indexOf(v);
 let geo = null, gSel = null, drag = null;
-function bucket(i) {
-  let arr = S.cls[i];
-  if (st.vhost !== null) {
-    const j = vIndex(st.vhost); arr = [0, 0, 0, 0, 0];
-    for (const row of S.vcls[i]) if (row[0] === j) { arr = row.slice(1); break; }
-  }
-  if (st.cls !== null) arr = arr.map((c, k) => (k === st.cls ? c : 0));
-  return arr;
-}
 function draw() {
-  const W = Math.max(260, Math.round(svg.getBoundingClientRect().width || 600)), H = 170;
-  const L = 40, R = 6, T = 8, B = 22, bw = (W - L - R) / N;
+  const W = Math.max(260, Math.round(svg.getBoundingClientRect().width || 600)), H = 132;
+  const L = 40, Rr = 6, T = 6, B = 18, bw = (W - L - Rr) / N;
   svg.setAttribute("viewBox", "0 0 " + W + " " + H);
   svg.replaceChildren();
-  const vals = []; let max = 1;
-  for (let i = 0; i < N; i++) { const v = bucket(i); vals.push(v); const t = v[0] + v[1] + v[2] + v[3] + v[4]; if (t > max) max = t; }
-  max *= 1.08;
+  const tl = R.timeline.cls, ghost = R.timeline.ghost;
+  let max = 1; for (let i = 0; i < N; i++) max = Math.max(max, ghost[i] || 0, tl[i].reduce((s, x) => s + x, 0));
+  max *= 1.06;
   const y = (v) => T + (H - T - B) * (1 - v / max);
-  geo = {W, H, L, R, T, B, bw, y};
-  for (const p of D.peaks) svg.append(sv("rect", {x: L + p.a * bw, y: T, width: Math.max(2, (p.b - p.a + 1) * bw), height: H - T - B, fill: "#d96542", "fill-opacity": 0.13}));
+  geo = {W, H, L, T, B, bw};
   for (const f of [0, 0.5, 1]) {
-    const v = (max / 1.08) * f, yy = y(v);
-    svg.append(sv("line", {x1: L, x2: W - R, y1: yy, y2: yy, stroke: "#b999c7", "stroke-opacity": 0.14}));
+    const v = (max / 1.06) * f, yy = y(v);
+    svg.append(sv("line", {x1: L, x2: W - Rr, y1: yy, y2: yy, stroke: "#b999c7", "stroke-opacity": 0.12}));
     const t = sv("text", {x: L - 6, y: yy + 4, "text-anchor": "end", fill: "#aaa1ae", "font-size": 10.5});
-    t.textContent = nf(v / stepMin); svg.append(t);
+    t.textContent = nf(v / (STEP / 60)); svg.append(t);
   }
-  const paths = ["", "", "", "", ""], w = Math.max(0.6, bw - (bw > 3 ? 1 : 0));
+  const w = Math.max(0.6, bw - (bw > 3 ? 1 : 0));
+  let gp = "";
+  for (let i = 0; i < N; i++) if (ghost[i]) gp += "M" + (L + i * bw).toFixed(2) + " " + y(ghost[i]).toFixed(2) + "h" + w.toFixed(2) + "V" + y(0).toFixed(2) + "h" + (-w).toFixed(2) + "Z";
+  if (gp) svg.append(sv("path", {d: gp, fill: GHOST_FILL, "fill-opacity": GHOST_OPACITY}));
+  const paths = ["", "", "", "", ""];
   for (let i = 0; i < N; i++) {
     let base = 0; const x = (L + i * bw).toFixed(2);
     for (let k = 0; k < 5; k++) {
-      const c = vals[i][k]; if (!c) continue;
+      const c = tl[i][k]; if (!c) continue;
       const y0 = y(base), y1 = y(base + c); base += c;
       paths[k] += "M" + x + " " + y1.toFixed(2) + "h" + w.toFixed(2) + "V" + y0.toFixed(2) + "h" + (-w).toFixed(2) + "Z";
     }
   }
-  paths.forEach((d, k) => { if (d) svg.append(sv("path", {d, fill: COLORS[k]})); });
-  if (st.vhost === null && st.cls === null && S.threshold && S.threshold < max) {
-    const yy = y(S.threshold);
-    svg.append(sv("line", {x1: L, x2: W - R, y1: yy, y2: yy, stroke: "#d96542", "stroke-dasharray": "4 4", "stroke-opacity": 0.8}));
-  }
+  paths.forEach((d, k) => { if (d) svg.append(sv("path", {d, fill: HCOL[k]})); });
   const ticks = Math.max(2, Math.floor((W - L) / 120));
   for (let t = 0; t <= ticks; t++) {
     const i = Math.min(N - 1, Math.round((t / ticks) * (N - 1)));
-    const lab = sv("text", {x: L + i * bw + bw / 2, y: H - 6, "text-anchor": t === 0 ? "start" : t === ticks ? "end" : "middle", fill: "#aaa1ae", "font-size": 10.5});
-    const ts = tsOf(i);
-    lab.textContent = (t === 0 || hm(ts) < hm(tsOf(Math.max(0, Math.round(((t - 1) / ticks) * (N - 1)))))) ? dm(ts) + " " + hm(ts) : hm(ts);
+    const lab = sv("text", {x: L + i * bw + bw / 2, y: H - 4, "text-anchor": t === 0 ? "start" : t === ticks ? "end" : "middle", fill: "#aaa1ae", "font-size": 10.5});
+    lab.textContent = t === 0 ? dm(tsOf(i)) + " " + hm(tsOf(i)) : hm(tsOf(i));
     svg.append(lab);
   }
   gSel = sv("g", {}); svg.append(gSel);
   drawSel();
 }
 function drawSel() {
-  if (!gSel) return;
+  if (!gSel || !geo) return;
   gSel.replaceChildren();
-  const {L, T, H, B, bw} = geo;
-  if (st.ref && st.ref.length) {
-    const a = Math.min(...st.ref), b = Math.max(...st.ref);
-    gSel.append(sv("rect", {x: L + a * bw, y: H - B + 1, width: Math.max(2, (b - a + 1) * bw), height: 3, fill: "#aaa1ae", "fill-opacity": 0.7}));
-  }
-  if (st.a === 0 && st.b === N - 1 && !drag) return;
-  gSel.append(sv("rect", {x: L + st.a * bw, y: T, width: Math.max(2, (st.b - st.a + 1) * bw), height: H - T - B,
-    fill: "#f5f1f4", "fill-opacity": 0.07, stroke: "#f5f1f4", "stroke-opacity": 0.8, "stroke-width": 1, "stroke-dasharray": "3 3"}));
+  const {L, T, H, B, bw} = geo, w = R.window || {}, bl = R.baseline || {};
+  if (bl.a !== null && bl.a !== undefined) gSel.append(sv("rect", {x: L + bl.a * bw, y: H - B + 1, width: Math.max(2, (bl.b - bl.a + 1) * bw), height: 3, fill: "#aaa1ae", "fill-opacity": 0.7}));
+  const a = drag && drag.moved ? drag.a : w.a, b = drag && drag.moved ? drag.b : w.b;
+  if (!(w.selected || (drag && drag.moved))) return;
+  gSel.append(sv("rect", {x: L + a * bw, y: T, width: Math.max(2, (b - a + 1) * bw), height: H - T - B, fill: "#f5f1f4", "fill-opacity": 0.06, stroke: "#f5f1f4", "stroke-opacity": 0.8, "stroke-width": 1, "stroke-dasharray": "3 3"}));
 }
 function idxAt(ev) {
   const r = svg.getBoundingClientRect(), x = ((ev.clientX - r.left) * geo.W) / r.width;
   return Math.max(0, Math.min(N - 1, Math.floor((x - geo.L) / geo.bw)));
 }
 function readout(i) {
-  const v = bucket(i), t = v.reduce((s, x) => s + x, 0);
-  $("readout").textContent = dm(tsOf(i)) + " " + span(i, i) + " · " + nf(t / stepMin) + " req/min · 4xx " + (t ? pct(v[2] / t) : "—") + " · 5xx " + (t ? pct(v[3] / t) : "—");
+  const v = R.timeline.cls[i], t = v.reduce((s, x) => s + x, 0), g = R.timeline.ghost[i] || 0, m = STEP / 60;
+  $("readout").textContent = dm(tsOf(i)) + " " + span(i, i) + " · filtré " + nf(t / m) + " req/min · total " + nf(g / m) + " req/min · 4xx " + (t ? pct(v[2] / t) : "—") + " · 5xx " + (t ? pct(v[3] / t) : "—");
 }
-const peakAt = (i) => D.peaks.find((p) => i >= p.a && i <= p.b) || null;
-svg.addEventListener("pointerdown", (ev) => {
-  if (ev.button !== 0) return;
-  ev.preventDefault();
-  drag = {start: idxAt(ev), moved: false};
-  svg.setPointerCapture(ev.pointerId);
-});
+const peaksShown = () => (R.timeline.peaks && R.timeline.peaks.length ? R.timeline.peaks : R.timeline.global_peaks || []);
+const peakAt = (i) => peaksShown().find((p) => i >= p.a && i <= p.b) || null;
+svg.addEventListener("pointerdown", (ev) => { if (ev.button !== 0 || !geo) return; ev.preventDefault(); const i = idxAt(ev); drag = {start: i, a: i, b: i, moved: false}; svg.setPointerCapture(ev.pointerId); });
 svg.addEventListener("pointermove", (ev) => {
+  if (!geo) return;
   const i = idxAt(ev); readout(i);
   if (!drag) return;
   if (i !== drag.start) drag.moved = true;
-  if (drag.moved) { st.a = Math.min(i, drag.start); st.b = Math.max(i, drag.start); drawSel(); }
+  drag.a = Math.min(i, drag.start); drag.b = Math.max(i, drag.start); drawSel();
 });
 svg.addEventListener("pointerup", (ev) => {
   if (!drag) return;
-  const i = idxAt(ev), d = drag; drag = null;
-  if (d.moved) select(Math.min(i, d.start), Math.max(i, d.start), null);
-  else { const p = peakAt(i); if (p) select(p.a, p.b, p); else select(i, i, null); }
+  const d = drag; drag = null;
+  if (d.moved) setTime(d.a, d.b);
+  else { const p = peakAt(idxAt(ev)); if (p) setTime(p.a, p.b); }
 });
 svg.addEventListener("pointercancel", () => { drag = null; drawSel(); });
+svg.addEventListener("dblclick", () => clearTime());
 svg.addEventListener("keydown", (ev) => {
   if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-  ev.preventDefault();
-  const i = Math.max(0, Math.min(N - 1, (ev.key === "ArrowLeft" ? st.a - 1 : st.b + 1)));
-  select(i, i, null); readout(i);
+  ev.preventDefault(); ev.stopPropagation();
+  const w = R.window, d = ev.key === "ArrowLeft" ? -1 : 1;
+  const a = Math.max(0, Math.min(N - 1, w.a + d)), b = Math.max(0, Math.min(N - 1, w.b + d));
+  setTime(a, b); readout(a);
+});
+function renderPeaks() {
+  const box = $("peaks"); box.replaceChildren();
+  const w = R.window || {};
+  peaksShown().slice(0, 9).forEach((p, k) => {
+    const on = w.selected && w.a === p.a && w.b === p.b;
+    const b = btn("pk " + (p.level || "warn"), (on ? "● " : "") + "Pic " + (k + 1) + " · " + p.label, () => setTime(p.a, p.b), "Touche " + (k + 1));
+    b.setAttribute("aria-pressed", String(on)); box.append(b);
+  });
+  const all = btn("pk", "Tout", () => clearTime(), "Touche 0 · double-clic sur la timeline");
+  all.setAttribute("aria-pressed", String(!w.selected)); box.append(all);
+}
+
+// ------------------------------------------------------------------ facettes
+const FACETS = [
+  {id: "vhost", title: "Vhosts", dim: "vhost"},
+  {id: "bot", title: "Bots & UA", dim: "agent"},
+  {id: "status", title: "Codes HTTP", dim: "status"},
+  {id: "uri", title: "URI (motifs)", dim: "uri"},
+  {id: "ip", title: "IP / réseaux", dim: "ip"},
+];
+function ratioOf(r) {
+  if (!R.window || !R.window.selected || !R.baseline || R.baseline.a === null || R.baseline.a === undefined) return null;
+  const wm = (R.window.b - R.window.a + 1), bm = (R.baseline.b - R.baseline.a + 1);
+  if (!r.b) return r.n ? Infinity : null;
+  return (r.n / wm) / (r.b / bm);
+}
+function sortRows(rows, total) {
+  if (sortBy !== "base") return rows;
+  const score = (r) => { const x = ratioOf(r); return r.n >= 0.01 * total && x !== null ? (x === Infinity ? 1e9 : x) : -1; };
+  return [...rows].sort((p, q) => score(q) - score(p) || q.n - p.n);
+}
+function rowState(dim, v) { return (st.inc[dim] || []).includes(v) ? "on-inc" : (st.exc[dim] || []).includes(v) ? "on-exc" : ""; }
+function frow(dim, value, label, r, extra) {
+  const row = el("div", "frow " + rowState(dim, value) + (extra && extra.sub ? " sub" : ""));
+  const v = el("button", "fv");
+  v.type = "button"; v.dataset.dim = dim; v.dataset.val = value;
+  if (extra && extra.prefix) v.append(extra.prefix);
+  v.append(label);
+  v.title = value + " · clic : inclure · Alt+clic ou − : exclure";
+  v.addEventListener("click", (ev) => addFilter(dim, value, ev.altKey));
+  const x = ratioOf(r);
+  const minus = btn("fx", "−", () => addFilter(dim, value, true), "Exclure (−)");
+  minus.tabIndex = -1;
+  row.append(v, el("span", "n", nf(r.n)), el("span", "p", pct(r.share || 0)), el("span", "x" + (x !== null && x >= 3 ? " up" : ""), fx(x)), minus);
+  return row;
+}
+function facetCard(f) {
+  const data = (R.facets || {})[f.id] || {rows: [], total: 0};
+  const card = el("section", "card facet");
+  card.dataset.facet = f.id;
+  const head = el("div", "fhead", el("h2", null, f.title));
+  if (data.note) head.append(el("span", "truth-b", "◆ " + data.note));
+  if (f.id === "bot") head.append(el("span", "truth-b", "◆ " + (R.unverified || UI.unverified)));
+  if (f.id === "ip" && !R.local) {
+    for (const [k, lab] of [["ip", "IP"], ["24", "/24·/64"], ["16", "/16·/48"]]) {
+      const t = btn("tog", lab, () => commit(() => { st.net = k; }), "Grain réseau");
+      t.setAttribute("aria-pressed", String(st.net === k)); head.append(t);
+    }
+  }
+  card.append(head);
+  const body = el("div", "rows");
+  const limit = open.facets[f.id] ? 50 : 5;
+  if (f.id === "bot") renderBot(body, data, limit);
+  else {
+    const rows = sortRows(data.rows || [], data.total || 0);
+    for (const r of rows.slice(0, limit)) {
+      let prefix = null, value = r.v;
+      if (f.id === "status") {
+        const k = /^\dxx$/.test(r.v) ? HCLS.indexOf(r.v) : Math.max(0, Math.min(4, Math.floor(+r.v / 100) - 2));
+        const sw = el("i", "sw"); sw.style.background = HCOL[k]; prefix = sw;
+      }
+      const label = f.id === "uri" && r.variants ? r.v + "  (" + nf(r.variants) + " variantes)" : r.v;
+      if (f.id === "ip" && st.net !== "ip" && r.v !== "non-IP") value = r.v;
+      body.append(frow(f.dim, value, label, r, {prefix}));
+    }
+    if (!rows.length) body.append(el("div", "empty", "—"));
+    if (rows.length > 5) body.append(btn("more", open.facets[f.id] ? "− réduire" : "+ " + (rows.length - 5) + " autres", () => { open.facets[f.id] = !open.facets[f.id]; renderFacets(); }));
+  }
+  card.append(body);
+  return card;
+}
+function renderBot(body, data, limit) {
+  const fams = new Map();
+  for (const r of data.rows || []) {
+    const key = r.cls + "|" + r.fam;
+    const g = fams.get(key) || {cls: r.cls, fam: r.fam, n: 0, b: 0, hasB: false, share: 0, agents: []};
+    g.n += r.n; g.share += r.share || 0; if (r.b) { g.b += r.b; g.hasB = true; }
+    if (!r.famOnly) g.agents.push(r);
+    fams.set(key, g);
+  }
+  const groups = sortRows([...fams.values()].map((g) => ({...g, v: g.fam, b: g.hasB ? g.b : null})), data.total || 0);
+  for (const g of groups.slice(0, limit)) {
+    const key = g.cls + "|" + g.fam, opened = !!open.fams[key];
+    const tog = g.agents.length > 1 || (g.agents.length === 1 && g.agents[0].v !== g.fam) ? btn("unfold", opened ? "▾" : "▸", (ev) => { ev.stopPropagation(); open.fams[key] = !opened; renderFacets(); }, "Déplier les agents") : null;
+    const row = frow("fam", g.fam, g.fam, g, {prefix: el("span", "tag", g.cls)});
+    const label = row.firstChild, cell = el("span", "fcell");
+    label.replaceWith(cell);
+    if (tog) { tog.setAttribute("aria-expanded", String(opened)); cell.append(tog); }
+    cell.append(label);
+    body.append(row);
+    if (opened) for (const a of g.agents) body.append(frow("agent", a.v, a.v, a, {sub: true, prefix: el("span", "tag", "›")}));
+  }
+  if (!groups.length) body.append(el("div", "empty", data.note || "—"));
+  if (groups.length > 5) body.append(btn("more", open.facets.bot ? "− réduire" : "+ " + (groups.length - 5) + " autres", () => { open.facets.bot = !open.facets.bot; renderFacets(); }));
+}
+function renderFacets() {
+  const box = $("facets");
+  const focus = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("fv") ? [document.activeElement.dataset.dim, document.activeElement.dataset.val] : null;
+  box.replaceChildren(...FACETS.map(facetCard));
+  if (focus) { const t = [...box.querySelectorAll(".fv")].find((b) => b.dataset.dim === focus[0] && b.dataset.val === focus[1]); if (t) t.focus({preventScroll: true}); }
+}
+
+// ------------------------------------------------------------------ actions (mitigation)
+function primary() { return (R && R.actions || [])[0] || null; }
+function defaultTab(a) { const names = a.tabs.map((t) => t.name); return names.includes("Nginx") ? "Nginx" : names[0]; }
+function renderActionBar() {
+  const box = $("actionbar"); box.replaceChildren();
+  const a = primary();
+  box.append(el("span", "lab", "Action"));
+  if (!a) box.append(el("span", "t", MODE === "live" && !UI.disabled ? "en attente de la base de filtres…" : "vue figée : mitigation de la vue exportée seulement"));
+  else {
+    box.append(btn("btn primary", "Copier ", () => copyPrimary(), "Copier (c)"), el("span", "t", a.title + " · " + a.level));
+    box.lastChild.previousSibling.append(el("kbd", null, "c"));
+    box.append(btn("btn ghost", "▾ détails", () => togglePanel(a), "Onglets, test, retour arrière"));
+  }
+  box.append(el("span", "grow"));
+  box.append(btn("btn ghost", "zgrep ", copyZgrep, "Copier la vérification zgrep"));
+  box.lastChild.append(el("kbd", null, MODK + "+⇧L"));
+  box.append(btn("btn ghost", "Actions ", togglePalette, "Toutes les actions et l'aide"));
+  box.lastChild.append(el("kbd", null, MODK + "+K"));
+}
+function togglePanel(a, tab) {
+  if (panelState && (!a || panelState.action === a) && !tab) { panelState = null; $("panel").hidden = true; return; }
+  panelState = {action: a || primary(), tab: tab || null};
+  if (!panelState.action) { panelState = null; return; }
+  renderPanel();
+}
+function renderPanel() {
+  const p = $("panel"), s = panelState, a = s.action;
+  const live = (R.actions || []).find((x) => x.id === a.id);
+  if (live) s.action = live;
+  const act = s.action, tab = s.tab && act.tabs.some((t) => t.name === s.tab) ? s.tab : defaultTab(act);
+  s.tab = tab;
+  p.replaceChildren();
+  const head = el("div", "vrow", el("b", null, act.title), el("span", "badge b-info", act.level), el("span", "grow"), btn("btn ghost", "Fermer (Esc)", () => togglePanel()));
+  const list = el("div", "tabs");
+  for (const other of R.actions || []) if (other !== act) list.append(btn(null, other.title, () => { panelState = {action: other, tab: null}; renderPanel(); }));
+  const tabs = el("div", "tabs");
+  tabs.setAttribute("role", "tablist");
+  for (const t of act.tabs) { const b = btn(null, t.name, () => { s.tab = t.name; renderPanel(); }); b.setAttribute("role", "tab"); b.setAttribute("aria-selected", String(t.name === tab)); tabs.append(b); }
+  const cur = act.tabs.find((t) => t.name === tab);
+  p.append(head);
+  if (act.warning) p.append(el("div", "warn-l", "▲ " + act.warning));
+  p.append(tabs);
+  if (cur) {
+    if (cur.note) p.append(el("div", "note", cur.note));
+    const pre = el("pre", "code", cur.code);
+    p.append(el("div", "vrow", btn("btn primary", "Copier " + cur.name, () => copy(cur.code, cur.name))), pre);
+  }
+  if (act.test) p.append(el("div", "note", "Tester"), el("pre", "code", act.test));
+  if (act.rollback && act.rollback !== "—") p.append(el("div", "note", "Retour arrière : " + act.rollback));
+  if (list.childNodes.length) p.append(el("div", "note", "Autres actions"), list);
+  p.hidden = false;
+}
+function copyPrimary() {
+  const a = panelState ? panelState.action : primary();
+  if (!a) { toast("◆ Pas d'action pour cette vue"); return; }
+  const tab = panelState && panelState.tab ? panelState.tab : defaultTab(a);
+  const t = a.tabs.find((x) => x.name === tab) || a.tabs[0];
+  copy(t.code, t.name + " · " + a.title);
+}
+function findTab(name) {
+  for (const a of R.actions || []) { const t = a.tabs.find((x) => x.name === name); if (t) return [a, t]; }
+  return [null, null];
+}
+function copyZgrep() { const [a, t] = findTab("Vérifier"); if (t) copy(t.code, "zgrep"); else toast("◆ Pas de commande de vérification"); }
+function openSample() { const [a] = findTab("Échantillon"); if (a) togglePanel(a, "Échantillon"); else toast("◆ Échantillon : disponible avec la base de filtres"); }
+function markdown() {
+  const lines = ["## logpeek · " + (R.window && R.window.label || ""), "", "**" + ((R.verdict && R.verdict.line) || "") + "**", ""];
+  const chips = order.map(chipName); if (chips.length) lines.push("Filtres : " + chips.join(" · "), "");
+  for (const k of R.kpis || []) lines.push("- " + k.title + " : " + k.value + " · " + (k.sub || "") + " · " + (k.ratio_label || ""));
+  const a = primary();
+  if (a) { const t = a.tabs.find((x) => x.name === defaultTab(a)); lines.push("", "Action : " + a.title, "", "```", t.code, "```"); }
+  copy(lines.join("\n"), "résumé Markdown");
+}
+function reloadLogs() { const f = $("refresh-form"); if (f) f.requestSubmit(); else toast("◆ Relecture : UI locale seulement"); }
+
+// ------------------------------------------------------------------ recherche (/) et suggestions
+const input = $("q"), sugg = $("sugg");
+let suggItems = [], suggSel = -1, suggTimer = 0;
+function localCandidates(text) {
+  const t = text.toLowerCase(), out = [];
+  const add = (dim, v) => { if (String(v).toLowerCase().includes(t) && !out.some((o) => o.dim === dim && o.v === v)) out.push({dim, v}); };
+  for (const c of UI.classes || []) add("cls", c);
+  add("cls", "bot-*"); add("cls", "human-*");
+  for (const s of ["2xx", "3xx", "4xx", "5xx", "404", "429", "444", "499", "502", "503", "504"]) add("status", s);
+  const F = R && R.facets || {};
+  for (const r of (F.vhost || {}).rows || []) add("vhost", r.v);
+  for (const r of (F.bot || {}).rows || []) { add("fam", r.fam); if (!r.famOnly) add("agent", r.v); }
+  for (const r of (F.uri || {}).rows || []) add("uri", r.v);
+  for (const r of (F.ip || {}).rows || []) add("ip", r.v);
+  return out.slice(0, 30);
+}
+function showSugg(items) {
+  suggItems = items; suggSel = items.length ? 0 : -1;
+  sugg.replaceChildren();
+  items.forEach((it, k) => {
+    const b = btn(null, null, (ev) => pick(k, ev.altKey));
+    b.append(el("span", "d", DIM_LABEL[it.dim]), el("span", null, it.v));
+    b.setAttribute("role", "option"); b.setAttribute("aria-selected", String(k === suggSel));
+    b.tabIndex = -1; sugg.append(b);
+  });
+  sugg.hidden = !items.length;
+}
+function moveSugg(d) {
+  if (!suggItems.length) return;
+  suggSel = (suggSel + d + suggItems.length) % suggItems.length;
+  [...sugg.children].forEach((b, k) => b.setAttribute("aria-selected", String(k === suggSel)));
+}
+function pick(k, neg) {
+  const it = suggItems[k];
+  if (!it) return;
+  input.value = ""; showSugg([]);
+  addFilter(it.dim, it.v, neg);
+}
+input.addEventListener("input", () => {
+  const text = input.value.trim();
+  clearTimeout(suggTimer);
+  if (!text) { showSugg([]); return; }
+  const local = localCandidates(text);
+  showSugg(local);
+  if (MODE === "live" && !UI.disabled && text.length >= 2) {
+    suggTimer = setTimeout(async () => {
+      const more = [];
+      for (const facet of ["vhost", "agent", "uri", "ip"]) {
+        try {
+          const r = await fetch("/api/values?facet=" + facet + "&prefix=" + encodeURIComponent(text), {headers: {"X-Logpeek": "1"}, credentials: "same-origin"});
+          if (r.ok) for (const v of (await r.json()).values) more.push({dim: facet, v});
+        } catch (e) { /* hors ligne : suggestions locales seulement */ }
+      }
+      if (input.value.trim() !== text) return;
+      const merged = [...local];
+      for (const m of more) if (!merged.some((o) => o.dim === m.dim && o.v === m.v)) merged.push(m);
+      showSugg(merged.slice(0, 40));
+    }, 120);
+  }
+});
+input.addEventListener("keydown", (ev) => {
+  if (ev.key === "ArrowDown") { ev.preventDefault(); moveSugg(1); }
+  else if (ev.key === "ArrowUp") { ev.preventDefault(); moveSugg(-1); }
+  else if (ev.key === "Enter") {
+    ev.preventDefault();
+    if (suggSel >= 0) pick(suggSel, ev.altKey);
+    else if (input.value.trim()) { const text = input.value.trim().slice(0, 128); input.value = ""; commit(() => { st.q = text; dropOrder("q"); order.push("q"); }); }
+  }
+});
+input.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== input) sugg.hidden = true; }, 150));
+$("clear").addEventListener("click", clearAll);
+const exportForm = $("export-form");
+if (exportForm) exportForm.addEventListener("submit", () => {
+  for (const old of exportForm.querySelectorAll("input")) old.remove();
+  for (const [k, v] of new URLSearchParams(qsOf(st))) { const i = el("input"); i.type = "hidden"; i.name = k; i.value = v; exportForm.append(i); }
 });
 
-// ------------------------------------------------------------------ sélection & panneaux
-function select(a, b, peak) {
-  st.a = a; st.b = b; st.peak = peak; st.prof = null;
-  renderLeft(); renderRight(); drawSel(); renderPeakChips();
+// ------------------------------------------------------------------ Mod+K : actions et aide
+const KEYMAP = [
+  {keys: "/", label: "Rechercher / ajouter un filtre", run: () => { input.focus(); input.select(); }},
+  {keys: "↵", label: "Inclure la ligne focalisée · sinon isoler le verdict", run: isolate},
+  {keys: "- · Alt+↵", label: "Exclure la ligne focalisée", run: () => excludeFocused()},
+  {keys: "↑ ↓ · ← →", label: "Se déplacer dans une facette · entre facettes"},
+  {keys: "i", label: "Inverser le chip focalisé (+ ⇄ −)", run: () => invertFocused()},
+  {keys: "Esc", label: "Reculer d'une couche (panneau, recherche, dernier chip)", run: () => escLayer()},
+  {keys: IS_MAC ? "⌘Esc" : "⇧Esc", label: "Tout effacer", run: clearAll},
+  {keys: MODK + "+Z", label: "Annuler", run: undo},
+  {keys: "1–9 · 0", label: "Aller au pic N · tout", run: null},
+  {keys: "c", label: "Copier la mitigation", run: () => copyPrimary()},
+  {keys: MODK + "+⇧L", label: "Copier la vérification zgrep", run: copyZgrep},
+  {keys: MODK + "+⇧M", label: "Copier le résumé Markdown", run: markdown},
+  {keys: "r", label: "Relire (UI locale)", run: reloadLogs},
+  {keys: "l", label: "Échantillon de lignes brutes (commande, 10 lignes)", run: openSample},
+  {keys: MODK + "+K", label: "Actions et aide", run: null},
+];
+let palSel = 0, palItems = [];
+function paletteItems(text) {
+  const items = KEYMAP.filter((k) => k.run).map((k) => ({label: k.label, keys: k.keys, run: k.run}));
+  items.push({label: sortBy === "base" ? "Trier les facettes par volume" : "Trier les facettes par ×baseline", keys: "", run: () => { sortBy = sortBy === "base" ? "n" : "base"; renderFacets(); }});
+  peaksShown().slice(0, 9).forEach((p, k) => items.push({label: "Aller au pic " + (k + 1) + " · " + p.label, keys: String(k + 1), run: () => setTime(p.a, p.b)}));
+  for (const a of R && R.actions || []) items.push({label: "Mitigation : " + a.title, keys: a === primary() ? "c" : "", run: () => togglePanel(a)});
+  const t = text.toLowerCase();
+  return items.filter((i) => !t || i.label.toLowerCase().includes(t));
 }
-function renderPeakChips() {
-  const box = $("peaks"); box.replaceChildren();
-  for (const p of D.peaks) {
-    const b = el("button", "pk " + p.level, "Pic " + p.id + " · " + p.label);
-    b.type = "button"; b.setAttribute("aria-pressed", String(st.peak === p));
-    b.addEventListener("click", () => select(p.a, p.b, p));
-    box.append(b);
+function togglePalette() {
+  const p = $("palette");
+  if (!p.hidden) { p.hidden = true; return; }
+  p.replaceChildren();
+  const inp = el("input"); inp.type = "search"; inp.placeholder = "Action…"; inp.setAttribute("aria-label", "Rechercher une action");
+  const list = el("div", "list");
+  const help = el("div", "note", "Touches seules inactives pendant la saisie · aucune navigation hjkl · Alt+clic jamais seul (bouton − visible)");
+  const fill = () => {
+    palItems = paletteItems(inp.value); palSel = Math.min(palSel, Math.max(0, palItems.length - 1));
+    list.replaceChildren(...palItems.map((it, k) => { const b = btn(null, null, () => runPal(k)); b.append(el("span", null, it.label), el("kbd", null, it.keys || "↵")); b.setAttribute("aria-selected", String(k === palSel)); b.tabIndex = -1; return b; }));
+  };
+  inp.addEventListener("input", () => { palSel = 0; fill(); });
+  inp.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") { ev.preventDefault(); palSel = (palSel + (ev.key === "ArrowDown" ? 1 : -1) + palItems.length) % Math.max(1, palItems.length); fill(); }
+    else if (ev.key === "Enter") { ev.preventDefault(); runPal(palSel); }
+  });
+  p.append(inp, list, help); p.hidden = false; fill(); inp.focus();
+}
+function runPal(k) { const it = palItems[k]; $("palette").hidden = true; if (it && it.run) it.run(); }
+
+// ------------------------------------------------------------------ clavier (AZERTY sans Vim, Item 32)
+function focusedRow() { const a = document.activeElement; return a && a.classList && a.classList.contains("fv") ? a : null; }
+function excludeFocused() { const f = focusedRow(); if (f) addFilter(f.dataset.dim, f.dataset.val, true); }
+function invertFocused() {
+  const a = document.activeElement, chip = a && a.closest ? a.closest(".fchip") : null;
+  if (chip && chip.dataset.dim) { invertDim(chip.dataset.side, chip.dataset.dim); return; }
+  const last = [...order].reverse().find((k) => k.includes("|"));
+  if (last) { const [side, dim] = last.split("|"); invertDim(side, dim); }
+}
+function escLayer() {
+  if (!$("palette").hidden) { $("palette").hidden = true; return; }
+  if (panelState) { togglePanel(); return; }
+  if (document.activeElement === input) {
+    if (input.value) { input.value = ""; showSugg([]); return; }
+    input.blur(); return;
   }
-  const all = el("button", "pk", "Tout");
-  all.type = "button"; all.setAttribute("aria-pressed", String(!st.peak && st.a === 0 && st.b === N - 1));
-  all.addEventListener("click", () => select(0, N - 1, null));
-  box.append(all);
+  removeLast();
 }
-function factLine(f) {
-  const val = f.kind === "ip" || f.kind === "vhost" || f.kind === "conc"
-    ? lk(f.label, () => openProfile(f.kind === "conc" ? "vhost" : f.kind, f.kind === "conc" ? f.vhost : f.label))
-    : el("span", "val mono", f.label);
-  if (val.tagName === "SPAN") val.title = f.label;
-  const tags = f.tags && f.tags.length ? el("span", "tags", ...f.tags.map((t) => el("span", "badge b-tag", t))) : null;
-  const left = el("span", "val", val, tags);
-  const row = el("div", "fact-l", badge(f.key, f.level), left, el("span", "nums", el("b", null, f.main), el("span", null, f.sub)));
-  return el("div", "fact", row, verifyBlock(f.verify || []));
+function moveFocus(ev) {
+  const cur = focusedRow();
+  const cards = [...document.querySelectorAll("#facets .facet")];
+  if (!cur) { if (ev.key === "ArrowDown" || ev.key === "ArrowRight") { const f = document.querySelector("#facets .fv"); if (f) { ev.preventDefault(); f.focus(); } } return; }
+  ev.preventDefault();
+  const card = cur.closest(".facet"), rows = [...card.querySelectorAll(".fv")], i = rows.indexOf(cur);
+  if (ev.key === "ArrowDown" && rows[i + 1]) rows[i + 1].focus();
+  else if (ev.key === "ArrowUp" && rows[i - 1]) rows[i - 1].focus();
+  else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+    const c = cards[cards.indexOf(card) + (ev.key === "ArrowRight" ? 1 : -1)];
+    const t = c && c.querySelector(".fv"); if (t) t.focus();
+  }
 }
-function renderLeft() {
-  const box = $("changes"); box.replaceChildren();
-  const whole = !st.peak && st.a === 0 && st.b === N - 1;
-  if (whole) {
-    box.append(el("h2", null, D.peaks.length ? "Ce qui a changé pendant le pic" : "Fenêtre entière"));
-    box.append(el("div", "selhead", badge(D.peaks.length ? "Choisir un pic" : "Aucun pic", D.peaks.length ? "info" : "ok"),
-      el("span", "muted", D.peaks.length ? "clic sur une zone orange ou glisser" : "glisser pour comparer une période")));
-    st.ref = null;
+document.addEventListener("keydown", (ev) => {
+  const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
+  const key = ev.key || "", lower = key.toLowerCase();
+  const typing = isTyping(ev.target);
+  if (mod && !ev.altKey && !ev.shiftKey && lower === "k") { ev.preventDefault(); togglePalette(); return; }
+  if (key === "Escape") {
+    if (ev.shiftKey || (IS_MAC && ev.metaKey)) { ev.preventDefault(); clearAll(); return; }
+    if (typing && ev.target !== input) { if (!$("palette").hidden) { $("palette").hidden = true; ev.preventDefault(); } return; }
+    ev.preventDefault(); escLayer(); return;
+  }
+  if (mod && ev.shiftKey && !ev.altKey && lower === "l") { ev.preventDefault(); copyZgrep(); return; }
+  if (mod && ev.shiftKey && !ev.altKey && lower === "m") { ev.preventDefault(); markdown(); return; }
+  if (typing) return;                                   // touches seules neutralisées pendant la saisie
+  if (mod && !ev.shiftKey && !ev.altKey && lower === "z") { ev.preventDefault(); undo(); return; }
+  if (mod || (ev.altKey && key !== "Enter") || !$("palette").hidden) return;
+  if (key === "Enter") {
+    if (ev.altKey) { ev.preventDefault(); excludeFocused(); return; }
+    if (!document.activeElement || document.activeElement === document.body) { ev.preventDefault(); isolate(); }
     return;
   }
-  let res;
-  if (st.peak) {
-    const p = st.peak;
-    res = {findings: p.findings, side: p.ref.side, badges: p.badges, level: p.level, pt: p.requests,
-           ref: p.ref.a === null ? [] : range(p.ref.a, p.ref.b), cls: p.cls};
-  } else res = diffJS(st.a, st.b);
-  st.ref = res.ref;
-  box.append(el("h2", null, st.peak ? "Ce qui a changé pendant le pic" : "Ce qui a changé sur la sélection"));
-  const rpm = Math.max(...range(st.a, st.b).map((i) => S.total[i])) / stepMin;
-  const head = el("div", "selhead", ...res.badges.map((b) => badge(b, res.level)), el("span", "t", span(st.a, st.b)));
-  if (st.peak && st.peak.factor) head.append(el("span", "muted", "×" + String(st.peak.factor).replace(".", ",")));
-  head.append(el("span", "muted", nf(rpm) + " req/min max"));
-  box.append(head);
-  box.append(el("div", "muted", "vs " + (res.ref.length ? span(Math.min(...res.ref), Math.max(...res.ref)) : "—") + " (" + res.side + ")"));
-  if (!res.findings.length) box.append(el("div", "empty", "Rien de saillant vs la période de référence"));
-  for (const f of res.findings) box.append(factLine(f));
-  if (st.peak && st.peak.verify && st.peak.verify.length) box.append(el("div", "fact", el("span", "muted", "Minute la plus chargée"), verifyBlock(st.peak.verify)));
-}
-function renderFilters() {
-  const box = $("filters"); box.replaceChildren();
-  box.append(el("h2", null, "Filtrer la timeline"));
-  const vrow = el("div", "fchips"), crow = el("div", "fchips");
-  const chip = (label, pressed, onClick, title) => {
-    const b = el("button", "fchip", label); b.type = "button"; b.setAttribute("aria-pressed", String(pressed));
-    if (title) b.title = title;
-    b.addEventListener("click", onClick); return b;
-  };
-  vrow.append(chip("Tous vhosts", st.vhost === null, () => { st.vhost = null; renderFilters(); draw(); }));
-  for (const v of S.vhosts.slice(0, 10)) vrow.append(chip(v, st.vhost === v, () => { st.vhost = st.vhost === v ? null : v; renderFilters(); draw(); }, v));
-  crow.append(chip("Tous codes", st.cls === null, () => { st.cls = null; renderFilters(); draw(); }));
-  CLS.slice(0, 4).forEach((c, k) => crow.append(chip(c, st.cls === k, () => { st.cls = st.cls === k ? null : k; renderFilters(); draw(); })));
-  box.append(vrow, crow);
-}
-function rowsCard(title, d, idx, n, clickable) {
-  const card = el("section", "card");
-  card.append(el("h2", null, title));
-  const m = sumDim(d, idx), t = total(idx), rows = el("div", "rows");
-  const list = sorted(m).slice(0, n);
-  if (!list.length) rows.append(el("div", "empty", "—"));
-  for (const [label, c] of list) {
-    const share = t ? c / t : 0;
-    const name = clickable ? lk(label, () => openProfile(d, label)) : el("span", "val mono", label);
-    if (!clickable) name.title = label;
-    const bar = el("div", "bar" + (d === "status" ? (+label >= 500 ? " crit" : +label >= 400 ? " warn" : "") : share >= 0.3 ? " warn" : ""), el("i"));
-    bar.firstChild.style.width = Math.max(1, share * 100).toFixed(1) + "%";
-    rows.append(el("div", "row", name, el("span", "n", nf(c)), el("span", "s", pct(share)), bar));
+  if (key.startsWith("Arrow") && ev.target !== svg) { moveFocus(ev); return; }
+  const digit = /^(?:Digit|Numpad)([0-9])$/.exec(ev.code || "");    // event.code : sans ⇧ en AZERTY
+  if (digit) {
+    ev.preventDefault();
+    const k = +digit[1];
+    if (k === 0) clearTime();
+    else { const p = peaksShown()[k - 1]; if (p) setTime(p.a, p.b); else toast("◆ Pas de pic " + k); }
+    return;
   }
-  card.append(rows);
-  if (list.length) card.append(verifyBlock(commandsFor(d, list[0][0])));
-  return card;
-}
-function codesCard(idx) {
-  const card = el("section", "card");
-  card.append(el("h2", null, "Codes HTTP"));
-  const m = sumDim("status", idx), t = total(idx), box = el("div", "codes");
-  for (const [code, c] of sorted(m).slice(0, 12)) {
-    const sw = el("i"); sw.style.background = COLORS[Math.max(0, Math.min(4, Math.floor(+code / 100) - 2))];
-    box.append(el("span", "code", sw, el("b", null, code), el("span", "muted", pct(t ? c / t : 0))));
-  }
-  card.append(box);
-  const top5 = sorted(m).find(([code]) => +code >= 500);
-  if (top5) card.append(verifyBlock(commandsFor("status", top5[0])));
-  return card;
-}
-function renderRight() {
-  const box = $("detail"); box.replaceChildren();
-  if (st.prof) return renderProfile(box);
-  const idx = range(st.a, st.b), t = total(idx), cls = clsSum(idx);
-  const head = el("section", "card");
-  head.append(el("h2", null, st.a === 0 && st.b === N - 1 ? "Fenêtre entière" : "Fenêtre " + span(st.a, st.b)));
-  const kv = el("dl", "kv");
-  const add = (k, v) => kv.append(el("dt", null, k), el("dd", null, v));
-  add("Requêtes", nf(t));
-  add("Débit moyen", nf(t / (idx.length * stepMin)) + " req/min");
-  add("4xx · 5xx", (t ? pct(cls[2] / t) : "—") + " · " + (t ? pct(cls[3] / t) : "—"));
-  add("Période", dm(tsOf(st.a)) + " " + span(st.a, st.b));
-  head.append(kv);
-  box.append(head, rowsCard("Top IPs", "ip", idx, 8, true), rowsCard("Top URLs", "req", idx, 8, false),
-    rowsCard("Top vhosts", "vhost", idx, 8, true), codesCard(idx));
-}
-function openProfile(kind, label) {
-  st.prof = {kind, label};
-  renderRight();
-}
-function miniList(title, rows, tot, kind) {
-  const frag = el("div");
-  frag.append(el("h3", null, title));
-  const box = el("div", "rows");
-  for (const [label, c] of rows) {
-    const name = kind ? lk(label, () => openProfile(kind, label)) : el("span", "val mono", label);
-    if (!kind) name.title = label;
-    box.append(el("div", "row", name, el("span", "n", nf(c)), el("span", "s", pct(tot ? c / tot : 0))));
-  }
-  if (!rows.length) box.append(el("div", "empty", "—"));
-  frag.append(box);
-  return frag;
-}
-function renderProfile(box) {
-  const {kind, label} = st.prof;
-  const card = el("section", "card");
-  const back = el("button", "btn", "← Fenêtre"); back.type = "button";
-  back.addEventListener("click", () => { st.prof = null; renderRight(); });
-  card.append(el("div", "dhead", back, badge(kind === "ip" ? "IP" : "Vhost", "info"), el("span", "t", label)));
-  const p = ((D.profiles || {})[kind] || {})[label];
-  const kv = el("dl", "kv");
-  const add = (k, v) => kv.append(el("dt", null, k), el("dd", null, v));
-  if (!p) {
-    const idx = range(st.a, st.b), m = sumDim(kind, idx), c = m.get(label) || 0;
-    add("Sur la fenêtre", nf(c) + " req");
-    card.append(kv, el("div", "empty", "Profil complet non calculé (hors top)"));
-  } else if (kind === "ip") {
-    add("Requêtes", nf(p.total) + " · " + pct(p.share));
-    add("Première vue", dm(p.first) + " " + hm(p.first));
-    add("Dernière vue", dm(p.last) + " " + hm(p.last));
-    add("Nœuds", p.node.map((x) => x[0]).join(", "));
-    card.append(kv, miniList("URLs", p.req, p.total), miniList("Codes", p.status, p.total),
-      miniList("User-Agents", p.ua, p.total), miniList("Vhosts", p.vhost, p.total, "vhost"));
-  } else {
-    add("Requêtes", nf(p.total) + " · " + pct(p.share));
-    const e5 = p.status.filter((x) => +x[0] >= 500).reduce((s, x) => s + x[1], 0);
-    add("5xx", nf(e5) + " · " + pct(p.total ? e5 / p.total : 0));
-    add("Nœuds", p.node.map((x) => x[0]).join(", "));
-    card.append(kv, miniList("Codes", p.status, p.total), miniList("Top IPs", p.ip, p.total, "ip"), miniList("Top URLs", p.req, p.total));
-  }
-  card.append(verifyBlock(commandsFor(kind, label)));
-  box.append(card);
-}
+  if (key === "/") { ev.preventDefault(); input.focus(); input.select(); return; }
+  if (key === "-") { ev.preventDefault(); excludeFocused(); return; }
+  if (key === "c") { ev.preventDefault(); copyPrimary(); return; }
+  if (key === "i") { ev.preventDefault(); invertFocused(); return; }
+  if (key === "r") { ev.preventDefault(); reloadLogs(); return; }
+  if (key === "l") { ev.preventDefault(); openSample(); }
+});
 
 // ------------------------------------------------------------------ démarrage
 const legend = $("legend");
-CLS.slice(0, 4).forEach((c, k) => { const i = el("i"); i.style.background = COLORS[k]; legend.append(el("span", null, i, c)); });
-renderFilters();
-draw();
-const first = D.peaks.find((p) => p.id === D.verdict.peak);
-if (first) select(first.a, first.b, first); else select(0, N - 1, null);
-readout(first ? first.a : N - 1);
+HCLS.slice(0, 4).forEach((c, k) => { const i = el("i"); i.style.background = HCOL[k]; legend.append(el("span", null, i, c)); });
+{ const i = el("i"); i.style.background = "rgb(185 153 199 / 0.28)"; legend.append(el("span", null, i, "total (fantôme)")); }
+if (!loadHash()) {
+  const view = UI.view;
+  if (view && view.window && view.window.selected) { st.from = view.window.from; st.to = view.window.to; order = ["time"]; }
+  else {
+    const first = (D.peaks || []).find((p) => p.id === D.verdict.peak);      // D9 : pire pic pré-sélectionné
+    if (first) { st.from = tsOf(first.a); st.to = tsOf(first.b + 1); order = ["time"]; }
+  }
+  saveHash();
+}
+refresh();
 let rz = 0;
-new ResizeObserver(() => { cancelAnimationFrame(rz); rz = requestAnimationFrame(draw); }).observe($("tl"));
+new ResizeObserver(() => { cancelAnimationFrame(rz); rz = requestAnimationFrame(() => { if (R) draw(); }); }).observe($("tl"));
 })();
 """
