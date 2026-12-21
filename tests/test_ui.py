@@ -133,9 +133,9 @@ class LayoutTests(unittest.TestCase):
         self.assertLess(page.index('id="kpis"'), page.index('id="tl-svg"'))
         self.assertLess(page.index('id="tl-svg"'), page.index('id="facets"'))
         self.assertIn(".fbar{position:sticky;top:0", render_html._CSS)
-        self.assertIn("@media (min-width:1100px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}", render_html._CSS)
-        self.assertIn("#tl-svg{display:block;width:100%;height:132px", render_html._CSS)
-        for title in ('"Vhosts"', '"Bots & UA"', '"Codes HTTP"', '"URI (motifs)"', '"IP / réseaux"'):
+        self.assertIn("@media (min-width:1100px){.grid{grid-template-columns:repeat(6,minmax(0,1fr))}", render_html._CSS)
+        self.assertIn("#tl-svg{display:block;width:100%;height:150px", render_html._CSS)
+        for title in ('"Vhosts"', '"Bots & UA"', '"Codes HTTP"', '"URI normalisées"', '"IP / réseaux"'):
             self.assertIn(title, render_html._JS)
         self.assertIn('[["ip", "IP"], ["24", "/24·/64"], ["16", "/16·/48"]]', render_html._JS)
 

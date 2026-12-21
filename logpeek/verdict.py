@@ -234,5 +234,5 @@ def kpis(ctx: dict) -> list[dict]:
         {"id": "origins", "title": "Origines", "value": f"{fmt_int(w.get('ips', 0))} IP · {'≥ ' if w.get('nets_capped') else ''}{fmt_int(w.get('nets', 0))} réseau{'x' if w.get('nets', 0) > 1 else ''}",
          "level": "info", "click": {"cls": "bot-*"}, "alt_click": {"cls": "human-*"},
          "sub": f"{fmt_pct(bots)} bots · {w.get('vhosts_hit', 0)}/{w.get('vhosts_total', 0)} vhosts",
-         "ratio": None, "ratio_label": "bande passante : " + NOT_LOGGED},
+         "ratio": None, "ratio_label": "", "note": "bande passante : " + NOT_LOGGED},
     ]

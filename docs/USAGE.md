@@ -1,5 +1,24 @@
 # logpeek : guide d'utilisation
 
+## Sans argument : l'écran d'accueil
+
+```sh
+logpeek            # ouvre http://127.0.0.1:PORT/ : 3 cartes, aucun flag à connaître
+logpeek --demo     # même UI, directement sur l'incident démo (aussi : --demo --cli, --demo --json)
+```
+
+| Carte | Ce qu'elle fait |
+| --- | --- |
+| **1 · Tester avec une démo** | génère sur le poste ~9 500 lignes fictives (3 vhosts `*.example.com`, IP de documentation) : trafic humain, Googlebot, aperçus `facebookexternalhit`, sondes `/.env`, puis de 14:05 à 14:25 un orage `meta-externalagent` qui fait tomber `boutique.example.com` en 502/499. Parcours : vhost → Meta → 5xx → `c` (règle copiée). Aucun log réel lu. |
+| **2 · Fichier ou dossier** | glisser-déposer (ou parcourir) des `.log` / `.gz` / `.txt`, 256 Mo au plus par dépôt, copiés en 0600 dans un dossier privé supprimé à la sortie ; ou un chemin local (fichier ou dossier, `--glob` par défaut). |
+| **3 · Serveur SSH (lecture seule)** | `user@serveur:/var/log/nginx/access.log*` (dernier segment avec `*` = motif) ; 1 à 8 sources séparées par des espaces. Mêmes protections qu'en CLI : `nice`/`ionice`, 5 Mo/s, décompression locale, rien d'installé. |
+
+Clavier : `1` `2` `3` (touches physiques, sans `⇧` en AZERTY) choisissent la carte, `↵` lance la démo. Une erreur
+de lecture revient sur l'accueil avec une phrase en français. Depuis l'analyse, `← Accueil` (ou `Quitter la démo`)
+ramène aux 3 cartes. Les options de la ligne de commande (`--last`, `--max-bytes`, `--rate-limit`…) s'appliquent
+aussi aux chargements depuis l'accueil ; au-delà de `--max-bytes` estimés, la lecture est refusée (jamais de
+question bloquante sur le terminal).
+
 ## Sources
 
 ```sh
@@ -34,8 +53,9 @@ fenêtre.
 | `--rate-limit 5M` | débit max d'une lecture SSH, en octets/s (`0` = illimité) |
 | `-y` · `--yes` | ne pas demander confirmation au pre-flight |
 
-Codes de sortie : `0` calme · `1` pic · `2` pic critique (attaque, 5xx) · `3` sources illisibles ·
-`4` lecture annulée (pre-flight) · `64` usage.
+Codes de sortie : `0` calme (et sortie de l'écran d'accueil) · `1` pic · `2` pic critique (attaque, 5xx) ·
+`3` sources illisibles · `4` lecture annulée (pre-flight) · `64` usage. Les erreurs d'usage sont en français, en une
+ligne, avec `logpeek -h` et `logpeek --demo` en rappel (pas de mur d'usage).
 
 SSH passe par le binaire `ssh` du poste : alias, agent, `ProxyJump` et ports de `~/.ssh/config` s'appliquent tels
 quels (`BatchMode=yes` : clé ou agent requis).
@@ -52,29 +72,35 @@ Sans vhost dans la ligne, il est déduit du nom de fichier (`boutique.example.co
 
 ## Dans la page : 2 secondes, 3 clics
 
-Écran d'accueil (tient en 1366×768 sans scroll) :
+Écran d'analyse (tient en 1280×800 sans scroll jusqu'aux facettes) :
 
 ```
-✕ CAUSE crawl Meta · meta-externalagent ×14 · 61 % → EFFETS 5xx 23 % · 4/23 vhosts     [Isoler ↵] [Mitiger c]
-  ◆ UA déclaré · non vérifié (RDNS/ASN) · 61 % du trafic de la fenêtre
-Filtrer… (/)  [⏱ 14:02–14:22 ×] [+ vhost: shop.example.com ×] [− classe: bot-search ×]       Effacer ⇧Esc
+logpeek  DÉMO · données fictives  3 sites · toute la période · 9 488 requêtes      Quitter la démo  ↻ Relire  Exporter
+▲ CAUSE crawl Meta · meta-externalagent ×999+ · 94 % → EFFETS 5xx 45 % · 1/3 vhosts                    [Isoler ↵]
+  ◆ UA déclaré · non vérifié · 100 % du trafic de la fenêtre · 1 698 réponses 5xx
+Filtrer… (/)  [14:05–14:25 ×] [+ vhost: boutique.example.com ×] [− classe: bot-search ×]       Effacer ⇧Esc
 VOLUME · valeur · % du total · ×baseline   DÉBIT   ERREURS   ORIGINES
-TIMELINE [Pic 1][● Pic 2][Tout]   silhouette fantôme = total, devant = trafic filtré (2xx 3xx 4xx 5xx)
-VHOSTS · BOTS & UA (classe › famille › agent) · CODES HTTP · URI (motifs) · IP [IP | /24·/64 | /16·/48]
-ACTION : [Copier c] Bloquer meta-externalagent (Nginx 444) · ▾ détails      zgrep Ctrl+⇧L    Actions Ctrl+K
+TIMELINE [● Pic 1][Tout]   silhouette fantôme = trafic total, devant = trafic filtré (2xx 3xx 4xx 5xx)
+VHOSTS · BOTS & UA (classe › famille › agent) · CODES HTTP          (3 cartes)
+URI NORMALISÉES · IP [IP | /24·/64 | /16·/48]                       (2 cartes, jamais de trou)
+ACTION : [Copier la règle c] Bloquer meta-externalagent (Nginx 444) · ▾ détails   zgrep Ctrl+⇧L   Actions Ctrl+K
 ```
+
+Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison impossible n'affiche rien (jamais
+`—`), le jargon (format de log, RDNS/ASN, bande passante non loggée) passe au survol. Une seule action principale
+(orange) par écran.
 
 - **Verdict** `CAUSE → EFFETS` calculé contre une baseline explicite (« ×14 vs 40 min avant » : même durée juste
-  avant la sélection, hors pics ; à défaut la médiane de la fenêtre). Le pire pic est pré-sélectionné (chip `⏱`).
+  avant la sélection, hors pics ; à défaut la médiane de la fenêtre). Le pire pic est pré-sélectionné (chip de période).
   Scénarios : crawl storm, flood L7 (mono-source, brute-force `POST wp-login|xmlrpc`), panne backend, scanner
   (un **200 sur `/.env`, `/.git`…** passe en tête, `✕`), boucle de redirections.
-- **Chips** : `+` inclure (fond mauve), `−` exclure (bordure orange pointillée), `⏱` période. Plusieurs valeurs d'une
+- **Chips** : `+` inclure (fond mauve), `−` exclure (bordure orange pointillée), chip gris = période. Plusieurs valeurs d'une
   même dimension : **OU** ; dimensions différentes : **ET** ; exclusions : **ET NON**. Clic sur `+`/`−` : inverser ;
   `×` : retirer. Résultat vide : le dernier chip est désigné, `Esc` le retire. L'état vit dans le fragment d'URL
   (lien partageable).
 - **4 KPI** recalculés à chaque filtre : valeur · % du total de la même fenêtre · ×baseline du même filtre. Clic sur
   `5xx` → `+ code: 5xx` ; clic sur Origines → bots seuls, `Alt+clic` → humains seuls. Bande passante et latence ne
-  sont pas dans le format de log actuel : affichées « non loggé », jamais 0.
+  sont pas dans le format de log actuel : « non loggé » au survol, jamais 0.
 - **Timeline** : glisser = plage, clic sur un pic = pic entier, double-clic = tout. Ligne de lecture fixe dessous.
 - **Facettes** : chaque facette est calculée avec tous les filtres **sauf le sien**. Tri par ×baseline (ce qui a
   changé d'abord), 5 lignes puis `+ N autres`. Clic = inclure ; bouton `−` (au survol ou au focus) ou `Alt+clic` =
@@ -212,6 +238,11 @@ logpeek ne doit jamais charger un serveur de production, ni en CPU, ni en I/O di
   les commandes proposées, règle de blocage seulement pour une IP valide.
 - UI locale : `127.0.0.1` seulement, `Host` vérifié (anti DNS-rebinding), relecture en `POST` avec cookie
   `SameSite=Strict`, jeton CSRF HMAC et contrôle d'`Origin`.
+- Accueil : `POST /load` (démo, chemin, SSH) = mêmes défenses que la relecture, source SSH revalidée par la même
+  liste blanche qu'en CLI, chemin local limité aux fichiers réguliers et dossiers. `POST /upload` : cookie
+  `SameSite=Strict` + jeton CSRF en en-tête + `X-Logpeek: 1` + `Sec-Fetch-Site` + `Origin`,
+  `application/octet-stream` seulement, nom en liste blanche (`.log`, `.gz`, `.txt`, `.log.N`, sans `/`),
+  256 Mo au plus par dépôt (413), fichiers créés en `O_EXCL` 0600 dans un dossier 0700 supprimé à la sortie.
 - `GET /api/query` / `/api/values` : cookie de session `SameSite=Strict` exigé, `Sec-Fetch-Site` ∈ {same-origin,
   none}, en-tête `X-Logpeek: 1` obligatoire (une page tierce ne peut pas le poser sans préflight CORS ; aucun en-tête
   CORS n'est servi) ; query string ≤ 4 Ko (413), paramètres validés par liste blanche (400). Côté SQLite : valeurs
@@ -229,6 +260,7 @@ supprime que ce qu'a créé `install.sh`.
 
 ```sh
 python3 -m unittest discover -s tests
+logpeek --demo --cli                              # incident démo intégré, en terminal
 python3 tests/fixtures/gen_demo.py /tmp/demo && ./bin/logpeek /tmp/demo/web1 /tmp/demo/web2 /tmp/demo/web3
 ```
 

@@ -90,7 +90,8 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(k[0]["ratio_label"], "×4,0 vs 40 min avant")
         self.assertEqual(k[2]["click"], {"status": "5xx"})
         self.assertEqual(k[3]["alt_click"], {"cls": "human-*"})
-        self.assertIn("non loggé", k[3]["ratio_label"])  # bande passante absente : jamais 0
+        self.assertIn("non loggé", k[3]["note"])  # bande passante absente : jamais 0, au survol seulement
+        self.assertEqual(k[3]["ratio_label"], "")  # zéro bloc vide (R3)
         k = verdict.kpis(ctx())
         self.assertTrue(k[0]["ratio_label"].startswith("—"))
 

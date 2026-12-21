@@ -6,7 +6,10 @@ import argparse
 import os
 import re
 import secrets
+import shutil
+import signal
 import sys
+import tempfile
 import time
 import webbrowser
 from dataclasses import asdict
@@ -31,6 +34,8 @@ MAX_BYTES = 10 * 1024 * MB  # plafond dur (estimé décompressé) en non interac
 EXIT_USAGE = 64
 
 EXAMPLES = """exemples :
+  logpeek                                          UI locale : démo, fichier ou serveur SSH en 1 clic
+  logpeek --demo                                   incident démo (orage de bots Meta), sans toucher à la prod
   logpeek web1:/var/log/nginx/                     UI locale (127.0.0.1) sur les dernières 24 h
   logpeek web1:/var/log/nginx/ web2:/var/log/nginx/ web3:/var/log/nginx/   3 nœuds en parallèle
   logpeek ./logs/ --last 6h --cli                  logs téléchargés, sortie terminal
@@ -47,10 +52,42 @@ class VolumeRefused(Exception):
     """Pre-flight : lecture refusée (réponse « n » ou plafond dur dépassé)."""
 
 
+_ARGPARSE_FR = (
+    (re.compile(r"^unrecognized arguments: (.*)$"), "option inconnue : {0}"),
+    (re.compile(r"^expected one argument$"), "valeur manquante"),
+    (re.compile(r"^expected at least one argument$"), "valeur manquante"),
+    (re.compile(r"^invalid choice: (.*?) \(choose from (.*)\)$"), "valeur {0} invalide (choix : {1})"),
+    (re.compile(r"^not allowed with argument (.*)$"), "incompatible avec {0}"),
+    (re.compile(r"^invalid (\w+) value: (.*)$"), "valeur invalide : {1}"),
+    (re.compile(r"^ambiguous option: (.*?) could match (.*)$"), "option ambiguë : {0} ({1} ?)"),
+    (re.compile(r"^the following arguments are required: (.*)$"), "argument manquant : {0}"),
+)
+
+
+def french(message: str) -> str:
+    """Messages d'argparse (anglais, gettext) traduits ; ``argument --x: …`` devient ``--x : …``."""
+    prefix = ""
+    match = re.match(r"^argument ([^:]+): (.*)$", message, re.S)
+    if match:
+        prefix, message = match.group(1).split("/")[0] + " : ", match.group(2)
+    for pattern, template in _ARGPARSE_FR:
+        found = pattern.match(message)
+        if found:
+            return prefix + template.format(*found.groups())
+    return prefix + message
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
-        self.print_usage(sys.stderr)
-        self.exit(EXIT_USAGE, f"logpeek : erreur : {message}\n")
+        self.exit(EXIT_USAGE, f"logpeek : {french(message)}\n"
+                              "  aide : logpeek -h  ·  essai sans risque : logpeek --demo\n")
+
+    def format_help(self) -> str:
+        return (super().format_help().replace("usage: ", "usage : ", 1)
+                .replace("\npositional arguments:\n", "\narguments :\n").replace("\noptions:\n", "\noptions :\n"))
+
+    def format_usage(self) -> str:
+        return super().format_usage().replace("usage: ", "usage : ", 1)
 
 
 def parse_duration(value: str) -> int:
@@ -124,8 +161,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = _Parser(prog="logpeek", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EXAMPLES,
                 description="Analyse visuelle d'access logs Nginx/Apache/Traefik/Caddy : pics, diff pic vs avant, "
                             "commandes de vérification. Lecture seule, locale ou via SSH.")
-    p.add_argument("sources", nargs="+", metavar="SOURCE",
-                   help="fichier, dossier, .gz, - (stdin), hôte:/chemin ou ssh://user@hôte:port/chemin")
+    p.add_argument("sources", nargs="*", metavar="SOURCE",
+                   help="fichier, dossier, .gz, - (stdin), hôte:/chemin ou ssh://user@hôte:port/chemin "
+                        "(aucune : écran d'accueil dans le navigateur)")
+    p.add_argument("--demo", action="store_true",
+                   help="incident synthétique (orage meta-externalagent → 502/499), aucun log réel lu")
     when = p.add_mutually_exclusive_group()
     when.add_argument("--last", type=parse_duration, default=86400, metavar="DURÉE",
                       help="fenêtre depuis la dernière ligne lue (défaut : 24h)")
@@ -210,7 +250,7 @@ def run(args, gate: bool = True) -> dict:
     return run_with_facets(args, gate, facets=False)[0]
 
 
-def run_with_facets(args, gate: bool = True, *, facets: bool = True):
+def run_with_facets(args, gate: bool = True, *, facets: bool = True, interactive: bool | None = None):
     """Lecture + rapport ; avec ``facets``, alimente aussi un ``FacetStore`` (en T). Retourne ``(report, store)``."""
     sources = [parse_source(s) for s in args.sources]
     if sum(s.kind == "stdin" for s in sources) > 1:
@@ -221,7 +261,7 @@ def run_with_facets(args, gate: bool = True, *, facets: bool = True):
                           ssh_rate=getattr(args, "rate_limit", SSH_RATE), max_lines=getattr(args, "max_lines", None))
     plans = plan_sources(sources, options)
     pf = preflight(plans)
-    if gate and not volume_gate(pf, args, interactive=_interactive(sources)):
+    if gate and not volume_gate(pf, args, interactive=_interactive(sources) if interactive is None else interactive):
         raise VolumeRefused()
     agg = Aggregator(last=options.last, since=options.since)
     store = None
@@ -271,6 +311,131 @@ def _exit_code(report: dict) -> int:
     return EXIT_CODES.get(report["verdict"]["level"], 0)
 
 
+def _demo_args(args) -> str:
+    """Prépare ``args`` pour l'incident démo ; retourne le dossier temporaire à supprimer."""
+    from . import demo
+    folder = demo.write()
+    args.sources, args.all, args.since, args.glob, args.format_name = [demo.source_path(folder)], True, None, "*", None
+    return folder
+
+
+def _mark_demo(report: dict) -> dict:
+    report["demo"] = True
+    for src in report.get("sources", []):
+        src["spec"] = "incident démo"
+    return report
+
+
+class Workspace:
+    """Chargements depuis l'écran d'accueil (démo, fichier / dossier local, envoi, SSH) : même moteur que la CLI.
+
+    Jamais de question sur le terminal (le serveur tourne en tâche de fond) : au-delà de ``--max-bytes`` estimés,
+    la lecture est refusée avec un message ; en dessous, elle est lancée (en SSH : nice/ionice, débit plafonné).
+    """
+
+    def __init__(self, args):
+        self.base = args
+        self.temp: list[str] = []
+
+    def _args(self, sources: list[str]):
+        args = argparse.Namespace(**vars(self.base))
+        args.sources, args.demo, args._generation = sources, False, 0
+        return args
+
+    def load(self, kind: str, value: str = ""):
+        """``(report, store, reload)`` ; lève ``SourceError`` (message affichable)."""
+        demo = kind == "demo"
+        if demo:
+            args = self._args([])
+            self.temp.append(_demo_args(args))
+        elif kind == "path":
+            path = os.path.abspath(os.path.expanduser(value.strip()))
+            if not value.strip() or "\0" in value:
+                raise SourceError("indiquez un fichier ou un dossier")
+            if not (os.path.isfile(path) or os.path.isdir(path)):
+                raise SourceError("fichier ou dossier introuvable (ou ni fichier ni dossier)")
+            args = self._args([path])
+        elif kind == "upload":
+            if not os.path.isdir(value):
+                raise SourceError("envoi introuvable : recommencez")
+            args = self._args([value])
+            args.all, args.since, args.glob = True, None, "*"
+        elif kind == "ssh":
+            specs, glob = [], None
+            for spec in value.split():
+                head, _, last = spec.rpartition("/")
+                if head and ("*" in last or "?" in last):  # user@hôte:/var/log/nginx/access.log* → dossier + motif
+                    glob, spec = validate_glob(last), head + "/"
+                if parse_source(spec).kind != "ssh":
+                    raise SourceError(f"format attendu : user@serveur:/var/log/nginx/ (reçu : {spec[:80]})")
+                specs.append(spec)
+            if not 1 <= len(specs) <= 8:
+                raise SourceError("indiquez 1 à 8 sources SSH, ex. web1:/var/log/nginx/")
+            args = self._args(specs)
+            if glob:
+                args.glob = glob
+        else:
+            raise SourceError("source inconnue")
+
+        def reload():
+            args._generation = getattr(args, "_generation", 0) + 1
+            fresh, fresh_store = run_with_facets(args, gate=False, facets=not args.no_facets)
+            if fresh_store is not None:
+                fresh_store.build()
+            return (_mark_demo(fresh) if demo else fresh), fresh_store
+
+        try:
+            report, store = run_with_facets(args, facets=not args.no_facets, interactive=False)
+        except VolumeRefused:
+            raise SourceError(f"volume trop important (> {_human(args.max_bytes)} estimés) : choisissez moins de "
+                              "fichiers, ou lancez logpeek en ligne de commande avec --last / --yes") from None
+        except FormatError as exc:
+            raise SourceError(str(exc)) from None
+        if report.get("empty"):
+            errors = [s.get("error") for s in report.get("sources", []) if s.get("error")]
+            if store is not None:
+                store.close()
+            raise SourceError(errors[0] if errors else "aucune ligne d'access log reconnue (formats : combined, "
+                                                       "vhost_combined, JSON)")
+        if demo:
+            _mark_demo(report)
+        if store is not None:
+            store.build_async()
+        return report, store, reload
+
+    def upload_dir(self) -> str:
+        folder = tempfile.mkdtemp(prefix="logpeek-upload-")
+        os.chmod(folder, 0o700)
+        self.temp.append(folder)
+        return folder
+
+    def cleanup(self) -> None:
+        for folder in self.temp:
+            shutil.rmtree(folder, ignore_errors=True)
+        self.temp.clear()
+
+
+def _exit_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def _serve(server: ReportServer, args) -> None:
+    # SIGTERM / SIGHUP → SystemExit : les ``finally`` suppriment démo, envois et base de filtres
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None and signal.getsignal(sig) in (signal.SIG_DFL, None):
+            signal.signal(sig, _exit_on_signal)
+    print(f"logpeek : {server.url}  (Ctrl+C pour quitter)", file=sys.stderr)
+    if not args.no_open:
+        webbrowser.open(server.url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        server.close_store()
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else argv
     if raw[:1] == ["uninstall"] or "--uninstall" in raw:
@@ -280,7 +445,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.port and not 1024 <= args.port <= 65535:
         print("logpeek : --port entre 1024 et 65535", file=sys.stderr)
         return EXIT_USAGE
+    if args.demo and args.sources:
+        print("logpeek : --demo s'utilise sans source (données fictives générées)", file=sys.stderr)
+        return EXIT_USAGE
     serve = not (args.cli or args.json or args.export)
+    if not args.sources and not args.demo:
+        if not serve:
+            print("logpeek : rien à analyser : donnez un fichier, un dossier ou hôte:/chemin, "
+                  "ou essayez logpeek --demo", file=sys.stderr)
+            return EXIT_USAGE
+        workspace = Workspace(args)
+        server = ReportServer(None, port=args.port, mask_ip=args.export_mask_ip, workspace=workspace)
+        try:
+            _serve(server, args)
+        finally:
+            workspace.cleanup()
+        return 0
+    demo_dir = _demo_args(args) if args.demo else None
+    try:
+        return _analyse(args, serve, demo=bool(demo_dir))
+    finally:
+        if demo_dir:
+            shutil.rmtree(demo_dir, ignore_errors=True)
+
+
+def _analyse(args, serve: bool, *, demo: bool = False) -> int:
     try:
         report, store = run_with_facets(args, facets=(serve or bool(args.export)) and not args.no_facets)
     except (SourceError, FormatError) as exc:
@@ -291,6 +480,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ABORT
     except KeyboardInterrupt:
         return 130
+    if demo:
+        _mark_demo(report)
     if args.export:
         path = os.path.abspath(args.export)
         cube = view = None
@@ -320,20 +511,15 @@ def main(argv: list[str] | None = None) -> int:
             fresh, fresh_store = run_with_facets(args, gate=False, facets=not args.no_facets)
             if fresh_store is not None:
                 fresh_store.build()
-            return fresh, fresh_store
+            return (_mark_demo(fresh) if demo else fresh), fresh_store
     if store is not None:
         store.build_async()
-    server = ReportServer(report, reload, port=args.port, store=store, mask_ip=args.export_mask_ip)
-    print(f"logpeek : {server.url}  (Ctrl+C pour quitter)", file=sys.stderr)
-    if not args.no_open:
-        webbrowser.open(server.url)
+    server = ReportServer(report, reload, port=args.port, store=store, mask_ip=args.export_mask_ip,
+                          workspace=Workspace(args))
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        _serve(server, args)
     finally:
-        server.server_close()
-        server.close_store()
+        server.workspace.cleanup()
     return _exit_code(report)
 
 

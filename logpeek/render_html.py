@@ -142,24 +142,48 @@ def _window_label(report: dict) -> str:
     return "tout"
 
 
-def _header(report: dict, toolbar: dict | None) -> str:
+FORMAT_LABEL = {"combined": "format combined", "vhost_combined": "format vhost_combined", "json": "format JSON"}
+
+
+def _context_line(report: dict) -> str:
+    """Contexte en mots simples (« 3 serveurs · 8 sites · 24 h · 13 827 requêtes ») ; le jargon reste au survol."""
     nodes = report.get("nodes", [])
     totals = report.get("totals", {})
-    chips = [f'<span class="chip" title="{_e(", ".join(nodes))}">{len(nodes)} nœud{"s" if len(nodes) > 1 else ""}</span>']
+    parts = []
+    if not report.get("demo"):
+        parts.append(f"{len(nodes)} serveur{'s' if len(nodes) > 1 else ''}")
     if totals.get("vhosts"):
-        chips.append(f'<span class="chip">{totals["vhosts"]} vhosts</span>')
-    chips.append(f'<span class="chip">{_e(_window_label(report))}</span>')
-    chips.append(f'<span class="chip">{_e(report.get("format", "?"))}</span>')
+        parts.append(f"{totals['vhosts']} site{'s' if totals['vhosts'] > 1 else ''}")
+    window = _window_label(report)
+    parts.append("toute la période" if window == "tout" else window)
+    if totals.get("requests"):
+        parts.append(f"{totals['requests']:,} requêtes".replace(",", "\u202f"))
+    return " · ".join(parts)
+
+
+def _header(report: dict, toolbar: dict | None) -> str:
+    nodes = report.get("nodes", [])
+    fmt = FORMAT_LABEL.get(report.get("format"), str(report.get("format") or ""))
+    chips = []
+    if report.get("demo"):
+        chips.append('<span class="chip chip-demo" title="Jeu synthétique généré sur ce poste : aucun log réel, '
+                     'adresses et domaines de documentation">DÉMO · données fictives</span>')
+    chips.append(f'<span class="ctx" title="{_e(", ".join(nodes) + " · " + fmt)}">{_e(_context_line(report))}</span>')
     for src in report.get("sources", []):
         if src.get("error"):
-            chips.append(f'<span class="chip chip-crit" title="{_e(src["error"])}">✕ {_e(src["node"])} : '
-                         f'{_e(src["error"][:60])}</span>')
+            chips.append(f'<span class="chip chip-crit" title="{_e(src["error"])}">✕ {_e(src["node"])} illisible</span>')
     tools = ""
     if toolbar:
-        tools = (f'<form method="post" action="/refresh" class="tools" id="refresh-form"><input type="hidden" '
-                 f'name="csrf" value="{_e(toolbar["csrf"])}"><button type="submit" class="btn">↻ Relire les logs '
-                 f'<kbd>r</kbd></button></form><form method="get" action="/export" class="tools" id="export-form">'
-                 f'<button type="submit" class="btn">Exporter</button></form>')
+        if toolbar.get("home"):
+            tools += ('<a class="btn ghost" href="/accueil" title="Démo, fichier ou serveur SSH">'
+                      + ("Quitter la démo" if report.get("demo") else "← Accueil") + '</a>')
+        if toolbar.get("reload", True):
+            tools += (f'<form method="post" action="/refresh" class="tools" id="refresh-form"><input type="hidden" '
+                      f'name="csrf" value="{_e(toolbar["csrf"])}"><button type="submit" class="btn ghost">↻ Relire '
+                      f'<kbd>r</kbd></button></form>')
+        tools += ('<form method="get" action="/export" class="tools" id="export-form">'
+                  '<button type="submit" class="btn ghost" title="Rapport HTML autonome, sans chemin local">Exporter'
+                  '</button></form>')
     return (f'<header class="top"><span class="brand">logpeek</span>{"".join(chips)}'
             f'<span class="grow"></span>{tools}</header>')
 
@@ -209,7 +233,7 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
     <div class="legend" id="legend"></div></div>
   <div id="tl"><svg id="tl-svg" role="img" aria-label="Timeline : silhouette fantôme = total, devant = trafic filtré"
     tabindex="0"></svg></div>
-  <div class="readout" id="readout"></div>
+  <div class="readout" id="readout">Survolez pour le détail · cliquez un pic ou glissez pour choisir une période</div>
 </section>
 <div class="grid" id="facets"></div>
 <div class="actionbar" id="actionbar"></div>
@@ -252,22 +276,29 @@ _CSS = """
 --ease:cubic-bezier(0.2,0.7,0.2,1);color-scheme:dark}
 *{box-sizing:border-box}
 html{overflow-anchor:none;scroll-behavior:auto}
-body{margin:0;background:var(--ink);color:var(--text);font:13.5px/1.4 var(--font-sans)}
-.wrap{max-width:1360px;margin:0 auto;padding:8px 14px 64px}
+body{margin:0;background:var(--ink);color:var(--text);font:14px/1.45 var(--font-sans)}
+a{color:inherit}
+.wrap{max-width:1360px;margin:0 auto;padding:10px 18px 64px}
 .grow{flex:1}
 kbd{font:600 10.5px var(--font-mono);color:var(--text-soft);background:var(--ink);border:1px solid var(--line-strong);
 border-radius:4px;padding:0 4px;margin-left:4px}
-.top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:30px}
-.brand{font:700 18px/1 var(--font-display);letter-spacing:-.01em;margin-right:4px}
+.top{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:34px}
+.ctx{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.chip-demo{border-color:var(--orange);color:var(--orange);background:transparent;font-weight:700;letter-spacing:.04em;font-size:11px}
+.brand{font:800 20px/1 var(--font-display);letter-spacing:-.02em;margin-right:2px}
 .chip{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border:1px solid var(--line-strong);
 border-radius:999px;color:var(--text-soft);font-size:12px;background:var(--ink-raised);white-space:nowrap}
 .chip-crit{border-color:var(--crit);color:var(--crit)}
 .tools{display:flex;gap:6px;margin:0}
-.btn{font:600 12px var(--font-sans);color:var(--text);background:var(--ink-high);border:1px solid var(--line-strong);
-border-radius:8px;padding:4px 9px;cursor:pointer;white-space:nowrap}
+.btn{display:inline-flex;align-items:center;gap:2px;font:600 12.5px var(--font-sans);color:var(--text);
+background:var(--ink-high);border:1px solid var(--line-strong);border-radius:8px;padding:4px 10px;cursor:pointer;
+white-space:nowrap;text-decoration:none;transition:border-color .15s var(--ease),background .15s var(--ease)}
 .btn:hover{border-color:var(--mauve-light)}
+.btn:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px}
 .btn.ghost{background:transparent}
-.btn.primary{background:var(--mauve);border-color:var(--mauve-light)}
+.btn.primary{background:var(--orange);border-color:var(--orange);color:var(--ink)}
+.btn.primary:hover{background:var(--orange-hover);border-color:var(--orange-hover)}
+.btn.primary kbd{background:rgb(24 19 31 / 0.18);color:var(--ink);border-color:rgb(24 19 31 / 0.35)}
 .banner{font-size:12.5px;color:var(--text-soft);margin-top:6px}
 .banner:empty{display:none}
 .b-info-static{border:1px solid var(--line);border-radius:8px;padding:3px 8px}
@@ -276,16 +307,23 @@ border-radius:8px;padding:4px 9px;cursor:pointer;white-space:nowrap}
 .b-info{background:var(--ink-high);color:var(--text-soft)}
 .b-warn{background:var(--orange);color:var(--ink)}
 .b-crit{background:var(--crit);color:var(--ink)}
-.verdict{margin:6px 0 4px}
+.verdict{margin:10px 0 6px;padding:10px 14px;background:var(--ink-raised);border:1px solid var(--line);
+border-left:3px solid var(--line-strong);border-radius:var(--radius)}
+.verdict.l-crit{border-left-color:var(--crit)}
+.verdict.l-warn{border-left-color:var(--orange)}
+.verdict.l-ok{border-left-color:var(--mauve-light)}
 .vrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.glyph{font:700 16px/1 var(--font-sans);width:18px;text-align:center}
+.glyph{font:700 17px/1 var(--font-sans);width:18px;text-align:center}
+.vtag{font:700 10.5px var(--font-sans);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);
+border:1px solid var(--line-strong);border-radius:5px;padding:1px 5px}
+.varrow{color:var(--muted);font:600 16px var(--font-display)}
 .g-ok{color:var(--mauve-light)}
 .g-info{color:var(--text-soft)}
 .g-warn{color:var(--orange)}
 .g-crit{color:var(--crit)}
-.vline{font:600 15.5px/1.3 var(--font-display);min-width:0}
-.vsub{display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:var(--text-soft);font-size:12.5px;margin:2px 0 0 26px}
-.truth{color:var(--text-soft)}
+.vline{font:650 17px/1.3 var(--font-display);min-width:0}
+.vsub{display:flex;gap:6px 14px;align-items:center;flex-wrap:wrap;color:var(--text-soft);font-size:12.5px;margin:6px 0 0 26px}
+.truth{color:var(--muted)}
 .fbar{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--ink);
 padding:6px 0;border-bottom:1px solid var(--line)}
 .search{position:relative;flex:0 1 230px;min-width:160px}
@@ -308,18 +346,20 @@ border:1px solid var(--mauve-light);background:var(--mauve);color:var(--text)}
 .fchip .lab{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 4px 1px 6px}
 .fchip .x{color:var(--text-soft)}
 .fchip button:focus-visible,.fchip:focus-within{outline:2px solid var(--text);outline-offset:1px}
-.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:10px}
 @media (max-width:760px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.kpi{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:6px 10px;min-width:0}
+.kpi{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:9px 14px;min-width:0}
 .kpi h3{font:600 10.5px var(--font-sans);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0}
-.kpi .v{display:block;font:700 18px/1.25 var(--font-display);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .v{display:block;font:700 22px/1.3 var(--font-display);letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi .s,.kpi .r{display:block;font-size:12px;color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi .r{color:var(--muted)}
-.kpi button.lk{all:unset;cursor:pointer;border-bottom:1px dotted var(--line-strong)}
+.kpi button.lk{all:unset;cursor:pointer;border-bottom:1px dotted transparent}
+.kpi button.lk.v{display:block;max-width:100%;font:700 22px/1.3 var(--font-display);letter-spacing:-.01em;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi button.lk:hover,.kpi button.lk:focus-visible{color:var(--text);border-bottom-color:var(--mauve-light)}
-.k-crit .v{color:var(--crit)}
-.k-warn .v{color:var(--orange)}
-.card{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:8px 12px;margin-top:8px;min-width:0}
+.kpi.k-crit .v{color:var(--crit)}
+.kpi.k-warn .v{color:var(--orange)}
+.card{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:10px 14px;margin-top:10px;min-width:0}
 .card h2{font:600 11px var(--font-sans);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0}
 .tl-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:24px}
 .peaks{display:flex;gap:6px;flex-wrap:wrap}
@@ -331,17 +371,18 @@ color:var(--text-soft);border:1px solid var(--line-strong)}
 .legend{display:flex;gap:10px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
 #tl{margin-top:4px}
-#tl-svg{display:block;width:100%;height:132px;touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
+#tl-svg{display:block;width:100%;height:150px;touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
 #tl-svg:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px;border-radius:6px}
 .readout{height:17px;margin-top:2px;font:12px/17px var(--font-mono);color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.grid{display:grid;gap:0 8px;grid-template-columns:minmax(0,1fr)}
-@media (min-width:700px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
-@media (min-width:1100px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.grid{display:grid;gap:0 10px;grid-template-columns:minmax(0,1fr)}
+@media (min-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (min-width:1100px){.grid{grid-template-columns:repeat(6,minmax(0,1fr))}.grid>.s2{grid-column:span 2}
+.grid>.s3{grid-column:span 3}.grid>.s6{grid-column:1/-1}}
 .fhead{display:flex;align-items:center;gap:6px;min-height:22px;flex-wrap:wrap}
 .fhead .tog{all:unset;cursor:pointer;font-size:11px;color:var(--muted);padding:0 5px;border-radius:5px;border:1px solid transparent}
 .fhead .tog[aria-pressed=true]{color:var(--text);border-color:var(--line-strong)}
 .truth-b{font-size:11px;color:var(--text-soft)}
-.frow{display:grid;grid-template-columns:minmax(0,1fr) 58px 40px 58px 22px;gap:6px;align-items:center;min-height:22px;
+.frow{display:grid;grid-template-columns:minmax(0,1fr) 58px 44px 62px 22px;gap:6px;align-items:center;min-height:25px;
 border-radius:6px;padding:0 2px}
 .frow.sub{padding-left:14px}
 .frow:hover,.frow:focus-within{background:var(--ink-high)}
@@ -367,8 +408,9 @@ color:var(--text)}
 .empty{color:var(--muted);font-size:12.5px;padding:4px 0}
 .zero{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .actionbar{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;gap:8px;align-items:center;flex-wrap:wrap;
-padding:6px 14px;background:var(--ink-raised);border-top:1px solid var(--line-strong);font-size:12.5px}
+padding:7px 18px;background:var(--ink-raised);border-top:1px solid var(--line-strong);font-size:13px}
 .actionbar .lab{color:var(--muted);font:600 11px var(--font-sans);text-transform:uppercase;letter-spacing:.07em}
+.actionbar .lvl{color:var(--muted)}
 .actionbar .t{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .panel{position:fixed;left:14px;right:14px;bottom:44px;z-index:7;max-height:52vh;overflow:auto;background:var(--ink-raised);
 border:1px solid var(--line-strong);border-radius:var(--radius);padding:10px 12px;overscroll-behavior:contain}
@@ -391,7 +433,8 @@ border-radius:6px;cursor:pointer;font-size:13px}
 .toast{position:fixed;right:16px;bottom:52px;z-index:40;color:var(--mauve-light);background:var(--ink-high);border:1px solid var(--line-strong);
 border-radius:8px;padding:4px 10px;font-size:12.5px;opacity:0;transition:opacity .15s var(--ease);pointer-events:none}
 .toast.on{opacity:1}
-footer{margin-top:14px;color:var(--muted);font-size:11.5px}
+footer{margin-top:16px;color:var(--muted);font-size:11.5px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 """
 
 _JS = r"""
@@ -435,7 +478,7 @@ function sv(tag, attrs) {
 }
 const nf = (v) => Math.round(v).toLocaleString("fr-FR").replace(/\s/g, "\u202f");
 function pct(s) { const p = s * 100; return (p >= 10 || p === 0 ? p.toFixed(0) : p.toFixed(1).replace(".", ",")) + "\u00a0%"; }
-function fx(x) { if (x === null || x === undefined) return "—"; if (x === Infinity) return "nouveau"; return "×" + (x >= 10 ? x.toFixed(0) : x.toFixed(1).replace(".", ",")); }
+function fx(x) { if (x === null || x === undefined) return ""; if (x === Infinity) return "nouveau"; return "×" + (x >= 10 ? x.toFixed(0) : x.toFixed(1).replace(".", ",")); }
 const pad = (x) => String(x).padStart(2, "0");
 const dt = (ts) => new Date((ts + TZ) * 1000);
 const hm = (ts) => { const d = dt(ts); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); };
@@ -669,10 +712,10 @@ function localQuery() {
   const lvl5 = sh5 >= 0.05 ? "crit" : sh5 >= 0.01 ? "warn" : "ok";
   const xv = ratio(n, bn), xr = selected && bMin && bn ? maxRpm / (bn / bMin) : (med ? maxRpm / (med / (STEP / 60)) : null);
   const kpis = [
-    {id: "volume", title: "Volume", value: nf(n) + " req", level: "info", sub: (g ? pct(n / g) : "—") + " du total", ratio_label: xv === null ? "— (" + baseLabel + ")" : fx(xv) + " vs " + baseLabel},
-    {id: "rate", title: "Débit", value: nf(maxRpm) + " req/min pic", level: "info", sub: "médiane " + nf(med / (STEP / 60)) + " req/min", ratio_label: xr === null ? "—" : fx(xr) + " vs " + (selected && bn ? baseLabel : "médiane")},
-    {id: "errors", title: "Erreurs", value: pct(sh5) + " 5xx", level: lvl5, glyph: GLYPH[lvl5], click: {status: "5xx"}, sub: "4xx " + pct(n ? cls[2] / n : 0), ratio_label: b5 ? fx(sh5 / b5) + " vs " + baseLabel : "—"},
-    {id: "origins", title: "Origines", value: (D.totals.ips ? nf(D.totals.ips) + " IP (fenêtre)" : "—"), level: "info", click: {cls: "bot-*"}, alt_click: {cls: "human-*"}, sub: C.fallback ? "classes : base en préparation" : pct(n ? bots / n : 0) + " bots", ratio_label: "bande passante : non loggé → ajoutez $body_bytes_sent / $request_time"},
+    {id: "volume", title: "Volume", value: nf(n) + " req", level: "info", sub: g ? pct(n / g) + " du total" : "", ratio_label: xv === null ? "" : fx(xv) + " vs " + baseLabel},
+    {id: "rate", title: "Débit", value: nf(maxRpm) + " req/min pic", level: "info", sub: "médiane " + nf(med / (STEP / 60)) + " req/min", ratio_label: xr === null ? "" : fx(xr) + " vs " + (selected && bn ? baseLabel : "médiane")},
+    {id: "errors", title: "Erreurs", value: pct(sh5) + " 5xx", level: lvl5, glyph: GLYPH[lvl5], click: {status: "5xx"}, sub: "4xx " + pct(n ? cls[2] / n : 0), ratio_label: b5 ? fx(sh5 / b5) + " vs " + baseLabel : ""},
+    {id: "origins", title: "Origines", value: nf(D.totals.ips || 0) + " IP", level: "info", click: {cls: "bot-*"}, alt_click: {cls: "human-*"}, sub: C.fallback ? "classes : base en préparation" : pct(n ? bots / n : 0) + " bots", ratio_label: "", note: "bande passante : non loggé → ajoutez $body_bytes_sent / $request_time"},
   ];
   const peaks = (D.peaks || []).map((p) => ({id: p.id, a: p.a, b: p.b, label: p.label, level: p.level}));
   const view = UI.view;
@@ -722,15 +765,19 @@ function renderAll() {
 function renderVerdict() {
   const box = $("verdict"); box.replaceChildren();
   const v = R.verdict || {}, level = v.level || "info";
-  const row = el("div", "vrow", el("span", "glyph g-" + level, v.glyph || GLYPH[level] || "◆"), el("span", "vline", v.line || ""));
+  box.className = "verdict l-" + level;
+  const row = el("div", "vrow", el("span", "glyph g-" + level, v.glyph || GLYPH[level] || "◆"));
+  const m = /^CAUSE (.*?)(?: → EFFETS (.*))?$/.exec(v.line || "");
+  if (m) {
+    row.append(el("span", "vtag", "Cause"), el("span", "vline", m[1]));
+    if (m[2]) row.append(el("span", "varrow", "→"), el("span", "vtag", "Effets"), el("span", "vline", m[2]));
+  } else row.append(el("span", "vline", v.line || ""));
   row.append(el("span", "grow"));
-  if (v.isolate) row.append(btn("btn", "Isoler ", isolate, "Appliquer le filtre du verdict (↵)"));
-  if ((R.actions || []).length) row.append(btn("btn primary", "Mitiger ", () => copyPrimary(), "Copier la mitigation (c)"));
-  for (const b of row.querySelectorAll("button")) b.append(el("kbd", null, b.textContent.startsWith("Isoler") ? "↵" : "c"));
+  if (v.isolate) { const b = btn("btn", "Isoler ", isolate, "Appliquer le filtre du verdict"); b.append(el("kbd", null, "↵")); row.append(b); }
   box.append(row);
   const sub = el("div", "vsub");
   const botish = (v.scenarios || []).some((s) => s.unverified) || ["cls", "fam", "agent", "ua"].some((d) => st.inc[d]);
-  if (botish) sub.append(el("span", "truth", "◆ " + (R.unverified || UI.unverified)));
+  if (botish) { const t = el("span", "truth", "◆ " + unverShort()); t.title = R.unverified || UI.unverified; sub.append(t); }
   if (v.facts) sub.append(el("span", null, v.facts));
   for (const o of v.also || []) sub.append(el("span", null, "+ " + o));
   if (R.ignored && R.ignored.length) sub.append(el("span", "warn-l", "▲ filtres non appliqués ici : " + R.ignored.join(", ")));
@@ -742,8 +789,9 @@ function renderVerdict() {
   }
   if (sub.childNodes.length) box.append(sub);
 }
+function unverShort() { return String(R && R.unverified || UI.unverified || "").replace(/\s*\(.*\)\s*$/, ""); }
 function chipName(key) {
-  if (key === "time") return "⏱ période";
+  if (key === "time") return "période";
   if (key === "q") return "texte « " + st.q + " »";
   const [side, dim, ...v] = key.split("|");
   return (side === "exc" ? "− " : "+ ") + DIM_LABEL[dim] + ": " + v.join("|");
@@ -759,7 +807,7 @@ function renderChips() {
   for (const key of order) {
     if (key === "time") {
       const w = R.window || {};
-      const c = el("span", "fchip time", el("span", "lab", "⏱ " + (w.label || "période")));
+      const c = el("span", "fchip time", el("span", "lab", w.label || "période"));
       c.append(btn("x", "×", () => clearTime(), "Retirer la période"));
       box.append(c); continue;
     }
@@ -779,7 +827,7 @@ function renderChips() {
     c.title = (neg ? "ET NON " : "") + DIM_LABEL[dim] + " ∈ {" + st[side][dim].join(" OU ") + "}";
     box.append(c);
   }
-  if (!box.childNodes.length) box.append(el("span", "empty", "Aucun filtre · clic = inclure, − ou Alt+clic = exclure"));
+  if (!box.childNodes.length) box.append(el("span", "empty", "Cliquez une ligne pour filtrer · − pour exclure"));
 }
 function renderKpis() {
   const box = $("kpis"); box.replaceChildren();
@@ -792,13 +840,15 @@ function renderKpis() {
         "Clic : filtrer" + (k.alt_click ? " · Alt+clic : humains seuls" : ""));
       card.append(b);
     } else card.append(el("span", "v", value));
-    card.append(el("span", "s", k.sub || ""), el("span", "r", k.ratio_label || ""));
+    if (k.sub) card.append(el("span", "s", k.sub));
+    if (k.ratio_label && !k.ratio_label.startsWith("—")) card.append(el("span", "r", k.ratio_label));
+    if (k.note) card.title = k.note;
     box.append(card);
   }
 }
 
 // ------------------------------------------------------------------ timeline (silhouette fantôme)
-const svg = $("tl-svg");
+const svg = $("tl-svg"), READOUT_HINT = $("readout").textContent;
 let geo = null, gSel = null, drag = null;
 function draw() {
   const W = Math.max(260, Math.round(svg.getBoundingClientRect().width || 600)), H = 132;
@@ -830,12 +880,16 @@ function draw() {
     }
   }
   paths.forEach((d, k) => { if (d) svg.append(sv("path", {d, fill: HCOL[k]})); });
-  const ticks = Math.max(2, Math.floor((W - L) / 120));
-  for (let t = 0; t <= ticks; t++) {
-    const i = Math.min(N - 1, Math.round((t / ticks) * (N - 1)));
-    const lab = sv("text", {x: L + i * bw + bw / 2, y: H - 4, "text-anchor": t === 0 ? "start" : t === ticks ? "end" : "middle", fill: "#aaa1ae", "font-size": 10.5});
-    lab.textContent = t === 0 ? dm(tsOf(i)) + " " + hm(tsOf(i)) : hm(tsOf(i));
-    svg.append(lab);
+  // graduations « rondes » (heures pleines, demi-heures…) : jamais de 12:59
+  const spanS = N * STEP, room = Math.max(2, Math.floor((W - L) / 95));
+  const every = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800].find((s) => spanS / s <= room) || 604800;
+  let lastX = -1e9, lastDay = "";
+  for (let ts = Math.ceil((T0 + TZ) / every) * every - TZ; ts < T0 + spanS; ts += every) {
+    const x = L + ((ts - T0) / STEP) * bw;
+    if (x - lastX < 70 || x > W - Rr - 20) continue;
+    const day = dm(ts), lab = sv("text", {x, y: H - 4, "text-anchor": x - L < 30 ? "start" : "middle", fill: "#aaa1ae", "font-size": 10.5});
+    lab.textContent = day !== lastDay ? day + " " + hm(ts) : hm(ts);
+    lastDay = day; lastX = x; svg.append(lab);
   }
   gSel = sv("g", {}); svg.append(gSel);
   drawSel();
@@ -874,6 +928,7 @@ svg.addEventListener("pointerup", (ev) => {
   else { const p = peakAt(idxAt(ev)); if (p) setTime(p.a, p.b); }
 });
 svg.addEventListener("pointercancel", () => { drag = null; drawSel(); });
+svg.addEventListener("pointerleave", () => { if (!drag) $("readout").textContent = READOUT_HINT; });
 svg.addEventListener("dblclick", () => clearTime());
 svg.addEventListener("keydown", (ev) => {
   if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
@@ -899,7 +954,7 @@ const FACETS = [
   {id: "vhost", title: "Vhosts", dim: "vhost"},
   {id: "bot", title: "Bots & UA", dim: "agent"},
   {id: "status", title: "Codes HTTP", dim: "status"},
-  {id: "uri", title: "URI (motifs)", dim: "uri"},
+  {id: "uri", title: "URI normalisées", dim: "uri"},
   {id: "ip", title: "IP / réseaux", dim: "ip"},
 ];
 function ratioOf(r) {
@@ -930,11 +985,12 @@ function frow(dim, value, label, r, extra) {
 }
 function facetCard(f) {
   const data = (R.facets || {})[f.id] || {rows: [], total: 0};
+  if (!(data.rows || []).length) return null;                    // zéro bloc vide
   const card = el("section", "card facet");
   card.dataset.facet = f.id;
   const head = el("div", "fhead", el("h2", null, f.title));
   if (data.note) head.append(el("span", "truth-b", "◆ " + data.note));
-  if (f.id === "bot") head.append(el("span", "truth-b", "◆ " + (R.unverified || UI.unverified)));
+  if (f.id === "bot") { const t = el("span", "truth-b", "◆ " + unverShort()); t.title = R.unverified || UI.unverified; head.append(t); }
   if (f.id === "ip" && !R.local) {
     for (const [k, lab] of [["ip", "IP"], ["24", "/24·/64"], ["16", "/16·/48"]]) {
       const t = btn("tog", lab, () => commit(() => { st.net = k; }), "Grain réseau");
@@ -953,11 +1009,11 @@ function facetCard(f) {
         const k = /^\dxx$/.test(r.v) ? HCLS.indexOf(r.v) : Math.max(0, Math.min(4, Math.floor(+r.v / 100) - 2));
         const sw = el("i", "sw"); sw.style.background = HCOL[k]; prefix = sw;
       }
-      const label = f.id === "uri" && r.variants ? r.v + "  (" + nf(r.variants) + " variantes)" : r.v;
       if (f.id === "ip" && st.net !== "ip" && r.v !== "non-IP") value = r.v;
-      body.append(frow(f.dim, value, label, r, {prefix}));
+      const row = frow(f.dim, value, r.v, r, {prefix});
+      if (f.id === "uri" && r.variants) row.firstChild.title = r.v + " · " + nf(r.variants) + " variantes · clic : inclure · − : exclure";
+      body.append(row);
     }
-    if (!rows.length) body.append(el("div", "empty", "—"));
     if (rows.length > 5) body.append(btn("more", open.facets[f.id] ? "− réduire" : "+ " + (rows.length - 5) + " autres", () => { open.facets[f.id] = !open.facets[f.id]; renderFacets(); }));
   }
   card.append(body);
@@ -984,13 +1040,15 @@ function renderBot(body, data, limit) {
     body.append(row);
     if (opened) for (const a of g.agents) body.append(frow("agent", a.v, a.v, a, {sub: true, prefix: el("span", "tag", "›")}));
   }
-  if (!groups.length) body.append(el("div", "empty", data.note || "—"));
   if (groups.length > 5) body.append(btn("more", open.facets.bot ? "− réduire" : "+ " + (groups.length - 5) + " autres", () => { open.facets.bot = !open.facets.bot; renderFacets(); }));
 }
 function renderFacets() {
   const box = $("facets");
   const focus = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("fv") ? [document.activeElement.dataset.dim, document.activeElement.dataset.val] : null;
-  box.replaceChildren(...FACETS.map(facetCard));
+  const cards = FACETS.map(facetCard).filter(Boolean);
+  const first = cards.length === 4 ? 2 : Math.min(3, cards.length);   // 3 + 2, 2 + 2, ou une seule rangée : jamais de trou
+  cards.forEach((c, k) => { const per = k < first ? first : cards.length - first; c.classList.add("s" + 6 / per); });
+  box.replaceChildren(...cards);
   if (focus) { const t = [...box.querySelectorAll(".fv")].find((b) => b.dataset.dim === focus[0] && b.dataset.val === focus[1]); if (t) t.focus({preventScroll: true}); }
 }
 
@@ -1001,10 +1059,11 @@ function renderActionBar() {
   const box = $("actionbar"); box.replaceChildren();
   const a = primary();
   box.append(el("span", "lab", "Action"));
-  if (!a) box.append(el("span", "t", MODE === "live" && !UI.disabled ? "en attente de la base de filtres…" : "vue figée : mitigation de la vue exportée seulement"));
+  if (!a) box.append(el("span", "t", MODE === "live" && !UI.disabled ? "préparation des filtres…" : "vue figée : mitigation de la vue exportée seulement"));
   else {
-    box.append(btn("btn primary", "Copier ", () => copyPrimary(), "Copier (c)"), el("span", "t", a.title + " · " + a.level));
-    box.lastChild.previousSibling.append(el("kbd", null, "c"));
+    const cp = btn("btn primary", "Copier la règle ", () => copyPrimary(), "Copier (c)");
+    cp.append(el("kbd", null, "c"));
+    box.append(cp, el("span", "t", a.title), el("span", "lvl", a.level));
     box.append(btn("btn ghost", "▾ détails", () => togglePanel(a), "Onglets, test, retour arrière"));
   }
   box.append(el("span", "grow"));
@@ -1264,7 +1323,7 @@ document.addEventListener("keydown", (ev) => {
 // ------------------------------------------------------------------ démarrage
 const legend = $("legend");
 HCLS.slice(0, 4).forEach((c, k) => { const i = el("i"); i.style.background = HCOL[k]; legend.append(el("span", null, i, c)); });
-{ const i = el("i"); i.style.background = "rgb(185 153 199 / 0.28)"; legend.append(el("span", null, i, "total (fantôme)")); }
+{ const i = el("i"); i.style.background = "rgb(185 153 199 / 0.28)"; legend.append(el("span", null, i, "trafic total")); }
 if (!loadHash()) {
   const view = UI.view;
   if (view && view.window && view.window.selected) { st.from = view.window.from; st.to = view.window.to; order = ["time"]; }
@@ -1277,5 +1336,201 @@ if (!loadHash()) {
 refresh();
 let rz = 0;
 new ResizeObserver(() => { cancelAnimationFrame(rz); rz = requestAnimationFrame(() => { if (R) draw(); }); }).observe($("tl"));
+})();
+"""
+
+
+# --------------------------------------------------------------------------- écran d'accueil (logpeek sans argument)
+
+def render_home(*, nonce: str, csrf: str, error: str | None = None, current: bool = False) -> str:
+    """Accueil « 3 cartes » : démo en 1 clic, fichier / dossier local, serveur SSH (lecture seule).
+
+    Aucun flag à connaître : chaque carte poste vers l'UI locale (cookie ``SameSite=Strict`` + jeton CSRF).
+    """
+    from . import __version__
+    token = _e(csrf)
+    flash = (f'<div class="flash" role="alert"><b>✕ Lecture impossible.</b> {_e(error)}</div>' if error else "")
+    back = ('<a class="btn ghost" href="/">← Revenir à l\'analyse</a>' if current else "")
+    body = f"""
+<header class="htop"><span class="brand">logpeek</span><span class="grow"></span>{back}</header>
+<main class="home">
+  <h1>Qu'est-ce qui brûle sur ton serveur&nbsp;?</h1>
+  <p class="lede">Choisis une source. Lecture seule&nbsp;: rien n'est modifié, rien ne quitte ta machine.</p>
+  {flash}
+  <div class="cards">
+    <section class="hcard demo" id="card-1" aria-labelledby="t1">
+      <p class="eyebrow"><span class="num">1</span>Sans risque · 1 clic</p>
+      <h2 id="t1">Tester avec une démo</h2>
+      <p class="desc">Des bots Meta aspirent une boutique&nbsp;: 502 et 499 en rafale. 9&nbsp;500 lignes fictives,
+        générées ici.</p>
+      <form method="post" action="/load" class="go" data-busy="Génération de l'incident…">
+        <input type="hidden" name="csrf" value="{token}"><input type="hidden" name="kind" value="demo">
+        <button type="submit" class="btn primary big" id="demo-btn" autofocus>Lancer la démo <kbd>↵</kbd></button>
+      </form>
+      <p class="path"><span class="dim">Parcours</span> vhost → Meta → 5xx → copier la règle</p>
+      <p class="cmd">logpeek --demo</p>
+    </section>
+    <section class="hcard" id="card-2" aria-labelledby="t2">
+      <p class="eyebrow"><span class="num">2</span>Fichier local</p>
+      <h2 id="t2">Fichier ou dossier</h2>
+      <label class="drop" id="drop" tabindex="-1">
+        <input type="file" id="file" multiple accept=".log,.gz,.txt,.1,.2,.3" hidden>
+        <span class="dz-main">Glisse un <b>.log</b> ou <b>.gz</b> ici</span>
+        <span class="dz-sub">ou <u>parcourir</u> · 256&nbsp;Mo max</span>
+      </label>
+      <form method="post" action="/load" class="go row" data-busy="Lecture…">
+        <input type="hidden" name="csrf" value="{token}"><input type="hidden" name="kind" value="path">
+        <input name="value" type="text" required maxlength="1024" placeholder="/var/log/nginx/" autocomplete="off"
+          spellcheck="false" aria-label="Chemin d'un fichier ou d'un dossier de logs">
+        <button type="submit" class="btn">Analyser</button>
+      </form>
+      <p class="cmd">logpeek /var/log/nginx/</p>
+    </section>
+    <section class="hcard" id="card-3" aria-labelledby="t3">
+      <p class="eyebrow"><span class="num">3</span>À distance</p>
+      <h2 id="t3">Serveur SSH <span class="ro">lecture seule</span></h2>
+      <form method="post" action="/load" class="go col" data-busy="Lecture SSH (bridée 5 Mo/s)…">
+        <input type="hidden" name="csrf" value="{token}"><input type="hidden" name="kind" value="ssh">
+        <input name="value" type="text" required maxlength="1024" placeholder="user@serveur:/var/log/nginx/access.log*"
+          autocomplete="off" spellcheck="false" aria-label="Source SSH : user@serveur:/chemin">
+        <button type="submit" class="btn">Analyser</button>
+      </form>
+      <p class="guard">Prod protégée&nbsp;: <code>nice</code>/<code>ionice</code>, bridé 5&nbsp;Mo/s, zéro
+        décompression distante, rien d'installé.</p>
+      <p class="cmd">logpeek web1:/var/log/nginx/</p>
+    </section>
+  </div>
+  <p class="status" id="status" role="status" aria-live="polite"></p>
+</main>
+<footer class="hfoot">logpeek {_e(__version__)} · 127.0.0.1 uniquement · <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> choisir une carte
+  · <kbd>↵</kbd> lancer</footer>
+<input type="hidden" id="csrf" value="{token}">"""
+    return f"""<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{_e(csp(nonce, forms=True, connect=True))}">
+<meta name="referrer" content="same-origin">
+<meta name="color-scheme" content="dark">
+<title>logpeek · accueil</title>
+<style nonce="{_e(nonce)}">{_CSS}{_HOME_CSS}</style>
+</head>
+<body class="home-body">
+<div class="wrap">
+{body}
+</div>
+<script nonce="{_e(nonce)}">{_HOME_JS}</script>
+</body>
+</html>
+"""
+
+
+_HOME_CSS = """
+.home-body .wrap{max-width:1180px;min-height:100vh;display:flex;flex-direction:column;padding:18px 28px 22px}
+.htop{display:flex;align-items:center;min-height:36px}
+.home{flex:1;display:flex;flex-direction:column;justify-content:center;padding:2vh 0 6vh}
+.home h1{font:800 clamp(30px,4.2vw,46px)/1.05 var(--font-display);letter-spacing:-.03em;margin:0}
+.lede{color:var(--text-soft);font-size:16px;margin:12px 0 0;max-width:75ch}
+.flash{margin:18px 0 0;padding:9px 14px;border:1px solid var(--crit);border-left-width:3px;border-radius:10px;
+color:var(--text);background:var(--ink-raised);font-size:14px}
+.flash b{color:var(--crit)}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:30px}
+@media (max-width:900px){.cards{grid-template-columns:minmax(0,1fr)}}
+.hcard{display:flex;flex-direction:column;gap:12px;min-width:0;background:var(--ink-raised);border:1px solid var(--line);
+border-radius:var(--radius);padding:20px 20px 16px;transition:border-color .15s var(--ease)}
+.hcard:hover,.hcard:focus-within{border-color:var(--line-strong)}
+.hcard.demo{border-color:var(--line-strong);background:var(--ink-high)}
+.hcard.demo:focus-within{border-color:var(--orange)}
+.hcard.busy{opacity:.7}
+.eyebrow{display:flex;align-items:center;gap:8px;margin:0;font:600 11px var(--font-sans);letter-spacing:.09em;
+text-transform:uppercase;color:var(--muted)}
+.num{display:inline-grid;place-items:center;width:20px;height:20px;border:1px solid var(--line-strong);border-radius:6px;
+font:700 11px var(--font-mono);color:var(--text-soft);letter-spacing:0}
+.demo .num{border-color:var(--orange);color:var(--orange)}
+.hcard h2{font:700 21px/1.2 var(--font-display);letter-spacing:-.01em;margin:0;text-transform:none;color:var(--text)}
+.ro{font:600 11px var(--font-sans);color:var(--mauve-light);border:1px solid var(--line-strong);border-radius:999px;
+padding:1px 8px;vertical-align:3px;letter-spacing:.02em;white-space:nowrap}
+.desc{margin:0;color:var(--text-soft);font-size:14.5px;line-height:1.5}
+.go{margin:0}
+.go.row{display:flex;gap:8px}
+.go.col{display:flex;flex-direction:column;gap:8px}
+.go input[type=text]{flex:1;min-width:0;font:13px var(--font-mono);color:var(--text);background:var(--ink);
+border:1px solid var(--line-strong);border-radius:8px;padding:8px 10px}
+.go input[type=text]::placeholder{color:var(--muted);opacity:.8}
+.go input[type=text]:focus{outline:2px solid var(--mauve-light);outline-offset:1px}
+.go.col .btn{align-self:flex-start}
+.go.col input[type=text]{font-size:12px;padding:8px 9px}
+.btn.big{font-size:15px;padding:10px 18px;border-radius:10px}
+.go .btn{padding:7px 14px;font-size:13.5px}
+.go .btn.big{padding:10px 18px;font-size:15px}
+.drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:88px;padding:10px;
+border:1px dashed var(--line-strong);border-radius:10px;cursor:pointer;text-align:center;background:var(--ink);
+transition:border-color .15s var(--ease),background .15s var(--ease)}
+.drop:hover,.drop.over{border-color:var(--mauve-light);background:var(--ink-high)}
+.dz-main{font-size:14px}
+.dz-sub{font-size:12.5px;color:var(--muted)}
+.path{margin:0;font-size:12.5px;color:var(--text-soft)}
+.path .dim{color:var(--muted);margin-right:6px}
+.guard{margin:0;font-size:13px;color:var(--text-soft);line-height:1.5}
+.guard code{font:12px var(--font-mono);color:var(--mauve-light)}
+.cmd{margin:auto 0 0;padding-top:10px;border-top:1px solid var(--line);font:12px var(--font-mono);color:var(--muted)}
+.cmd::before{content:"$ ";color:var(--mauve-light)}
+.status{min-height:20px;margin:18px 0 0;color:var(--text-soft);font-size:14px}
+.status.err{color:var(--crit)}
+.hfoot{color:var(--muted);font-size:12px}
+"""
+
+_HOME_JS = r"""
+(() => {
+"use strict";
+const $ = (id) => document.getElementById(id);
+const status = $("status"), csrf = $("csrf").value;
+function say(text, err) { status.textContent = text; status.classList.toggle("err", !!err); }
+function busy(card, text) {
+  for (const b of document.querySelectorAll("button, input")) b.disabled = true;
+  if (card) card.classList.add("busy");
+  say(text);
+}
+for (const f of document.querySelectorAll("form.go")) {
+  f.addEventListener("submit", () => { setTimeout(() => busy(f.closest(".hcard"), f.dataset.busy || "Lecture…"), 0); });
+}
+const OK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/, EXT = /(\.log|\.txt|\.gz|\.log\.\d{1,3})$/i;
+async function upload(files) {
+  files = [...files];
+  if (!files.length) return;
+  for (const f of files) if (!OK.test(f.name) || !EXT.test(f.name)) { say("✕ " + f.name + " : .log, .gz ou .txt seulement (nom sans espace)", true); return; }
+  const total = files.reduce((s, f) => s + f.size, 0);
+  if (total > 256 * 1024 * 1024) { say("✕ Plus de 256 Mo : indique plutôt le chemin dans le champ ci-dessous", true); return; }
+  busy($("card-2"), "Envoi local de " + files.length + " fichier" + (files.length > 1 ? "s" : "") + "…");
+  for (let k = 0; k < files.length; k++) {
+    let res, data;
+    try {
+      res = await fetch("/upload", {method: "POST", body: files[k], credentials: "same-origin", headers: {
+        "Content-Type": "application/octet-stream", "X-Logpeek": "1", "X-Logpeek-Csrf": csrf,
+        "X-Logpeek-Name": encodeURIComponent(files[k].name), "X-Logpeek-Batch": (k + 1) + "/" + files.length}});
+      data = await res.json();
+    } catch (e) { data = {error: "UI locale injoignable"}; res = {ok: false}; }
+    if (!res.ok) { say("✕ " + (data.error || "envoi refusé"), true); setTimeout(() => location.reload(), 2600); return; }
+    if (data.next) { location.href = data.next; return; }
+  }
+}
+const drop = $("drop"), file = $("file");
+file.addEventListener("change", () => upload(file.files));
+for (const ev of ["dragenter", "dragover"]) drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); });
+for (const ev of ["dragleave", "drop"]) drop.addEventListener(ev, () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); upload(e.dataTransfer.files); });
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => { e.preventDefault(); if (e.target.closest && !e.target.closest("#drop")) upload(e.dataTransfer.files); });
+document.addEventListener("keydown", (ev) => {
+  const t = ev.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA") || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const d = /^(?:Digit|Numpad)([1-3])$/.exec(ev.code || "");          // event.code : sans ⇧ en AZERTY
+  if (!d) return;
+  ev.preventDefault();
+  const card = $("card-" + d[1]);
+  const target = card.querySelector("#demo-btn") || card.querySelector("input[type=text]");
+  if (target) target.focus();
+});
 })();
 """

@@ -86,7 +86,7 @@ class HtmlTests(unittest.TestCase):
 
     def test_two_columns_from_700px(self):
         page = render(self.report, nonce="abc")
-        self.assertIn("@media (min-width:700px){.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}", page)
+        self.assertIn("@media (min-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}", page)
         self.assertIn("position:sticky", page)
         self.assertNotIn("scrollIntoView", page)
         self.assertNotIn('href="#', page)

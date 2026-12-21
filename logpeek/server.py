@@ -11,6 +11,11 @@ Défenses :
   session ``SameSite=Strict`` exigé, ``Sec-Fetch-Site`` ∈ {same-origin, none} et en-tête ``X-Logpeek: 1``
   obligatoire (impossible à poser depuis une page tierce sans préflight CORS, et aucun en-tête CORS n'est servi) ;
   query string ≤ 4 Ko (413), paramètres validés (400), base en construction (503 + progression).
+- écran d'accueil (``logpeek`` sans argument) : ``POST /load`` (démo, chemin local, SSH) = mêmes défenses que
+  ``/refresh`` ; ``POST /upload`` (fichier glissé-déposé) = cookie ``SameSite=Strict`` + jeton CSRF en en-tête +
+  ``X-Logpeek: 1`` + ``Sec-Fetch-Site`` + ``Origin`` ; ``application/octet-stream`` seulement, nom en liste
+  blanche (``.log``, ``.gz``, ``.txt``), 256 Mo au plus par envoi, écrit en 0600 dans un dossier privé supprimé
+  à la sortie.
 """
 
 from __future__ import annotations
@@ -18,6 +23,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import re
 import secrets
 import threading
 import time
@@ -25,13 +32,17 @@ from collections import OrderedDict
 from collections.abc import Callable
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from .facets import MAX_QS, QueryError, cube_from_report, parse_query
-from .render_html import csp, render
+from .render_html import csp, render, render_home
 
 MAX_FORM_BYTES = 2048
 MAX_SESSIONS = 64
+MAX_UPLOAD = 256 * 1024 * 1024  # octets par envoi (tous fichiers d'un même dépôt)
+MAX_UPLOAD_FILES = 32
+_UPLOAD_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+_UPLOAD_EXT = re.compile(r"(?:\.log|\.txt|\.gz|\.log\.\d{1,3})$", re.I)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -56,8 +67,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         path, _, qs = self.path.partition("?")
         if path == "/":
-            self._page(with_body)
-        elif path == "/export":
+            if self.server.report is None:
+                self._home(with_body)
+            else:
+                self._page(with_body)
+        elif path == "/accueil" and self.server.workspace is not None:
+            self._home(with_body)
+        elif path == "/export" and self.server.report is not None:
             self._export(with_body, qs)
         elif path in ("/api/query", "/api/values"):
             self._api(path, qs, with_body)
@@ -67,12 +83,16 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._host_ok(True):
             return
-        if self.path != "/refresh":
+        path = self.path.partition("?")[0]
+        if path not in ("/refresh", "/load", "/upload") or (path != "/refresh" and self.server.workspace is None):
             self._plain(404, "Introuvable", True)
             return
         origin = self.headers.get("Origin")
         if origin is not None and origin.lower() not in self.server.allowed_origins:
             self._plain(403, "Origine refusée", True)
+            return
+        if path == "/upload":
+            self._upload()
             return
         if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":
             self._plain(415, "Type de contenu refusé", True)
@@ -90,12 +110,86 @@ class _Handler(BaseHTTPRequestHandler):
         if session is None or not hmac.compare_digest(token, self.server.csrf_token(session)):
             self._plain(403, "Jeton CSRF invalide : recharge la page", True)
             return
-        self.server.refresh()
+        target = "/"
+        if path == "/refresh":
+            self.server.refresh()
+        else:
+            error = self.server.load((fields.get("kind") or [""])[0], (fields.get("value") or [""])[0])
+            if error:
+                self.server.flash = error
+                target = "/accueil"
         self.send_response(303)
-        self.send_header("Location", "/")
+        self.send_header("Location", target)
         self.send_header("Content-Length", "0")
         self._security_headers()
         self.end_headers()
+
+    def _upload(self) -> None:
+        """Fichier glissé-déposé : corps brut, une requête par fichier (``X-Logpeek-Batch: i/n``)."""
+        refused = self._api_allowed()
+        session = self._session()
+        token = (self.headers.get("X-Logpeek-Csrf") or "").strip()
+        if refused or session is None or not hmac.compare_digest(token, self.server.csrf_token(session)):
+            self._json(403, {"error": refused or "jeton CSRF invalide : recharge la page"}, True)
+            return
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/octet-stream":
+            self._json(415, {"error": "type de contenu refusé"}, True)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "-1")
+            index, count = (int(x) for x in (self.headers.get("X-Logpeek-Batch") or "1/1").split("/"))
+        except ValueError:
+            self._json(400, {"error": "requête invalide"}, True)
+            return
+        if not 1 <= index <= count <= MAX_UPLOAD_FILES:
+            self._json(400, {"error": f"{MAX_UPLOAD_FILES} fichiers au plus"}, True)
+            return
+        name = unquote(self.headers.get("X-Logpeek-Name") or "")
+        if not _UPLOAD_NAME.match(name) or not _UPLOAD_EXT.search(name):  # ni « / » ni « .. » initial
+            self._json(400, {"error": "fichier refusé : .log, .gz ou .txt seulement"}, True)
+            return
+        with self.server.upload_lock:
+            if index == 1:
+                self.server.upload = {"dir": self.server.workspace.upload_dir(), "bytes": 0, "next": 1}
+            up = self.server.upload
+            if not up or up["next"] != index:
+                self._json(409, {"error": "envoi interrompu : recommencez"}, True)
+                return
+            if not 0 < length <= MAX_UPLOAD - up["bytes"]:
+                self.server.upload = None
+                self._json(413, {"error": f"trop volumineux : {MAX_UPLOAD // (1024 * 1024)} Mo au plus par envoi "
+                                          "(pour plus, utilisez le champ chemin ou la ligne de commande)"}, True)
+                self.close_connection = True
+                return
+            try:
+                fd = os.open(os.path.join(up["dir"], name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                self._json(409, {"error": f"{name} envoyé deux fois"}, True)
+                self.close_connection = True
+                return
+            left = length
+            with os.fdopen(fd, "wb") as fh:
+                while left:
+                    chunk = self.rfile.read(min(left, 1024 * 1024))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    left -= len(chunk)
+            if left:
+                self.server.upload = None
+                self._json(400, {"error": "envoi incomplet"}, True)
+                return
+            up["bytes"] += length
+            up["next"] += 1
+            if index < count:
+                self._json(200, {"ok": True, "next": None}, True)
+                return
+            self.server.upload = None
+        error = self.server.load("upload", up["dir"])
+        if error:
+            self._json(422, {"error": error}, True)
+        else:
+            self._json(200, {"ok": True, "next": "/"}, True)
 
     # ------------------------------------------------------------------ réponses
 
@@ -121,12 +215,28 @@ class _Handler(BaseHTTPRequestHandler):
         nonce = secrets.token_urlsafe(18)
         store = self.server.store
         live = store is not None
-        body = render(self.server.report, nonce=nonce, toolbar={"csrf": self.server.csrf_token(session), "live": live},
+        body = render(self.server.report, nonce=nonce, toolbar={"csrf": self.server.csrf_token(session), "live": live,
+                                                         "home": self.server.workspace is not None,
+                                                         "reload": self.server.can_reload},
                       cube=cube_from_report(self.server.report)).encode()
         self.send_response(200)
         if new_cookie:
             self.send_header("Set-Cookie", f"{self.server.cookie_name}={session}; Path=/; HttpOnly; SameSite=Strict")
         self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=live))
+
+    def _home(self, with_body: bool) -> None:
+        session = self._session()
+        new_cookie = session is None
+        if new_cookie:
+            session = self.server.new_session()
+        nonce = secrets.token_urlsafe(18)
+        flash, self.server.flash = self.server.flash, None
+        body = render_home(nonce=nonce, csrf=self.server.csrf_token(session), error=flash,
+                           current=self.server.report is not None).encode()
+        self.send_response(200)
+        if new_cookie:
+            self.send_header("Set-Cookie", f"{self.server.cookie_name}={session}; Path=/; HttpOnly; SameSite=Strict")
+        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=True))
 
     def _api_allowed(self) -> str | None:
         """Motif de refus (403) d'un appel d'API, ou ``None``."""
@@ -224,10 +334,14 @@ class _Handler(BaseHTTPRequestHandler):
 class ReportServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, report: dict, reload: Callable[[], dict] | None = None, port: int = 0, *, store=None,
-                 mask_ip: bool = False):
+    def __init__(self, report: dict | None, reload: Callable[[], dict] | None = None, port: int = 0, *, store=None,
+                 mask_ip: bool = False, workspace=None):
         super().__init__(("127.0.0.1", port), _Handler)
-        self.report = report
+        self.report = report  # None : écran d'accueil (rien de chargé)
+        self.workspace = workspace  # chargements depuis l'accueil (``cli.Workspace``), ou None
+        self.flash: str | None = None
+        self.upload: dict | None = None
+        self.upload_lock = threading.Lock()
         self.store = store
         self.mask_ip = mask_ip
         self._reload = reload
@@ -269,6 +383,28 @@ class ReportServer(ThreadingHTTPServer):
 
     def csrf_token(self, session: str) -> str:
         return hmac.new(self._secret, session.encode(), hashlib.sha256).hexdigest()
+
+    @property
+    def can_reload(self) -> bool:
+        return self._reload is not None
+
+    def load(self, kind: str, value: str) -> str | None:
+        """Charge une source depuis l'accueil ; retourne un message d'erreur affichable, ou ``None``."""
+        from .sources import SourceError
+        if self.workspace is None:
+            return "chargement indisponible"
+        with self._reload_lock:
+            try:
+                report, store, reload = self.workspace.load(kind, value)
+            except SourceError as exc:
+                return str(exc)
+            except Exception:  # noqa: BLE001 (jamais de trace dans la page)
+                return "lecture impossible"
+            old, self.store = self.store, store
+            self.report, self._reload = report, reload
+            if old is not None and old is not store:
+                old.close()
+        return None
 
     def refresh(self) -> None:
         if self._reload is None:

@@ -104,9 +104,8 @@ class AuditTests(unittest.TestCase):
     def test_only_documentation_ips_in_fixtures(self):
         import ipaddress
         docs = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
-        for name in ("gen_demo.py", "helpers.py"):
-            folder = "fixtures" if name == "gen_demo.py" else ""
-            with open(os.path.join(helpers.ROOT, "tests", folder, name)) as fh:
+        for path in (("tests", "fixtures", "gen_demo.py"), ("tests", "helpers.py"), ("logpeek", "demo.py")):
+            with open(os.path.join(helpers.ROOT, *path)) as fh:
                 text = fh.read()
             for raw in re.findall(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", text):
                 ip = ipaddress.ip_address(raw)
