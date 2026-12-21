@@ -18,6 +18,7 @@ from logpeek.whois import Whois
 ACTIVE = "document.activeElement.id"
 PATH = "document.getElementById('path')"
 OPTIONS = "[...document.querySelectorAll('#comp-list .opt')].map((o) => o.textContent)"
+SELECTED = "(document.querySelector('.opt[aria-selected=true]') || {}).textContent"
 OPEN = "!document.getElementById('comp').hidden"
 READY = ("document.querySelectorAll('.facet').length === 5 && document.getElementById('banner').textContent === ''"
          " && !!document.querySelector('#facets .who')")
@@ -88,7 +89,7 @@ class BrowserJourney(unittest.TestCase):
     def test_1_home_tab_completion_then_analysis_then_recents(self):
         b = self.browser
         b.goto(self.server.url)
-        self.assertEqual(b.js(ACTIVE), "demo-btn")
+        b.wait(f"{ACTIVE} === 'demo-btn'")
         self.assertTrue(b.js("document.getElementById('recents').hidden"))  # rien à montrer : pas de bloc vide
         self.shot("home.png")
         b.click(PATH)
@@ -99,10 +100,9 @@ class BrowserJourney(unittest.TestCase):
         self.assertEqual(b.js(OPTIONS), ["nginx/", "nginx-old/"])
         self.assertEqual(b.js(ACTIVE), "path")
         self.check_page()
-        b.key("ArrowDown")
-        b.key("ArrowDown")
-        self.assertEqual(b.js("document.querySelector('.opt[aria-selected=true]').textContent"), "nginx-old/")
-        b.key("ArrowUp")
+        for key, choice in (("ArrowDown", "nginx/"), ("ArrowDown", "nginx-old/"), ("ArrowUp", "nginx/")):
+            b.key(key)
+            b.wait(f"{SELECTED} === '{choice}'")
         b.key("Enter")  # choisit, sans lancer l'analyse
         b.wait(f"{PATH}.value === '{self.root}/nginx/' && {OPTIONS}.length === 2")
         self.assertIsNone(self.server.report)
@@ -146,6 +146,7 @@ class BrowserJourney(unittest.TestCase):
     def test_2_demo_three_clicks_and_whois_never_filters(self):
         b = self.browser
         b.goto(self.server.url)
+        b.wait(f"{ACTIVE} === 'demo-btn'")
         b.key("Enter")  # bouton de la démo déjà au point : ↵ suffit
         b.wait(READY, 40)
         self.check_page()

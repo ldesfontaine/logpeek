@@ -1734,8 +1734,9 @@ field.addEventListener("keydown", (ev) => {
   } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
     ev.preventDefault();
     const d = ev.key === "ArrowDown" ? 1 : -1;
-    if (!comp.hidden && found && found.items.length) moveSel(d);
-    else { dismissed = false; fetchComp(); }
+    if (comp.hidden) { dismissed = false; fetchComp(); }
+    else if (found && found.prefix === field.value) { if (found.items.length) moveSel(d); }
+    else fetchComp().then((ok) => { if (ok && !comp.hidden && found.items.length) moveSel(d); });      // liste périmée : la rafraîchir d'abord
   } else if (ev.key === "Enter" && sel >= 0) { ev.preventDefault(); accept(sel); }
   else if (ev.key === "Escape" && !comp.hidden) { ev.preventDefault(); dismissed = true; closeComp(); }
 });
