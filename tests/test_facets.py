@@ -82,6 +82,35 @@ class StoreCase(unittest.TestCase):
         cls.store.close()
 
 
+class CloseWhileBusyTests(unittest.TestCase):
+    def test_closing_during_build_or_query_never_crashes(self):
+        """Ouvrir une autre source pendant l'indexation : la base est interrompue, attendue, puis supprimée.
+        (Fermer une connexion SQLite utilisée par un autre thread fait planter l'interpréteur : d'où le sous-processus.)"""
+        code = (
+            "import sys, time, threading; sys.path[:0] = sys.argv[1:3]\n"
+            "import helpers\n"
+            "from logpeek.facets import FacetStore, parse_query, QueryError\n"
+            "from logpeek.parser import parse_vhost_combined as parse\n"
+            "records = [parse(x, 'n')[0] for x in helpers.meta_incident_lines()] * 6\n"
+            "for k in range(24):\n"
+            "    s = FacetStore(); s.add_many(records); s.view = {'t0': records[0][0] // 60 * 60, 'step': 60, 'n': 120}\n"
+            "    t = s.build_async(); q = None\n"
+            "    if k % 3 == 2:\n"
+            "        s.wait_ready(20)\n"
+            "        def ask():\n"
+            "            try:\n"
+            "                for i in range(200): s.query(parse_query(f'q={i}'))\n"
+            "            except QueryError: pass\n"
+            "        q = threading.Thread(target=ask); q.start()\n"
+            "    time.sleep(0.004 * k); s.close(); t.join(20)\n"
+            "    if q: q.join(20); assert not q.is_alive()\n"
+            "    assert not t.is_alive() and s.status == 'closed'\n"
+            "print('ok')\n")
+        out = subprocess.run([sys.executable, "-c", code, helpers.ROOT, os.path.join(helpers.ROOT, "tests")],
+                             capture_output=True, text=True, timeout=110)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "ok"), out.stderr[-1500:])
+
+
 class LifecycleTests(StoreCase):
     def test_lives_in_home_cache_never_tmp(self):
         path = self.store.path
@@ -215,7 +244,7 @@ class CrossFilterTests(StoreCase):
                     # cohérence : somme de la timeline filtrée sur la sélection = KPI Volume
                     wa, wb = r["window"]["a"], r["window"]["b"]
                     self.assertEqual(sum(sum(c) for c in r["timeline"]["cls"][wa:wb + 1]), r["totals"]["n"])
-                    self.assertTrue(r["kpis"][0]["value"].startswith(helpers_nf(r["totals"]["n"])))
+                    self.assertTrue(next(k for k in r["kpis"] if k["id"] == "volume")["value"].startswith(helpers_nf(r["totals"]["n"])))
 
     def test_each_facet_ignores_its_own_filter(self):
         q = parse_query(f"vhost=shop.example.com&fam=Meta&status=5xx&from={self.peak['start']}&to={self.peak['end']}")

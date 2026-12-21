@@ -3,31 +3,35 @@
 ## Sans argument : l'écran d'accueil
 
 ```sh
-logpeek            # ouvre http://127.0.0.1:PORT/ : 3 cartes, aucun flag à connaître
+logpeek            # ouvre http://127.0.0.1:PORT/ : un champ, tes sources récentes, une démo
 logpeek --demo     # même UI, directement sur l'incident démo (aussi : --demo --cli, --demo --json)
 ```
 
-| Carte | Ce qu'elle fait |
+**Un seul champ** pour les trois formes : fichier (`access.log.2.gz`), dossier (`/var/log/nginx/`) ou serveur
+(`web1:/var/log/nginx/`, `user@serveur:/var/log/nginx/access.log*`, 8 serveurs au plus séparés par des espaces). Un
+fichier existant l'emporte sur la lecture « serveur ». Mêmes protections SSH qu'en CLI : `nice`/`ionice`, 5 Mo/s,
+décompression locale, rien d'installé.
+
+| Clavier | Effet |
 | --- | --- |
-| **1 · Tester avec une démo** | génère sur le poste ~9 500 lignes fictives (3 vhosts `*.example.com`, IP de documentation) : trafic humain, Googlebot, aperçus `facebookexternalhit`, sondes `/.env`, puis de 14:05 à 14:25 un orage `meta-externalagent` qui fait tomber `boutique.example.com` en 502/499. Parcours : vhost → Meta → 5xx → `c` (règle copiée). Aucun log réel lu. |
-| **2 · Fichier ou dossier** | glisser-déposer (ou parcourir) des `.log` / `.gz` / `.txt`, 256 Mo au plus par dépôt, copiés en 0600 dans un dossier privé supprimé à la sortie ; ou un chemin local (fichier ou dossier, `--glob` par défaut), **complété avec `Tab` comme dans un shell**. |
-| **3 · Serveur SSH (lecture seule)** | `user@serveur:/var/log/nginx/access.log*` (dernier segment avec `*` = motif) ; 1 à 8 sources séparées par des espaces. Mêmes protections qu'en CLI : `nice`/`ionice`, 5 Mo/s, décompression locale, rien d'installé. |
+| `↵` sur champ vide | ouvre la ligne présélectionnée : la source la plus récente, ou la démo au premier lancement |
+| `↑` `↓` | parcourt les récents et la démo, ou les suggestions |
+| `Tab` | complète le chemin comme un shell ; s'il n'ajoute rien, choisit la première suggestion |
+| `Esc` | ferme la complétion et rend la liste (`Tab` redevient alors natif) |
 
-Clavier : `1` `2` `3` (touches physiques, sans `⇧` en AZERTY) choisissent la carte, `↵` lance la démo. Une erreur
-de lecture revient sur l'accueil avec une phrase en français. Depuis l'analyse, `← Accueil` (ou `Quitter la démo`)
-ramène aux 3 cartes. Les options de la ligne de commande (`--last`, `--max-bytes`, `--rate-limit`…) s'appliquent
-aussi aux chargements depuis l'accueil ; au-delà de `--max-bytes` estimés, la lecture est refusée (jamais de
-question bloquante sur le terminal).
+- **Complétion** : dès la frappe, à la place de la liste. Dossiers d'abord, puis `.log`, rotations, `.gz`, `.txt` et
+  `*access*`, 30 au plus. `~`, chemins relatifs et casse approximative sont acceptés ; les fichiers cachés n'apparaissent
+  qu'après un `.`.
+- **Dépôt** : des `.log` / `.gz` / `.txt` lâchés n'importe où dans la fenêtre, 256 Mo au plus, copiés en 0600 dans un
+  dossier privé supprimé à la sortie.
+- **Récents** : les 5 dernières sources ouvertes avec succès, datées, dans le `localStorage` du navigateur, jamais dans un
+  export ; « Oublier » les efface. D'où un port fixe d'un lancement à l'autre (`7464`, ou aléatoire s'il est pris).
+- **Démo** : ~9 500 lignes fictives générées sur le poste (3 vhosts `*.example.com`, IP de documentation). De 14:05 à
+  14:25, un orage `meta-externalagent` fait tomber `boutique.example.com` en 502/499. Aucun log réel lu.
 
-**Chemin local, façon shell** : la liste suit la frappe (dossiers d'abord, puis `.log`, rotations, `.gz`, `.txt` et
-`*access*`, 30 au plus). `Tab` écrit le préfixe commun ; s'il n'ajoute rien, il sélectionne la première ligne, et le
-`Tab` suivant la valide. `↑` `↓` puis `↵` choisissent, `Esc` ferme la liste (`Tab` passe alors au bouton). `~`, chemins
-relatifs et casse approximative (`nginx` pour `Nginx`) sont acceptés ; les fichiers cachés n'apparaissent qu'après un
-`.`. Champ vide : `/var/log/nginx/` et consorts, s'ils existent.
-
-**Récents** : les 5 dernières sources ouvertes (chemins et hôtes) se relancent en un clic. La liste vit dans le
-`localStorage` du navigateur, jamais dans un export ; « Oublier » l'efface. Pour la retrouver d'un lancement à
-l'autre, l'UI écoute sur un port fixe (`7464`, ou un port aléatoire s'il est pris).
+Une erreur de lecture s'affiche sous le champ et laisse la saisie en place. Depuis l'analyse, le logo ou « Accueil »
+ramène ici. Les options de la ligne de commande (`--last`, `--max-bytes`, `--rate-limit`…) s'appliquent aussi ; au-delà
+de `--max-bytes` estimés, la lecture est refusée (jamais de question bloquante sur le terminal).
 
 ## Sources
 
@@ -83,8 +87,8 @@ Sans vhost dans la ligne, il est déduit du nom de fichier (`boutique.example.co
 **Latence, si elle est loggée.** Rien à configurer : logpeek la reconnaît après l'User-Agent d'un `combined` étendu
 (`rt=$request_time urt="$upstream_response_time"`, ou les deux valeurs nues), dans le JSON Nginx (`request_time`,
 `upstream_response_time`), Caddy (`duration`) et Traefik (`Duration`, `OriginDuration`, ou `12ms` en fin de ligne CLF).
-Une 5e carte affiche alors p95, p50 et p95 du backend, recalculés à chaque filtre ; un p95 ≥ 1 s et ×3 devient un
-verdict (« backend » ou « clients lents / réseau »). Sans ces champs : ni carte, ni colonne, ni 0. Les percentiles
+Un 5e chiffre affiche alors le p95 et celui du backend (p50 et p99 au survol), recalculés à chaque filtre ; un p95 ≥ 1 s et ×3 devient un
+verdict (« backend » ou « clients lents / réseau »). Sans ces champs : ni chiffre, ni colonne, ni 0. Les percentiles
 viennent d'un histogramme (±12 %). `%D` d'Apache est un entier sans unité : passer par `--format` après conversion.
 
 ```nginx
@@ -94,46 +98,49 @@ log_format timed '$remote_addr - $remote_user [$time_local] "$request" $status $
 
 ## Dans la page : 2 secondes, 3 clics
 
-Écran d'analyse (les 5 facettes tiennent en 1280×800, sans scroll) :
+Les 5 facettes tiennent en 1280×800 et 1366×768, sans scroll :
 
 ```
-logpeek  DÉMO · 3 sites · toute la période · 9 488 requêtes   Quitter la démo  ↻ Relire  Copier le post-mortem  Exporter
-▲ CAUSE crawl Meta · meta-externalagent ×999+ · 94 % → EFFETS 5xx 45 % · 1/3 vhosts                    [Isoler ↵]
-  ◆ UA déclaré · non vérifié · 100 % du trafic de la fenêtre · 1 698 réponses 5xx   (▲ 4 sondes · 1 IP)
-Filtrer… (/)  [14:05–14:25 ×] [+ vhost: boutique.example.com ×] [− classe: bot-search ×]       Effacer ⇧Esc
-VOLUME · valeur · % du total · ×baseline   DÉBIT   ERREURS   ORIGINES
-TIMELINE [● Pic 1][Tout]   silhouette fantôme = trafic total, devant = trafic filtré (2xx 3xx 4xx 5xx)
-VHOSTS · BOTS & UA (classe › famille › agent) · CODES HTTP          (3 cartes)
-PAGES LES PLUS APPELÉES · paramètres regroupés   IP [IP | /24·/64 | /16·/48]  whois   (2 cartes, jamais de trou)
-ACTION : [Copier la règle c] Bloquer meta-externalagent (Nginx 444) · ▾ détails   zgrep Ctrl+⇧L   Actions Ctrl+K
+logpeek  Démo, données fictives  3 sites, 9 488 requêtes, 19 déc. 08:00–16:59   Relire  Copier le post-mortem  Exporter
+✕ Un crawl Meta met boutique.example.com en erreur                                                  [Isoler ↵]
+  meta-externalagent envoie 94 % des requêtes, quasi absent avant.  UA déclaré, non vérifié.  4 sondes depuis 1 IP
+Filtrer…  /        [14:05 à 14:25 ×] [+ vhost: boutique.example.com ×] [− classe: bot-search ×]      Effacer ⇧Esc
+45 % de 5xx                   215 req/min            3 810 req               199 IP
+499 16 %, autres 4xx 0,1 %    au pic, médiane 11     ×17 vs 80 min avant     25 réseaux, 95 % bots
+timeline pleine largeur : trafic total en fond, trafic filtré devant        Pic 1, 215 req/min ▐███▌
+Bots et agents  req part avant     Codes  req part avant     Vhosts  req part avant
+Pages, absentes avant                          req part     IP /24 /16             req part
+Bloquer meta-externalagent  Nginx, réponse 444        Commande zgrep Ctrl ⇧ L   Actions Ctrl K   [Copier la règle c]
 ```
 
-Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison impossible n'affiche rien (jamais
-`—`), le jargon (format de log, RDNS/ASN, bande passante non loggée) passe au survol. Une seule action principale
-(orange) par écran.
+Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison impossible n'affiche rien (jamais `—`). Le
+format des logs, le fuseau et le seuil de pic sont au survol du contexte. Une seule action principale (orange).
 
-- **Verdict** `CAUSE → EFFETS` calculé contre une baseline explicite (« ×14 vs 40 min avant » : même durée juste
-  avant la sélection, hors pics ; à défaut la médiane de la fenêtre). Le pire pic est pré-sélectionné (chip de période).
-  Scénarios : crawl storm, flood L7 (mono-source), brute-force d'authentification, panne backend, scanner
-  (un **200 sur `/.env`, `/.git`…** passe en tête, `✕`), latence, boucle de redirections.
-- **Sondes** : pastille `▲ N sondes · N IP` sous le verdict, absente s'il n'y en a pas. Un clic = `+ sondes: toutes`.
+- **Verdict** : une phrase, puis les chiffres qui la justifient, contre une baseline explicite (même durée juste avant la
+  sélection, hors pics ; à défaut la médiane de la fenêtre). « Met X en erreur » exige au moins 1 % de 5xx dans la vue. Le
+  glyphe porte la gravité la plus haute de l'écran. Le pire pic est présélectionné.
+  Scénarios : crawl, rafale sur une page (100 requêtes au moins), brute-force d'authentification, panne backend, scanner
+  (un **2xx sur `/.env`, `/.git`…** passe en tête), latence, redirections.
+- **Sondes** : « N sondes depuis N IP » sous le verdict, absent s'il n'y en a pas. Un clic = `+ sondes: toutes`.
   Voir [Sondes et brute-force](#sondes-et-brute-force).
 - **Copier le post-mortem** : voir [Post-mortem](#post-mortem-markdown).
 - **Chips** : `+` inclure (fond mauve), `−` exclure (bordure orange pointillée), chip gris = période. Plusieurs valeurs d'une
   même dimension : **OU** ; dimensions différentes : **ET** ; exclusions : **ET NON**. Clic sur `+`/`−` : inverser ;
   `×` : retirer. Résultat vide : le dernier chip est désigné, `Esc` le retire. L'état vit dans le fragment d'URL
   (lien partageable).
-- **4 KPI** recalculés à chaque filtre : valeur · % du total de la même fenêtre · ×baseline du même filtre. Clic sur
-  `5xx` → `+ code: 5xx` ; clic sur Origines → bots seuls, `Alt+clic` → humains seuls. 5e carte Latence si
-  les logs la portent. Ce qui n'est pas loggé est signalé au survol, jamais affiché à 0.
-- **Timeline** : glisser = plage, clic sur un pic = pic entier, double-clic = tout. Ligne de lecture fixe dessous.
-- **Facettes** : chaque facette est calculée avec tous les filtres **sauf le sien**. Tri par ×baseline (ce qui a
-  changé d'abord), 5 lignes puis `+ N autres` ; le fond de la ligne montre sa part. Clic sur la ligne = inclure ; bouton `−` (au survol ou au focus) ou `Alt+clic` =
-  exclure. Codes : 3xx en gris (`--muted`), 4xx orange, 5xx rouge `--crit`, forme en plus de la couleur.
-- **Qui possède cette IP ?** Le bouton `whois` d'une ligne IP (ou `w`) affiche l'organisation, le pays, la plage et
-  l'ASN s'il est publié, sans toucher aux filtres. Voir [Whois](#whois-à-la-demande).
-- **Action** : la mitigation suit le filtre actif ; `▾ détails` ouvre les onglets, la commande de test et le
-  retour arrière.
+- **4 chiffres** recalculés à chaque filtre, le plus urgent d'abord : les erreurs dès 1 % de 5xx, sinon le débit. Clic sur
+  les erreurs → `+ code: 5xx` ; clic sur les IP → bots seuls, `Alt+clic` → humains seuls. Le volume porte la comparaison
+  (« ×17 vs 80 min avant ») ; les autres rapports sont au survol. 5e chiffre, la latence, si les logs la portent.
+- **Timeline** : glisser = plage, clic sur un pic nommé = pic entier (second clic : tout), double-clic = tout. Au survol,
+  heure, débit et part de chaque classe remplacent l'axe. Le trait gris sous l'axe est la période de référence.
+- **Facettes** : chaque facette est calculée avec tous les filtres **sauf le sien**. Tri par écart (ce qui a changé
+  d'abord), 5 lignes puis « N autres » ; le fond montre la part. Colonne `avant` : ×N, `absent`, ou `≈ absent` (×1000 et
+  plus), en orange dès ×10 ; si toutes les lignes affichées étaient absentes, le titre le dit une fois. Clic sur la ligne
+  = inclure ; `−` (au survol ou au focus) ou `Alt+clic` = exclure. `/produit/12` et `/produit/98` comptent pour une page.
+- **Qui possède cette IP ?** « whois » au survol d'une ligne IP (ou `w`) déplie sous la ligne l'organisation, le pays, la
+  plage et l'ASN s'il est publié, sans toucher aux filtres. Voir [Whois](#whois-à-la-demande).
+- **Action** : la mitigation suit le filtre actif ; un clic sur son nom ouvre les onglets, la commande de test et le
+  retour arrière. Une copie réussie s'affiche sur le bouton (« Copié »).
 
 ### Clavier (AZERTY sans Vim, souris équivalente)
 
@@ -145,9 +152,9 @@ Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison im
 | Se déplacer | `↑↓` dans une facette, `←→` entre facettes, `Tab` | — |
 | Qui possède l'IP focalisée ? | `w` | `whois` |
 | Inverser le chip focalisé | `i` | clic sur `+`/`−` |
-| Reculer d'une couche | `Esc` : bulle whois → panneau → vider la recherche → quitter la recherche → dernier chip | `×` |
+| Reculer d'une couche | `Esc` : whois → panneau → vider la recherche → quitter la recherche → dernier chip | `×` |
 | Tout effacer · annuler | `⇧Esc` (`⌘Esc` macOS) · `Ctrl+Z` (`⌘Z`) | Effacer |
-| Pic N · tout | `1`–`9` · `0` (touches physiques : pas de `⇧` en AZERTY) | pilules `Pic N` |
+| Pic N · tout | `1`–`9` · `0` (touches physiques : pas de `⇧` en AZERTY) | nom du pic sur la timeline |
 | Copier la mitigation · `zgrep` · post-mortem Markdown | `c` · `Ctrl+⇧L` · `Ctrl+⇧M` | Copier |
 | Relire les logs · commande d'échantillon (10 lignes) | `r` · `l` | ↻ |
 | Toutes les actions et l'aide | `Ctrl+K` (`⌘K`) | Actions |
@@ -239,7 +246,7 @@ valeur issue des logs est en `code` : ni lien, ni image, ni mention injectable d
 - Une IP déjà vue n'est pas redemandée (cache en mémoire, 512 entrées, jamais écrit ni exporté).
 - L'ASN n'apparaît que si le registre le publie (rare hors ARIN). Le titulaire d'une plage n'est pas une preuve
   d'identité : pour un bot, l'action « Vérifier » (rDNS) reste la référence.
-- Grain `/24·/64` : la première adresse du réseau est interrogée ; pas de bouton en `/16·/48` (plusieurs titulaires).
+- Grain `/24` (IPv6 `/64`) : la première adresse du réseau est interrogée ; pas de bouton en `/16` (IPv6 `/48`) (plusieurs titulaires).
 - `--demo` : réponses fictives, sans réseau. Export HTML : pas de bouton (`connect-src 'none'`).
 
 ## Pages : paramètres regroupés
@@ -325,7 +332,8 @@ logpeek ne doit jamais charger un serveur de production, ni en CPU, ni en I/O di
 - `GET /api/complete` et `/api/whois` : mêmes contrôles que `/api/query`, un seul paramètre accepté. Le premier liste
   un seul dossier par appel (noms seulement, sans shell ni lecture de contenu) ; le second n'accepte qu'une adresse IP
   stricte et ne contacte que les registres listés dans `whois.py`.
-- Export : aucun chemin local ni utilisateur SSH, aucune ressource externe.
+- Export : aucun chemin local ni utilisateur SSH, aucune ressource externe. Les polices (Bricolage Grotesque, DM Sans,
+  JetBrains Mono, licence OFL dans `logpeek/fonts/`) sont intégrées en `data:`, d'où `font-src data:` dans la CSP.
 
 ## Installation, désinstallation
 

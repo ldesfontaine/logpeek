@@ -1,6 +1,8 @@
 """``logpeek`` sans argument (écran d'accueil 3 cartes), ``--demo`` et chargements depuis l'accueil."""
 
 import http.client
+import shutil
+import html
 import ipaddress
 import json
 import os
@@ -12,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import helpers
 from logpeek import cli, demo, server as server_mod
@@ -47,7 +50,7 @@ class NoArgumentTests(unittest.TestCase):
             resp = conn.getresponse()
             page = resp.read().decode()
             self.assertEqual(resp.status, 200)
-            for card in ("Tester avec une démo", "Fichier ou dossier", "Serveur SSH"):
+            for card in ("Ouvrir des logs", "Incident de démonstration", "web1:/var/log/nginx/"):
                 self.assertIn(card, page)
             self.assertIn("SameSite=Strict", resp.getheader("Set-Cookie"))
         finally:
@@ -175,7 +178,7 @@ class DemoCliTests(unittest.TestCase):
             self.assertEqual(out.returncode, 2, out.stderr)
             with open(target, encoding="utf-8") as fh:
                 page = fh.read()
-        self.assertIn("DÉMO · données fictives", page)
+        self.assertIn("Démo, données fictives", page)
         self.assertNotIn("logpeek-demo-", page)
         after = {d for d in os.listdir(tempfile.gettempdir()) if d.startswith("logpeek-demo-")}
         self.assertLessEqual(after, before)  # dossier temporaire supprimé
@@ -225,7 +228,7 @@ class HomeServerTests(unittest.TestCase):
         return self.request("POST", "/load", headers=headers,
                             body=urlencode({"csrf": token or "", "kind": kind, "value": value}))
 
-    def test_home_page_three_cards_and_security_headers(self):
+    def test_home_page_single_field_and_security_headers(self):
         resp, page = self.request()
         self.assertEqual(resp.status, 200)
         self.assertIn("HttpOnly; SameSite=Strict", resp.getheader("Set-Cookie"))
@@ -233,10 +236,12 @@ class HomeServerTests(unittest.TestCase):
         self.assertIn("connect-src 'self'", policy)
         self.assertIn("form-action 'self'", policy)
         self.assertIn("frame-ancestors 'none'", policy)
-        self.assertEqual(page.count('class="hcard'), 3)
-        self.assertIn("user@serveur:/var/log/nginx/access.log*", page)
-        self.assertIn("nice", page)
-        self.assertIn("5&nbsp;Mo/s", page)
+        self.assertIn("font-src data:", policy)
+        self.assertEqual(page.count('type="text"'), 1)  # un seul geste : un seul champ
+        self.assertIn('name="kind" id="kind" value="source"', page)
+        self.assertEqual(page.count("btn primary"), 1)
+        for gone in ("hcard", "Qu'est-ce qui brûle", "lede"):
+            self.assertNotIn(gone, page)
         self.assertEqual(self.request(host="evil.example.com")[0].status, 403)
         self.assertEqual(self.request(path="/export")[0].status, 404)  # rien de chargé : rien à exporter
 
@@ -260,7 +265,7 @@ class HomeServerTests(unittest.TestCase):
         self.server.store.wait_ready(30)
         resp, page = self.request(headers={"Cookie": cookie})
         self.assertEqual(resp.status, 200)
-        self.assertIn("DÉMO · données fictives", page)
+        self.assertIn("Démo, données fictives", page)
         self.assertIn("Quitter la démo", page)
         self.assertIn('id="refresh-form"', page)
         peak = self.server.report["peaks"][0]
@@ -278,13 +283,33 @@ class HomeServerTests(unittest.TestCase):
         _, page = self.request(path="/accueil", headers={"Cookie": cookie})
         self.assertIn("introuvable", page)
         _, page = self.request(path="/accueil", headers={"Cookie": cookie})
-        self.assertNotIn('class="flash"', page)  # message affiché une seule fois
+        self.assertNotIn("introuvable", page)  # message affiché une seule fois
         for bad in ("web1:/var/log; rm -rf /", "-oProxyCommand=id:/x", "./local.log", "a:/b " * 9):
             resp, _ = self.load("ssh", bad, cookie=cookie, token=token)
             self.assertEqual(resp.getheader("Location"), "/accueil", bad)
             self.assertIsNone(self.server.report)
         self.load("path", "/dev/null", cookie=cookie, token=token)
         self.assertIsNone(self.server.report)  # ni fichier régulier ni dossier : refusé
+
+    def test_single_field_accepts_the_three_forms(self):
+        """``kind=source`` : le serveur reconnaît fichier, dossier ou serveur ; une erreur laisse la saisie en place."""
+        path = helpers.write(os.path.join(self.tmp.name, "access.log"), helpers.meta_incident_lines())
+        cookie, token = self.session()
+        for value in (path, self.tmp.name + "/"):
+            self.server.report = None
+            self.assertEqual(self.load("source", value, cookie=cookie, token=token)[0].getheader("Location"), "/", value)
+            self.assertIsNotNone(self.server.report)
+        self.server.report = None
+        seen = []
+        with mock.patch.object(cli, "run_with_facets", side_effect=lambda a, **k: seen.append(a.sources) or ({"empty": True}, None)):
+            self.load("source", "ops@web1:/var/log/nginx/ web2:/var/log/nginx/", cookie=cookie, token=token)
+        self.assertEqual(seen, [["ops@web1:/var/log/nginx/", "web2:/var/log/nginx/"]])
+        for bad in ("/nonexistent/lo\"gs", "web1:/var/log; rm -rf /", "-oProxyCommand=id:/x", "", "   "):
+            self.assertEqual(self.load("source", bad, cookie=cookie, token=token)[0].getheader("Location"), "/accueil", bad)
+            _, page = self.request(path="/accueil", headers={"Cookie": cookie})
+            self.assertIn('<p class="say err"', page)
+            self.assertIn(f'value="{html.escape(bad, quote=True)}"', page)
+            self.assertIsNone(self.server.report)
 
     def test_local_path_loads(self):
         path = helpers.write(os.path.join(self.tmp.name, "access.log"), helpers.meta_incident_lines())
@@ -345,7 +370,7 @@ class ZeroEmptyBlockTests(unittest.TestCase):
         page = render_home(nonce="n", csrf="t")
         self.assertNotIn("—", page)
         self.assertNotIn("undefined", page)
-        self.assertNotIn('class="flash"', page)
+        self.assertIn('<p class="say" id="status" role="status" aria-live="polite"></p>', page)
 
     def test_analysis_markup_has_no_placeholder_and_js_hides_empty_blocks(self):
         _, report, store = helpers.build_store(demo.generate())
@@ -359,17 +384,27 @@ class ZeroEmptyBlockTests(unittest.TestCase):
         js = render_html._JS
         self.assertIn('if (!(data.rows || []).length) return null;', js)  # facette vide : pas de carte
         self.assertIn('if (x === null || x === undefined) return "";', js)  # pas de « — » dans les lignes
-        self.assertIn('if (k.ratio_label && !k.ratio_label.startsWith("—"))', js)
+        self.assertIn('const ratio = k.ratio_label && !k.ratio_label.startsWith("—") ? k.ratio_label : "";', js)
         self.assertNotIn('el("div", "empty", "—")', js)
 
+    @unittest.skipUnless(shutil.which("node"), "node indisponible")
     def test_facet_grid_never_leaves_a_hole(self):
         from logpeek import render_html
-        self.assertIn("const first = cards.length === 4 ? 2 : Math.min(3, cards.length);", render_html._JS)
-        for n in range(1, 6):
-            first = 2 if n == 4 else min(3, n)
-            spans = [6 // (first if k < first else n - first) for k in range(n)]
-            self.assertEqual(sum(spans) % 6, 0, n)
-            self.assertEqual(sum(spans[:first]), 6)
+        js = render_html._JS
+        code = js[js.index("function facetSpans"):js.index("function renderFacets()")]
+        ids = ["bot", "status", "vhost", "uri", "ip"]
+        subsets = [[d for k, d in enumerate(ids) if mask >> k & 1] for mask in range(1, 32)]
+        out = subprocess.run(["node", "-e", f"{code}; console.log(JSON.stringify({json.dumps(subsets)}.map(facetSpans)))"],
+                             capture_output=True, text=True, timeout=30)
+        for cards, spans in zip(subsets, json.loads(out.stdout)):
+            self.assertEqual(len(cards), len(spans), cards)
+            edge = 0
+            for width in spans:  # chaque rang fait exactement 12 colonnes
+                edge += width
+                self.assertLessEqual(edge, 12, (cards, spans))
+                edge %= 12
+            self.assertEqual(edge, 0, (cards, spans))
+        self.assertEqual(json.loads(out.stdout)[-1], [5, 3, 4, 8, 4])
 
 
 if __name__ == "__main__":

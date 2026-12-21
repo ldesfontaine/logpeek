@@ -518,7 +518,8 @@ class FacetStore:
         self.peaks_flag: set = set()
         self.families: set = set()
         self._queue: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._build_lock = threading.RLock()  # réentrant : un signal peut fermer depuis le thread qui construit
         self._read: sqlite3.Connection | None = None
         self._deadline = 0.0
         self._cache: OrderedDict = OrderedDict()
@@ -703,10 +704,13 @@ class FacetStore:
     def build(self) -> None:
         """Index, rollups, ANALYZE puis connexion de lecture. Sûr à lancer dans un thread."""
         try:
-            self.finish()
-            self._build()
-            self._open_reader()
-            self.status = "ready"
+            with self._build_lock:  # close() attend : fermer une connexion en cours d'usage fait planter l'interpréteur
+                self.finish()
+                if self._closed:
+                    return
+                self._build()
+                self._open_reader()
+                self.status = "ready"
             for qs in self.warm:  # vue d'accueil (pire pic) et fenêtre entière : déjà en cache au 1er affichage
                 try:
                     self.query(parse_query(qs))
@@ -832,20 +836,33 @@ class FacetStore:
             return
         self._closed = True
         if self.status == "ingest":
-            self.truncated = True
-            try:
-                self._queue.put_nowait(None)
-            except queue.Full:
-                pass
-        for conn in (self._read, self._w):
-            try:
-                if conn is not None:
-                    conn.interrupt()
-                    conn.close()
-            except sqlite3.Error:
-                pass
-        self._read = self._w = None
-        self.status = "closed"
+            self.truncated = True  # le thread écrivain vide la file sans plus rien écrire
+            while self._writer.is_alive():
+                try:
+                    self._queue.put(None, timeout=0.1)
+                    self._writer.join()
+                except queue.Full:
+                    pass
+        for lock in (self._build_lock, self._lock):  # construction puis requête en cours : interrompues, puis attendues
+            while not lock.acquire(timeout=0.05):
+                for conn in (self._read, self._w):
+                    try:
+                        if conn is not None:
+                            conn.interrupt()
+                    except sqlite3.Error:
+                        pass
+        try:
+            for conn in (self._read, self._w):
+                try:
+                    if conn is not None:
+                        conn.close()
+                except sqlite3.Error:
+                    pass
+            self._read = self._w = None
+            self.status = "closed"
+        finally:
+            self._lock.release()
+            self._build_lock.release()
         shutil.rmtree(self.dir, ignore_errors=True)
         with _LIVE_LOCK:
             _LIVE.discard(self)
@@ -872,6 +889,8 @@ class FacetStore:
         if len(prefix) > MAX_Q:
             raise QueryError(400, "préfixe trop long")
         with self._lock:
+            if self._read is None:
+                raise QueryError(503, "base fermée")
             self._deadline = time.monotonic() + BUDGET_S
             try:
                 rows = self._q("SELECT val FROM dim WHERE kind=? AND val >= ? AND val < ? ORDER BY val LIMIT ?",
@@ -885,6 +904,8 @@ class FacetStore:
             raise QueryError(503, "base en construction")
         key = canonical(query)
         with self._lock:
+            if self._read is None:  # fermée entre-temps (autre source ouverte)
+                raise QueryError(503, "base fermée")
             hit = self._cache.get(key)
             if hit is not None:
                 self._cache.move_to_end(key)

@@ -42,7 +42,7 @@ class PaletteTests(unittest.TestCase):
     def test_tokens_from_design_file(self):
         for token in ("--ink:#18131f", "--ink-raised:#201927", "--ink-high:#2a2132", "--mauve:#69407b",
                       "--mauve-light:#b999c7", "--orange:#d96542", "--orange-hover:#ed7752", "--crit:#f2555a",
-                      "--text:#f5f1f4", "--text-soft:#ded6e0", "--muted:#aaa1ae", "--radius:14px"):
+                      "--text:#f5f1f4", "--text-soft:#ded6e0", "--muted:#aaa1ae"):
             self.assertIn(token, render_html._CSS)
         self.assertNotRegex(render_html._CSS, r"box-shadow:[^;}]*\d+px \d+px [1-9]")  # aucun halo flou
         self.assertIn("overflow-anchor:none", render_html._CSS)
@@ -50,14 +50,50 @@ class PaletteTests(unittest.TestCase):
     def test_3xx_is_muted_and_classes_have_shapes(self):
         self.assertIn('const HCOL = ["#b999c7", "#aaa1ae", "#d96542", "#f2555a"', render_html._JS)  # D13
         self.assertNotIn("#69407b\", \"#d96542", render_html._JS)
+        self.assertEqual(set(render_html.ICONS), {"warn", "crit"})  # dessinés en SVG ; l'état normal ne se signale pas
         for glyph in ("●", "◆", "▲", "✕"):
-            self.assertIn(glyph, render_html._JS)
+            self.assertNotIn(glyph, render_html._JS)
+            self.assertNotIn(glyph, render_html._HOME_JS)
 
     def test_ghost_silhouette_behind_filtered(self):
         js = render_html._JS
         self.assertIn('GHOST_FILL = "#b999c7", GHOST_OPACITY = 0.14', js)
         ghost, stacked = js.index("fill: GHOST_FILL"), js.index("fill: HCOL[k]")
         self.assertLess(ghost, stacked)  # le fantôme est dessiné d'abord, donc derrière
+
+
+class AntiSlopTests(unittest.TestCase):
+    """Échelles fermées du design (S1–S4) : ce qui n'est pas dans la liste n'existe pas."""
+    css = render_html._CSS + render_html._HOME_CSS
+
+    def test_closed_scales(self):
+        tokens = dict(re.findall(r"--(t-\w+|r-\w+|s\d):(\d+)px", self.css))
+        self.assertEqual(tokens, {"t-xs": "11", "t-s": "13", "t-m": "15", "t-l": "20", "t-xl": "28", "s1": "4", "s2": "8",
+                                  "s3": "12", "s4": "16", "s5": "24", "s6": "40", "r-ctl": "5", "r-float": "8"})
+        for decl in re.findall(r"font(?:-size)?:([^;}]+)", self.css):
+            self.assertNotRegex(decl, r"(?<![\d/.])\d+(?:\.\d+)?px(?!/)(?=[ /])", decl)  # toute taille passe par --t-*
+        for radius in re.findall(r"border-radius:([^;}]+)", self.css):
+            self.assertRegex(radius, r"^var\(--r-(ctl|float)\)$")
+
+    def test_no_generated_look(self):
+        for gone in ("text-transform", "999px", "border-left", "linear-gradient(135", "box-shadow"):
+            self.assertNotIn(gone, self.css)
+        self.assertEqual(re.findall(r"([^\n{}]*)\{[^}]*background:var\(--orange\)", self.css), [".btn.primary"])
+        # filets : dessus et dessous des filtres, haut de la barre d'action (le 4e est l'axe de la timeline)
+        self.assertEqual(len(re.findall(r"border-(?:top|bottom):1px", self.css)), 3)
+        page = render(hostile_report(), nonce="n", toolbar={"csrf": "x", "live": True, "home": True})
+        self.assertEqual(page.count("btn primary\""), 1)  # la seule autre occurrence est la barre d'action, dans le JS
+
+    def test_fonts_are_embedded_and_licensed(self):
+        page = render(hostile_report(), nonce="n", export=True)
+        self.assertEqual(page.count("@font-face"), 4)
+        self.assertEqual(page.count("src:url(data:font/woff2;base64,"), 4)
+        self.assertIn("font-src data:", render_html.csp("n"))
+        folder = os.path.join(os.path.dirname(render_html.__file__), "fonts")
+        with open(os.path.join(folder, "OFL.txt"), encoding="utf-8") as fh:
+            text = fh.read()
+        for project in ("Bricolage Grotesque", "DM Sans", "JetBrains Mono", "SIL OPEN FONT LICENSE"):
+            self.assertIn(project, text)
 
 
 class KeyboardTests(unittest.TestCase):
@@ -133,11 +169,11 @@ class LayoutTests(unittest.TestCase):
         self.assertLess(page.index('id="kpis"'), page.index('id="tl-svg"'))
         self.assertLess(page.index('id="tl-svg"'), page.index('id="facets"'))
         self.assertIn(".fbar{position:sticky;top:0", render_html._CSS)
-        self.assertIn("@media (min-width:1100px){.grid{grid-template-columns:repeat(6,minmax(0,1fr))}", render_html._CSS)
-        self.assertIn("#tl-svg{display:block;width:100%;height:98px", render_html._CSS)
-        for title in ('"Vhosts"', '"Bots & UA"', '"Codes HTTP"', '"Pages les plus appelées"', '"IP / réseaux"'):
+        self.assertIn(".grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:20px var(--gut)", render_html._CSS)
+        self.assertIn("#tl-svg{display:block;width:100%;height:116px", render_html._CSS)
+        for title in ('"Vhosts"', '"Bots et agents"', '"Codes"', '"Pages"', '"IP"'):
             self.assertIn(title, render_html._JS)
-        self.assertIn('[["ip", "IP"], ["24", "/24·/64"], ["16", "/16·/48"]]', render_html._JS)
+        self.assertIn('["24", "/24", "Par réseau /24, IPv6 /64"]', render_html._JS)
 
     def test_csp_connect(self):
         self.assertIn("connect-src 'self'", render_html.csp("n", forms=True, connect=True))

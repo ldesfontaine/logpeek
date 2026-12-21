@@ -346,6 +346,10 @@ class Workspace:
     def load(self, kind: str, value: str = ""):
         """``(report, store, reload)`` ; lève ``SourceError`` (message affichable)."""
         demo = kind == "demo"
+        if kind == "source":  # champ unique de l'accueil : même lecture qu'en ligne de commande, un fichier existant d'abord
+            first = value.split()[0] if value.split() else ""
+            local = os.path.exists(os.path.expanduser(value.strip()))
+            kind = "ssh" if not local and ":" in first and parse_source(first).kind == "ssh" else "path"
         if demo:
             args = self._args([])
             self.temp.append(_demo_args(args))
@@ -354,7 +358,7 @@ class Workspace:
             if not value.strip() or "\0" in value:
                 raise SourceError("indique un fichier ou un dossier")
             if not (os.path.isfile(path) or os.path.isdir(path)):
-                raise SourceError("fichier ou dossier introuvable (ou ni fichier ni dossier)")
+                raise SourceError("fichier ou dossier introuvable à ce chemin : vérifie l'orthographe, Tab le complète")
             args = self._args([path])
         elif kind == "upload":
             if not os.path.isdir(value):

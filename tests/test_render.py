@@ -84,9 +84,10 @@ class HtmlTests(unittest.TestCase):
             self.assertIn(token, page)
         self.assertEqual(PALETTE["mauve-light"], "#b999c7")
 
-    def test_two_columns_from_700px(self):
+    def test_one_column_under_900px(self):
         page = render(self.report, nonce="abc")
-        self.assertIn("@media (min-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}", page)
+        narrow = page[page.index("@media (max-width:900px)"):]
+        self.assertIn(".grid{grid-template-columns:minmax(0,1fr)", narrow)
         self.assertIn("position:sticky", page)
         self.assertNotIn("scrollIntoView", page)
         self.assertNotIn('href="#', page)

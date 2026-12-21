@@ -17,9 +17,10 @@ from logpeek.whois import Whois
 
 ACTIVE = "document.activeElement.id"
 PATH = "document.getElementById('path')"
-OPTIONS = "[...document.querySelectorAll('#comp-list .opt')].map((o) => o.textContent)"
-SELECTED = "(document.querySelector('.opt[aria-selected=true]') || {}).textContent"
-OPEN = "!document.getElementById('comp').hidden"
+OPTIONS = "[...document.querySelectorAll('.comp .row .nm')].map((o) => o.textContent)"
+ROWS = "[...document.querySelectorAll('#list > .row .nm')].map((o) => o.textContent)"
+SELECTED = "(document.querySelector('.row[aria-selected=true] .nm') || {}).textContent"
+OPEN = "!!document.querySelector('.comp')"
 READY = ("document.querySelectorAll('.facet').length === 5 && document.getElementById('banner').textContent === ''"
          " && !!document.querySelector('#facets .who')")
 CHIPS = "[...document.querySelectorAll('#chips .lab')].map((c) => c.textContent)"
@@ -89,8 +90,8 @@ class BrowserJourney(unittest.TestCase):
     def test_1_home_tab_completion_then_analysis_then_recents(self):
         b = self.browser
         b.goto(self.server.url)
-        b.wait(f"{ACTIVE} === 'demo-btn'")
-        self.assertTrue(b.js("document.getElementById('recents').hidden"))  # rien à montrer : pas de bloc vide
+        b.wait(f"{ACTIVE} === 'path' && {ROWS}.length === 1")  # aucun récent : la démo seule, présélectionnée
+        self.assertEqual(b.js(SELECTED), "Incident de démonstration")
         self.shot("home.png")
         b.click(PATH)
         b.text(self.root + "/ng")
@@ -109,12 +110,13 @@ class BrowserJourney(unittest.TestCase):
         b.key("Tab")
         b.wait(f"{PATH}.value === '{self.root}/nginx/shop.'")
         b.key("Escape")
-        self.assertFalse(b.js(OPEN))
+        self.assertFalse(b.js(OPEN))  # Esc rend la liste des sources
+        self.assertEqual(b.js(ROWS), ["Incident de démonstration"])
         b.text("a")  # la frappe rouvre la liste
         b.wait(OPEN)
         b.key("Tab")
         b.wait(f"{PATH}.value === '{self.log}'")
-        b.wait("document.getElementById('comp').hidden")  # chemin complet : plus rien à proposer
+        b.wait(f"!({OPEN})")  # chemin complet : plus rien à proposer
         b.key("Tab")  # Tab redevient natif
         self.assertEqual(b.js("document.activeElement.textContent"), "Analyser")
         b.key("Enter")
@@ -127,54 +129,73 @@ class BrowserJourney(unittest.TestCase):
         self.assertEqual(self.outgoing, [])
         # retour à l'accueil : la source est proposée, 1 clic la relance
         b.goto(self.server.url + "accueil")
-        self.assertEqual(b.js("[...document.querySelectorAll('.re')].map((r) => r.title)"), ["Relancer " + self.log])
+        self.assertEqual(b.js(ROWS), [self.log, "Incident de démonstration"])
+        self.assertEqual(b.js("document.querySelector('.row .when').textContent"), "aujourd'hui")
         self.shot("home-recents.png")
-        b.click("document.querySelector('.re')")
+        b.key("Enter")  # le plus récent est présélectionné : ↵ le rouvre
         b.wait(READY, 40)
         b.goto(self.server.url + "accueil")
-        self.assertEqual(b.js("document.querySelectorAll('.re').length"), 1)  # pas de doublon
+        self.assertEqual(b.js(ROWS), [self.log, "Incident de démonstration"])  # pas de doublon
         b.click(PATH)
         b.text("/nonexistent/logs")
-        b.wait("document.getElementById('comp-foot').textContent.startsWith('Aucun')")
+        b.wait("document.querySelector('.comp').textContent.startsWith('Aucun')")
         b.key("Enter")
-        b.wait("document.querySelector('.flash')")
-        self.assertEqual(b.js("document.querySelectorAll('.re').length"), 1)  # échec : non mémorisé
+        b.wait("document.querySelector('.say.err')")
+        self.assertEqual(b.js(f"{PATH}.value"), "/nonexistent/logs")  # la saisie reste, à corriger
+        self.assertEqual(b.js("document.querySelectorAll('#forget').length + " + ROWS + ".length"), 3)  # échec : non mémorisé
         self.check_page()
-        b.click("document.querySelector('.forget')")
-        self.assertTrue(b.js("document.getElementById('recents').hidden && localStorage.length === 0"))
+        b.click("document.getElementById('forget')")
+        self.assertEqual(b.js(ROWS), ["Incident de démonstration"])
+        self.assertEqual(b.js("localStorage.length"), 0)
+        # un serveur : la garantie s'affiche à ce moment-là, sans complétion locale
+        b.js(f"{PATH}.value = ''")
+        b.click(PATH)
+        b.text("web1:/var/log/nginx/")
+        b.wait("document.getElementById('status').textContent === 'Lecture seule par SSH, limitée à 5 Mo/s.'")
+        self.assertFalse(b.js(OPEN))
 
     def test_2_demo_three_clicks_and_whois_never_filters(self):
         b = self.browser
         b.goto(self.server.url)
-        b.wait(f"{ACTIVE} === 'demo-btn'")
-        b.key("Enter")  # bouton de la démo déjà au point : ↵ suffit
+        b.wait(f"{ACTIVE} === 'path' && {ROWS}.length === 1")
+        b.key("Enter")  # démo présélectionnée : ↵ suffit
         b.wait(READY, 40)
         self.check_page()
-        bar = b.js("document.getElementById('actionbar').getBoundingClientRect().top")
+        bar = b.js("document.querySelector('.actionbar').getBoundingClientRect().top")
         last = b.js("Math.max(...[...document.querySelectorAll('.facet .frow')].map((r) => r.getBoundingClientRect().bottom))")
         self.assertLessEqual(last, bar, "les 5 facettes tiennent dans 1280×800")
+        self.assertEqual(b.js("[...document.fonts].filter((f) => f.status === 'loaded').length"), 4)
+        edges = b.js("['.brand', '#verdict', '#bar', '.kpi', '#tl-svg', '.facet', '#actionbar .t'].map((q) => Math.round("
+                     "document.querySelector(q).getBoundingClientRect().left))")
+        self.assertEqual(len(set(edges)), 1, edges)  # une seule arête gauche, du haut au bas
         self.shot("analysis.png")
+        b.resize(1366, 768)
+        self.assertLessEqual(b.js("Math.max(...[...document.querySelectorAll('.facet .frow')].map((r) => r.getBoundingClientRect().bottom))"),
+                             b.js("document.querySelector('.actionbar').getBoundingClientRect().top"))
+        b.resize(390, 844)
+        self.assertEqual(b.js(OVERFLOW), [])
+        b.resize(1280, 800)
         before = b.js("location.hash")
 
         self.assertFalse(any("/api/whois" in u for u in b.requests))  # rien tant que personne ne clique
         b.click("document.querySelector('#facets .who')")
-        b.wait("document.querySelector('#whois dl')")
-        self.assertEqual(b.js("document.querySelector('#whois .org').textContent"), "Meta Platforms, Inc.")
-        for text in ("États-Unis (US)", "203.0.113.0/24", "AS64503", "fictive"):
+        b.wait("document.querySelector('#whois .org')")
+        b.wait("document.querySelector('#whois .org').textContent === 'Meta Platforms, Inc.'")
+        for text in ("États-Unis (US)", "203.0.113.0/24", "AS64503"):
             self.assertIn(text, b.js("document.getElementById('whois').textContent"))
         self.assertEqual(b.js("location.hash"), before)  # le filtre n'a pas bougé
-        self.assertEqual(b.js(CHIPS), ["14:05–14:25"])
+        self.assertEqual(b.js(CHIPS), ["14:05 à 14:25"])
         self.assertEqual(sum("/api/whois" in u for u in b.requests), 1)
         self.check_page()
         self.shot("analysis-whois.png")
+        self.assertEqual(b.js("document.getElementById('whois').previousElementSibling.className.split(' ')[0]"), "frow")  # sous sa ligne
         b.key("Escape")
-        self.assertTrue(b.js("document.getElementById('whois').hidden"))
-        self.assertEqual(b.js(CHIPS), ["14:05–14:25"])  # Esc ferme la bulle, pas le filtre
+        self.assertIsNone(b.js("document.getElementById('whois')"))
+        self.assertEqual(b.js(CHIPS), ["14:05 à 14:25"])  # Esc ferme la bulle, pas le filtre
         b.click("document.querySelector('#facets .who')")
-        b.wait("!document.getElementById('whois').hidden")
+        b.wait("document.getElementById('whois')")
         self.assertEqual(sum("/api/whois" in u for u in b.requests), 1)  # déjà connue : aucun nouvel appel
-        b.click("document.querySelector('#kpis')")
-        self.assertTrue(b.js("document.getElementById('whois').hidden"))
+        b.key("Escape")
 
         # 3 clics : vhost → Meta → 502, puis « c »
         for facet, value, chip in (("vhost", "boutique.example.com", "vhost: boutique.example.com"),
@@ -183,14 +204,14 @@ class BrowserJourney(unittest.TestCase):
             b.click(row(facet, value))
             b.wait(f"{CHIPS}.includes('{chip}')")
         self.assertEqual(len(b.js(CHIPS)), 4)
-        b.wait(f"[...document.querySelectorAll('.kpi .v')].some((v) => v.textContent.includes('100\\u00a0% 5xx'))")
+        b.wait(f"[...document.querySelectorAll('.kpi .v')].some((v) => v.textContent.includes('100\\u00a0% de 5xx'))")
         self.check_page()
         # la ligne IP entière filtre, « whois » non
         ip = b.js("document.querySelector('.facet[data-facet=ip] .fv').dataset.val")
         b.click("document.querySelector('.facet[data-facet=ip] .frow .n')")
         b.wait(f"{CHIPS}.includes('IP: {ip}')")
         b.key("c")
-        b.wait("document.getElementById('toast').classList.contains('on')")
+        b.wait("document.getElementById('rule-btn').textContent === 'Copié'")  # sur place, sans notification
         self.check_page()
         self.assertEqual(self.outgoing, [])
 
@@ -227,7 +248,7 @@ class BrowserJourney(unittest.TestCase):
 
         b.click("document.querySelector('button.probe')")  # 1 clic : seulement les sondes
         b.wait(f"{CHIPS}.includes('sondes: toutes')")
-        b.wait("document.querySelector('.kpi .v').textContent === '12 req'")
+        b.wait("document.querySelector('.kpi[data-kpi=volume] .v').textContent === '12 req'")
         self.assertEqual(b.js("document.querySelectorAll('.facet[data-facet=uri] .tag').length"), 2)
         self.check_page()
         b.click("document.getElementById('pm-btn')")

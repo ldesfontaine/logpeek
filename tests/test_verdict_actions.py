@@ -84,7 +84,8 @@ class VerdictTests(unittest.TestCase):
 
     def test_kpis_value_share_and_baseline(self):
         k = verdict.kpis(ctx(b=(1000, (900, 20, 30, 50, 0))))
-        self.assertEqual([x["title"] for x in k], ["Volume", "Débit", "Erreurs", "Origines"])
+        self.assertEqual([x["title"] for x in k], ["Erreurs", "Débit", "Volume", "Origines"])  # l'urgence d'abord
+        k = [k[2], k[1], k[0], k[3]]
         self.assertEqual(k[0]["value"], "1\u202f000 req")
         self.assertEqual(k[0]["sub"], "50\u00a0% du total")
         self.assertEqual(k[0]["ratio_label"], "×4,0 vs 40 min avant")
@@ -92,8 +93,25 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(k[3]["alt_click"], {"cls": "human-*"})
         self.assertIn("non loggé", k[3]["note"])  # bande passante absente : jamais 0, au survol seulement
         self.assertEqual(k[3]["ratio_label"], "")  # zéro bloc vide (R3)
-        k = verdict.kpis(ctx())
-        self.assertTrue(k[0]["ratio_label"].startswith("—"))
+        k = verdict.kpis(ctx(cls=(970, 20, 10, 0, 0)))
+        self.assertEqual([x["title"] for x in k], ["Débit", "Erreurs", "Volume", "Origines"])  # rien de grave
+        self.assertTrue(k[2]["ratio_label"].startswith("—"))
+
+    def test_headline_says_no_more_than_the_numbers(self):
+        """Phrase lisible (A2) et gravité unique (A3) : la plus haute du verdict et des KPI."""
+        bot = rows("bot", [{"cls": "bot-ai", "fam": "Meta", "v": "meta-externalagent", "n": 610, "b": 40}], 1000)
+        hurt = rows("vhost", [{"v": "a.example.com", "n": 500, "b": 1, "cls": [270, 0, 0, 230, 0]},
+                              {"v": "b.example.com", "n": 500, "b": 1, "cls": [500, 0, 0, 0, 0]}], 1000)
+        base = (1000, (970, 10, 15, 5, 0))
+        v = verdict.evaluate(ctx(cls=(700, 20, 50, 230, 0), b=base, facets={**bot, **hurt}))
+        self.assertEqual(v["headline"], "Un crawl Meta met a.example.com en erreur")
+        self.assertEqual((v["level"], v["severity"]), ("warn", "crit"))
+        v = verdict.evaluate(ctx(cls=(996, 0, 0, 4, 0), b=base, facets=bot))  # 0,4 % de 5xx : pas « en erreur »
+        self.assertEqual(v["headline"], "Un crawl Meta prend 61\u00a0% du trafic")
+        v = verdict.evaluate(ctx(cls=(1000, 0, 0, 0, 0), b=base))
+        self.assertEqual((v["headline"], v["detail"], v["severity"]), ("Rien d'anormal sur cette vue", "", "ok"))
+        v = verdict.evaluate(ctx(cls=(900, 0, 0, 100, 0), b=(1000, (900, 0, 0, 100, 0))))
+        self.assertEqual((v["headline"], v["severity"]), ("10\u00a0% des réponses sont des erreurs 5xx", "crit"))
 
 
 class ActionTests(unittest.TestCase):
