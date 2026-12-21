@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Point d'entrée : fonctionne depuis le dépôt ou via un lien symbolique, sans installation."""
+import os
+import sys
+
+if sys.version_info < (3, 10):
+    sys.exit("logpeek nécessite Python 3.10 ou plus récent")
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from logpeek.cli import main  # noqa: E402
+
+sys.exit(main())

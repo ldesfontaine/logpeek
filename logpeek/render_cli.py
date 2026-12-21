@@ -1,0 +1,93 @@
+"""Sortie terminal concise (``--cli``) et JSON (``--json``, sans les séries par barre de l'UI)."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+from .analyzer import fmt_factor, fmt_int, fmt_pct
+
+# Palette perso en couleurs 24 bits (aucun vert) ; désactivée hors TTY ou avec NO_COLOR.
+_RGB = {"ok": (185, 153, 199), "warn": (217, 101, 66), "crit": (240, 90, 90), "info": (170, 161, 174),
+        "muted": (170, 161, 174), "text": (245, 241, 244)}
+_ICON = {"ok": "●", "warn": "▲", "crit": "■", "info": "·"}
+_BARS = " ▁▂▃▄▅▆▇█"
+
+
+def _paint(text: str, level: str, color: bool, bold: bool = False) -> str:
+    if not color:
+        return text
+    r, g, b = _RGB[level]
+    return f"\033[{'1;' if bold else ''}38;2;{r};{g};{b}m{text}\033[0m"
+
+
+def _cut(text: str, width: int) -> str:
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def sparkline(values: list[int], width: int = 64) -> str:
+    if not values:
+        return ""
+    chunk = max(1, -(-len(values) // width))
+    sums = [sum(values[i:i + chunk]) for i in range(0, len(values), chunk)]
+    top = max(sums) or 1
+    return "".join(_BARS[min(8, round(v / top * 8))] for v in sums)
+
+
+def use_color(stream) -> bool:
+    return hasattr(stream, "isatty") and stream.isatty() and "NO_COLOR" not in os.environ
+
+
+def render(report: dict, color: bool = False) -> str:
+    """Texte terminal. Les valeurs issues des logs sont déjà purgées des caractères de contrôle."""
+    p = lambda text, level="text", bold=False: _paint(text, level, color, bold)  # noqa: E731
+    out = []
+    tz = report.get("tz", 0)
+    nodes = report.get("nodes", [])
+    totals = report.get("totals", {})
+    head = [f"{len(nodes)} nœud{'s' if len(nodes) > 1 else ''}"]
+    if not report.get("empty"):
+        head += [f"{totals['vhosts']} vhosts", f"{fmt_int(totals['requests'])} req", f"{fmt_int(totals['ips'])} IPs",
+                 f"5xx {fmt_pct(totals['rate_5xx'])}"]
+    out.append(p("logpeek", "ok", True) + "  " + p(" · ".join(head), "muted"))
+    for src in report.get("sources", []):
+        if src.get("error"):
+            out.append(p(f"  ■ {src['node']} : {src['error']}", "crit"))
+    verdict = report["verdict"]
+    out.append(p(f"{_ICON[verdict['level']]} {' + '.join(verdict['badges'])}", verdict["level"], True)
+               + "  " + verdict["line"])
+    if report.get("empty"):
+        return "\n".join(out) + "\n"
+    series = report["series"]
+    w = report["window"]
+    span = time.strftime("%d/%m %H:%M", time.gmtime(w["start"] + tz)) + " → " + \
+        time.strftime("%d/%m %H:%M", time.gmtime(w["end"] + tz))
+    out.append("")
+    out.append(p(sparkline(series["total"]), "ok") + "  " + p(span, "muted"))
+    out.append(p(f"médiane {fmt_int(totals['median_rpm'])} req/min · max {fmt_int(totals['max_rpm'])} req/min", "muted"))
+    for peak in report["peaks"]:
+        factor = fmt_factor(peak["factor"]) if peak.get("factor") else ""
+        day = time.strftime("%d/%m", time.gmtime(peak["start"] + tz))
+        out.append("")
+        out.append(p(f"Pic {peak['id']}  {day} {peak['label']}  {factor}  ", peak["level"], True)
+                   + p(f"{fmt_int(peak['rpm'])} req/min (base {fmt_int(peak['base_rpm'])}) · "
+                       f"{' + '.join(peak['badges'])} · vs {peak['ref']['label']}", "muted"))
+        for f in peak["findings"]:
+            key, label = p(f"{f['key']:<10}", f["level"]), _cut(f["label"], 44)
+            out.append(f"  {key} {label:<45} {f['main']:<22} {p(f['sub'], 'muted')}")
+    out.append("")
+    for dim, title in (("ip", "Top IPs"), ("req", "Top URLs"), ("vhost", "Top vhosts"), ("status", "Codes")):
+        rows = report["top"].get(dim, [])[:5]
+        if rows:
+            out.append(p(title, "ok", True))
+            for label, count in rows:
+                out.append(f"  {fmt_int(count):>9}  {p(fmt_pct(count / totals['requests']), 'muted'):<8}  {_cut(str(label), 70)}")
+    return "\n".join(out) + "\n"
+
+
+def render_json(report: dict) -> str:
+    slim = {k: v for k, v in report.items() if k not in ("dims",)}
+    if slim.get("series"):
+        slim["series"] = {k: v for k, v in slim["series"].items() if k != "vcls"}
+    return json.dumps(slim, ensure_ascii=False, indent=2) + "\n"
