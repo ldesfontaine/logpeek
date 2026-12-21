@@ -6,6 +6,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -42,7 +43,7 @@ class Browser:
         # Chromium lit les commandes sur le descripteur 3 et répond sur le 4
         self.proc = subprocess.Popen(["/bin/bash", "-c", f'exec "$0" "$@" 3<&{to_r} 4>&{from_w}', chrome, *args],
                                      pass_fds=(to_r, from_w), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
         os.close(to_r)
         os.close(from_w)
         self._buffer, self._id, self.session = b"", 0, None
@@ -58,11 +59,18 @@ class Browser:
             raise
 
     def close(self):
-        self.proc.kill()
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)  # Chromium et ses processus enfants
+        except ProcessLookupError:
+            pass
         self.proc.wait()
         for fd in (self._w, self._r):
             os.close(fd)
-        shutil.rmtree(self.profile, ignore_errors=True)
+        for _ in range(50):  # un enfant peut encore écrire quelques millisecondes
+            shutil.rmtree(self.profile, ignore_errors=True)
+            if not os.path.exists(self.profile):
+                break
+            time.sleep(0.05)
 
     # ---------------------------------------------------------------- protocole
 
