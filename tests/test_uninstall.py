@@ -2,8 +2,10 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import helpers
+from logpeek import uninstall
 
 ROOT = helpers.ROOT
 
@@ -26,8 +28,7 @@ class UninstallTests(unittest.TestCase):
         self.assertIn("logpeek 1.0.0", self.sh(exe, "--version").stdout)
         proc = self.sh(exe, "uninstall", "--yes")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        leftovers = [os.path.join(d, n) for d, ds, fs in os.walk(self.home) for n in ds + fs]
-        self.assertEqual([p for p in leftovers if "logpeek" in p or p.endswith(("bin", "share"))], [])
+        self.assertEqual(os.listdir(self.home), [])  # zéro résidu : même ~/.local, créé par install.sh
         self.assertFalse(os.path.lexists(exe))
 
     def test_prefix_confirmation_and_foreign_files(self):
@@ -47,6 +48,21 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(exe))
         self.assertFalse(os.path.exists(os.path.join(prefix, "share")))
         self.assertTrue(os.path.exists(other))  # fichier étranger intact, bin/ conservé
+
+    def test_cache_folder_removed_unless_in_use(self):
+        os.makedirs(os.path.expanduser("~/.cache"), exist_ok=True)  # jamais sous /tmp : refusé par cache_root()
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~/.cache"), prefix="logpeek-test-") as base, \
+                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": base}):
+            root = os.path.join(base, "logpeek")
+            alive = os.path.join(root, f"run-{os.getppid()}-0123abcd")
+            dead = os.path.join(root, "run-999999999-0123abcd")
+            for path in (alive, dead):
+                os.makedirs(path)
+            uninstall._clean_cache()
+            self.assertEqual(os.listdir(root), [os.path.basename(alive)])  # instance en cours : base intacte
+            os.rmdir(alive)
+            uninstall._clean_cache()
+            self.assertEqual(os.listdir(base), [])
 
     def test_refuses_foreign_paths(self):
         prefix = os.path.join(self.home, "px")

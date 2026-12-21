@@ -210,6 +210,47 @@ class BrowserJourney(unittest.TestCase):
         self.assertEqual(self.outgoing, [])
         self.check_page()
 
+    def test_4_postmortem_probes_and_latency_with_hostile_logs(self):
+        evil = "/.env`![x](https://evil.example/p.png)<!channel>"
+        lines = [helpers.clf(f"198.51.100.{k + 1}", m, k, path=f"/p/{k}", vhost="www.example.com") + " 0.080 0.070"
+                 for m in range(40) for k in range(6)]
+        lines += [helpers.clf("203.0.113.9", 20, k, path=p, status=404, vhost="www.example.com", ua="zgrab/0.x") + " 0.001 -"
+                  for k, p in enumerate([evil] * 9 + ["/.git/config"] * 3)]
+        self.server.mask_ip = True
+        self.assertIsNone(self.server.load("path", helpers.write(os.path.join(self.root, "access.log"), lines)))
+        b = self.browser
+        b.goto(self.server.url)
+        b.wait(READY, 40)
+        self.assertEqual(b.js("document.querySelectorAll('.kpi').length"), 5)  # latence loggée : 5e carte
+        b.js("navigator.clipboard.writeText = (t) => { window.copied = t; return Promise.resolve(); }; 0")
+        self.check_page()
+
+        b.click("document.querySelector('button.probe')")  # 1 clic : seulement les sondes
+        b.wait(f"{CHIPS}.includes('sondes: toutes')")
+        b.wait("document.querySelector('.kpi .v').textContent === '12 req'")
+        self.assertEqual(b.js("document.querySelectorAll('.facet[data-facet=uri] .tag').length"), 2)
+        self.check_page()
+        b.click("document.getElementById('pm-btn')")
+        b.wait("window.copied")
+        text = b.js("window.copied")
+        for part in ("## Post-mortem · 19/12/2026", "**Cause** : `scanner", "sondes: toutes", "**Codes HTTP**", "`404` : 12 req",
+                     "`/.git/config` : 3 req · aucun 2xx", "- Latence : p95", "Fermer les chemins sondés", "return 444;"):
+            self.assertIn(part, text)
+        self.assertNotIn("203.0.113.9", text)  # --export-mask-ip vaut aussi pour le ticket
+        self.assertIn("203.0.113.0/24", text)
+        outside, fenced = [], False  # hors blocs de code, rien des logs n'est interprétable (lien, image, mention)
+        for line in text.splitlines():
+            if line.startswith("```"):
+                fenced = not fenced
+            elif not fenced:
+                self.assertEqual(line.count("`") % 2, 0, line)
+                outside.append("".join(line.split("`")[::2]))
+        self.assertFalse(fenced)
+        for bit in ("evil", "![", "<!", "https:"):
+            self.assertNotIn(bit, "\n".join(outside))
+        b.click("document.querySelector('button.probe')")  # 2e clic : filtre retiré
+        b.wait(f"!{CHIPS}.includes('sondes: toutes')")
+
 
 if __name__ == "__main__":
     unittest.main()

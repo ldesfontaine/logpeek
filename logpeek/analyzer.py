@@ -25,8 +25,8 @@ import time
 from collections import Counter
 from operator import itemgetter
 
-from . import __version__
-from .parser import IP, METHOD, NODE, NO_VHOST, PATH, STATUS, TS, UA, VHOST
+from . import __version__, latency, probes
+from .parser import IP, METHOD, NODE, NO_VHOST, PATH, RT, STATUS, TS, UA, UT, VHOST
 
 STEPS_MIN = (1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)
 MAX_BUCKETS = 720
@@ -147,6 +147,8 @@ def _tags(kind: str, value: str) -> list[str]:
     tags = []
     if kind == "req" and SENSITIVE.search(value):
         tags.append("sensible")
+    if kind == "req" and probes.kind(value.partition(" ")[2]) in (probes.SECRET, probes.EXPLOIT, probes.AUTH):
+        tags.append("sonde")
     if kind == "ua" and BOT.search(value):
         tags.append("bot")
     return tags
@@ -298,6 +300,7 @@ TOP_CAP, TOP_KEEP = 384, 192
 PROF_IP_CAP, PROF_IP_KEEP = 96, 48
 PROF_VH_CAP, PROF_VH_KEEP = 64, 32
 PROF_CAP, PROF_KEEP = 16, 8
+PROBE_CAP, PROBE_KEEP = 64, 32  # chemins sondés suivis par bloc
 DISTINCT_EXACT = 4096  # cardinalité exacte jusque-là, HyperLogLog (≈1,6 %) au-delà
 HLL_P = 12
 _VALUE = itemgetter(1)
@@ -416,9 +419,10 @@ class _Slot:
 
 
 class _Block:
-    """Bloc horaire : top global, cardinalités et profils (fiches IP / vhost) de la période."""
+    """Bloc horaire : top global, cardinalités, profils (fiches IP / vhost), sondes et latence de la période."""
 
-    __slots__ = ("dims", "ips", "vhosts", "ip_prof", "vh_prof", "tmax")
+    __slots__ = ("dims", "ips", "vhosts", "ip_prof", "vh_prof", "tmax", "probe_n", "probe_ips", "probe_paths",
+                 "rt", "ut")
 
     def __init__(self, ts: int):
         self.dims = tuple({} for _ in DIMS)
@@ -426,6 +430,11 @@ class _Block:
         self.ip_prof: dict = {}  # ip → [total, first, last, req, status, ua, vhost, node]
         self.vh_prof: dict = {}  # vhost → [total, status, ip, req, node]
         self.tmax = ts
+        self.probe_n = [0, 0]  # requêtes de sonde, dont servies (2xx)
+        self.probe_ips = Distinct()
+        self.probe_paths: dict = {}  # (chemin, servi) → n
+        self.rt: dict = {}  # histogrammes de latence (vides si elle n'est pas loggée)
+        self.ut: dict = {}
 
     def absorb(self, other: "_Block") -> None:
         for mine, theirs in zip(self.dims, other.dims):
@@ -434,7 +443,15 @@ class _Block:
         self.vhosts.merge(other.vhosts)
         _merge_profiles(self.ip_prof, other.ip_prof, 3, PROF_IP_CAP, PROF_IP_KEEP)
         _merge_profiles(self.vh_prof, other.vh_prof, 1, PROF_VH_CAP, PROF_VH_KEEP)
+        self.absorb_extras(other)
         self.tmax = max(self.tmax, other.tmax)
+
+    def absorb_extras(self, other: "_Block") -> None:
+        self.probe_n = [a + b for a, b in zip(self.probe_n, other.probe_n)]
+        self.probe_ips.merge(other.probe_ips)
+        _merge(self.probe_paths, other.probe_paths, PROBE_CAP, PROBE_KEEP)
+        _merge(self.rt, other.rt)
+        _merge(self.ut, other.ut)
 
 
 def _merge_profiles(dst: dict, src: dict, first_counter: int, cap: int | None, keep: int) -> None:
@@ -533,6 +550,17 @@ class Aggregator:
                 _prune(counts, TOP_KEEP)
         block.ips.add(ip)
         block.vhosts.add(vhost)
+        if probes.counts(probes.kind(r[PATH]), code):
+            served = 200 <= code < 300
+            block.probe_n[0] += 1
+            block.probe_n[1] += served
+            block.probe_ips.add(ip)
+            _bump(block.probe_paths, (r[PATH], served), PROBE_CAP, PROBE_KEEP)
+        if len(r) > RT:
+            for hist, value in ((block.rt, r[RT]), (block.ut, r[UT])):
+                if value is not None:
+                    b = latency.bin_of(value)
+                    hist[b] = hist.get(b, 0) + 1
 
         prof = block.ip_prof.get(ip)
         if prof is None:
@@ -679,11 +707,26 @@ class Aggregator:
                     _merge(mine, theirs)
                 glob.ips.merge(block.ips)
                 glob.vhosts.merge(block.vhosts)
+                glob.absorb_extras(block)
                 _merge_profiles(ip_prof, block.ip_prof, 3, None, 0)
                 _merge_profiles(vh_prof, block.vh_prof, 1, None, 0)
             return {"start": start, "end": end, "step": step, "t0": t0, "n": n, "total": total, "cls": cls,
                     "vcls": vcls, "dims": dims, "conc": conc, "top": {d: Counter(c) for d, c in zip(DIMS, glob.dims)},
-                    "ips": len(glob.ips), "vhosts": len(glob.vhosts), "ip_prof": ip_prof, "vh_prof": vh_prof}
+                    "ips": len(glob.ips), "vhosts": len(glob.vhosts), "ip_prof": ip_prof, "vh_prof": vh_prof,
+                    "probes": _probe_summary(glob), "latency": latency.summary(glob.rt, glob.ut)}
+
+
+def _probe_summary(block: _Block) -> dict | None:
+    """``{n, ok, ips, paths: [[chemin, n, servies, fuite]]}`` ; ``None`` sans aucune sonde."""
+    if not block.probe_n[0]:
+        return None
+    paths: dict = {}
+    for (path, served), n in block.probe_paths.items():
+        row = paths.setdefault(path, [path, 0, 0, probes.leaks(path)])
+        row[1] += n
+        row[2] += n if served else 0
+    return {"n": block.probe_n[0], "ok": block.probe_n[1], "ips": len(block.probe_ips),
+            "paths": sorted(paths.values(), key=lambda p: (not (p[2] and p[3]), -p[1]))[:10]}
 
 
 def _sum(counters: list[Counter], idx) -> Counter:
@@ -783,6 +826,9 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
         want_ips.update(f["label"] for f in p["findings"] if f["kind"] == "ip")
         want_ips.update(ip for ip, _ in _sum(dims["ip"], range(p["a"], p["b"] + 1)).most_common(10))
     want_vh = {v for v, _ in top["vhost"].most_common(30)}
+    for key in ("probes", "latency"):  # absents du rapport s'il n'y a ni sonde ni durée loggée
+        if view[key]:
+            report[key] = view[key]
     report["profiles"] = _profiles(view["ip_prof"], view["vh_prof"], want_ips, want_vh, requests)
 
     # séries compactes pour l'UI

@@ -228,6 +228,7 @@ class _Handler(BaseHTTPRequestHandler):
         store = self.server.store
         live = store is not None
         body = render(self.server.report, nonce=nonce, toolbar={"csrf": self.server.csrf_token(session), "live": live,
+                                                         "mask_ip": self.server.mask_ip,
                                                          "home": self.server.workspace is not None,
                                                          "reload": self.server.can_reload},
                       cube=cube_from_report(self.server.report)).encode()

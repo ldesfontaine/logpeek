@@ -12,7 +12,8 @@ Cycle de vie :
 
 Schéma : faits ``f`` au grain minute, dictionnaire ``dim`` (id = hash 63 bits), rollups sans IP ni URI ``r`` (grain
 = barre d'affichage) et ``rh`` (heure), ``rip`` / ``ruri`` à l'heure, ``ripw`` (IP sur la fenêtre entière), ``tl``
-(timeline totale = silhouette fantôme). Index composites ``(facette, temps)``. Un rollup de plus d'un tiers de ``f``
+(timeline totale = silhouette fantôme), et ``rl`` (barre × histogramme de latence) seulement si les logs portent des
+durées. ``dim.sens`` : genre de sonde du chemin (``probes.KINDS``). Index composites ``(facette, temps)``. Un rollup de plus d'un tiers de ``f``
 (cardinalité de botnet) est abandonné : la requête retombe sur ``f``.
 
 Sécurité des requêtes : valeurs toujours en paramètres ``?`` ; noms de colonnes et de tables issus de
@@ -40,9 +41,9 @@ from collections import OrderedDict
 from operator import itemgetter
 from urllib.parse import parse_qsl, quote
 
-from . import analyzer
+from . import analyzer, latency, probes
 from .classify import BOT_CLASSES, CLASS_INDEX, CLASSES, NON_HUMAN, UNVERIFIED, taxonomy
-from .parser import IP, METHOD, PATH, STATUS, TS, UA, VHOST, parse_iso_time
+from .parser import IP, METHOD, PATH, RT, STATUS, TS, UA, UT, VHOST, parse_iso_time
 
 K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG = 1, 2, 3, 4, 5, 6
 _SECOND = itemgetter(1)
@@ -64,20 +65,15 @@ MAX_VALUE = 300
 LRU_SIZE = 64
 EXPORT_MAX = 2 * 1024 * 1024
 ALLOWED_FUNCTIONS = frozenset(("sum", "count", "min", "max", "char", "like"))
-SENSITIVE = re.compile(r"/\.env|/\.git|/wp-config\.php|/phpmyadmin|/pma\b|/\.aws|/\.ssh|/config\.json|/server-status|"
-                       r"/\.htpasswd|/\.DS_Store|/backup|\.sql\b|\.bak\b|/actuator|/vendor/phpunit|\$\{jndi:|"
-                       r"/wp-login\.php|/xmlrpc\.php|/cgi-bin/|/boaform|/HNAP1|/solr/|/owa/", re.I)
-SECRET_PATHS = re.compile(r"/\.env|/\.git|/wp-config\.php|/\.aws|/\.ssh|/\.htpasswd|\.sql\b|\.bak\b|/backup|"
-                          r"\$\{jndi:|/actuator/env|/config\.json", re.I)
-
 # dimension de filtre → (colonne, type de dim) ; seuls ces noms peuvent atteindre le SQL
 DIMS = {"vhost": ("vh", K_VH), "cls": ("cls", None), "fam": ("fam", K_FAM), "agent": ("ag", K_AG),
         "ua": ("ua", K_UA), "ip": ("ip", K_IP), "uri": ("uri", K_URI), "status": ("st", None),
-        "method": ("me", None)}
+        "method": ("me", None), "probe": ("uri", None)}
 FACETS = ("vhost", "bot", "status", "uri", "ip")
 FACET_OWN = {"vhost": {"vhost"}, "bot": {"cls", "fam", "agent", "ua"}, "status": {"status"}, "uri": {"uri"},
              "ip": {"ip"}}
 R_COLS = {"vh", "cls", "fam", "ag", "st"}  # colonnes du rollup r (grain = barre d'affichage)
+L_COLS = {"rb", "ub"}  # classes de latence (requête, upstream) : colonnes de f, et du rollup rl avec R_COLS
 W_COLS = {"ip", "vh", "cls", "fam"}  # colonnes de ripw (IP × fenêtre entière)
 H_COLS = {"rip": {"ip"}, "ruri": {"vh", "cls", "fam", "ag", "st", "uri", "me"}}  # rollups horaires
 SINGLE = ("from", "to", "q", "facets", "top", "net", "split")
@@ -323,6 +319,10 @@ def parse_query(qs: str, *, families: set | None = None) -> dict:
             if value not in METHOD_INDEX:
                 raise QueryError(400, "méthode inconnue")
             values = [value]
+        elif dim == "probe":
+            if value not in probes.FILTERS:
+                raise QueryError(400, "sonde : *, secret, exploit ou auth")
+            values = [value]
         elif dim == "ip":
             _ip_value(value)
             values = [value]
@@ -393,8 +393,24 @@ def _dim_cond(dim: str, values: list) -> tuple[str, list]:
             parts.append(sql)
             params += p
         return "(" + " OR ".join(parts) + ")", params
+    if dim == "probe":
+        return _probe_cond(values)
     ids = [hid(kind, v) for v in values]
     return f"{col} IN ({','.join('?' * len(ids))})", ids
+
+
+def _uris_of(kinds) -> str:
+    """URI des genres donnés (indices entiers codés en dur) ; ``sens > 0`` active l'index partiel ``dim_sens``."""
+    return f"uri IN (SELECT id FROM dim WHERE sens > 0 AND sens IN ({', '.join(str(int(k)) for k in kinds)}))"
+
+
+def _probe_cond(values: list) -> tuple[str, list]:
+    """Même règle que ``probes.counts`` : porte d'administration comptée seulement si elle est refusée."""
+    wanted = {1, 2, 3} if "*" in values else {probes.KINDS.index(v) for v in values}
+    parts = [_uris_of(sorted(wanted - {probes.AUTH}))] if wanted - {probes.AUTH} else []
+    if probes.AUTH in wanted:
+        parts.append(f"({_uris_of([probes.AUTH])} AND st >= 400)")
+    return "(" + " OR ".join(parts) + ")", []
 
 
 def _like(text: str) -> str:
@@ -415,6 +431,8 @@ def build_where(query: dict, *, skip: set = frozenset(), q_ids: dict | None = No
             parts.append(sql if side == "inc" else f"NOT {sql}")
             params += p
             cols.add(DIMS[dim][0])
+            if dim == "probe":
+                cols.add("st")
     if query.get("q"):
         targets = (("vh", K_VH), ("ua", K_UA), ("uri", K_URI), ("ip", K_IP))
         if q_ids is not None:
@@ -450,7 +468,7 @@ def resolve_q(conn_q, text: str) -> dict | None:
     return out
 
 
-_COLUMNS = frozenset(("vh", "ua", "cls", "fam", "ag", "ip", "st", "uri", "me"))
+_COLUMNS = frozenset(("vh", "ua", "cls", "fam", "ag", "ip", "st", "uri", "me", "rb", "ub"))
 
 
 def _cols(exprs) -> set:
@@ -488,6 +506,7 @@ class FacetStore:
         self.collisions = 0
         self.rows = 0
         self.lines = 0
+        self.timed = False  # au moins une durée loggée : latence affichée, rollup rl construit
         self.progress = {"step": "lecture", "done": 0, "total": 0}
         self.rollups: set = set()
         self.rollup_ratio = 3  # un rollup de plus d'un tiers de f est abandonné (0 : toujours gardé, tests)
@@ -522,7 +541,7 @@ class FacetStore:
             conn.execute(f"PRAGMA {pragma}")
         conn.executescript("""
             CREATE TABLE f(m INTEGER, vh INTEGER, ua INTEGER, cls INTEGER, fam INTEGER, ag INTEGER, ip INTEGER,
-                           st INTEGER, uri INTEGER, me INTEGER, n INTEGER);
+                           st INTEGER, uri INTEGER, me INTEGER, rb INTEGER, ub INTEGER, n INTEGER);
             CREATE TABLE dim(id INTEGER, kind INTEGER, val TEXT, ip4 INTEGER, ip6hi INTEGER, sens INTEGER);
             CREATE TABLE uvar(uri INTEGER, h INTEGER);
             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
@@ -579,8 +598,8 @@ class FacetStore:
             try:
                 self._w.execute("BEGIN")
                 self._w.executemany("INSERT INTO dim VALUES (?,?,?,?,?,?)", dims)
-                self._w.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                                    [(*k, n) for k, n in agg.items()])
+                self._w.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    [(*k, n) if len(k) == 12 else (*k, None, None, n) for k, n in agg.items()])
                 if uvars:
                     self._w.executemany("INSERT INTO uvar VALUES (?,?)", list(uvars))
                 self._w.execute("COMMIT")
@@ -625,7 +644,7 @@ class FacetStore:
                 path = r[PATH]
                 uri_id = ids[K_URI].get(path)
                 if uri_id is None:
-                    uri_id = dim(K_URI, path, (None, None, 1 if SENSITIVE.search(path) else 0))
+                    uri_id = dim(K_URI, path, (None, None, probes.kind(path)))
                 vh_id = ids[K_VH].get(r[VHOST])
                 if vh_id is None:
                     vh_id = dim(K_VH, r[VHOST])
@@ -637,6 +656,9 @@ class FacetStore:
                     minutes.clear()
                 key = (minute, vh_id, info[0], info[1], info[2], info[3], ip_id, r[STATUS], uri_id,
                        METHOD_INDEX.get(r[METHOD], 0))
+                if len(r) > RT:
+                    self.timed = True
+                    key = (*key, latency.bin_of(r[RT]), latency.bin_of(r[UT]))
                 agg[key] = agg.get(key, 0) + 1
             self.progress["done"] = self.lines
             if len(agg) >= FLUSH_KEYS or len(uvars) >= FLUSH_KEYS:
@@ -736,6 +758,7 @@ class FacetStore:
             CREATE INDEX dim_kv ON dim(kind, val);
             CREATE INDEX dim_ip4 ON dim(ip4) WHERE ip4 IS NOT NULL;
             CREATE INDEX dim_ip6 ON dim(ip6hi) WHERE ip6hi IS NOT NULL;
+            CREATE INDEX dim_sens ON dim(sens) WHERE sens > 0;
             CREATE TABLE uv AS SELECT uri, COUNT(DISTINCT h) AS v FROM uvar GROUP BY uri;
             DROP TABLE uvar;
             CREATE INDEX uv_uri ON uv(uri);
@@ -760,6 +783,9 @@ class FacetStore:
             "ruri": ("m / 60 AS h, vh, cls, fam, ag, st, uri, me", "h, vh, cls, fam, ag, st, uri, me", "",
                      ("h", "vh", "fam", "uri"), "h"),
         }
+        if self.timed:
+            specs["rl"] = (f"(m * 60 - {t0}) / {step} AS b, vh, cls, fam, ag, st, rb, ub", "b, vh, cls, fam, ag, st, rb, ub",
+                           f"WHERE rb IS NOT NULL AND m BETWEEN {m_lo} AND {m_hi}", ("b", "vh"), "b")
         for name, (select, group, where, idx, time_col) in specs.items():
             w.execute(f"CREATE TABLE {name} AS SELECT {select}, SUM(n) AS n FROM f {where} GROUP BY {group}")
             count = w.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
@@ -1052,6 +1078,7 @@ class _Engine:
         conds = " AND ".join(parts + ([extra[0]] if extra[0] else []))
         cparams = params + list(extra[1])
         use_r = "r" in self.s.rollups and cols <= R_COLS
+        use_l = "rl" in self.s.rollups and bool(cols & L_COLS) and cols <= R_COLS | L_COLS
         if timeline:
             group = ["b" if use_r else f"(m * 60 - {int(self.t0)}) / {int(self.step)}", *group]
         gl = ", ".join(group)
@@ -1081,9 +1108,9 @@ class _Engine:
                 sql = (f"SELECT {lead}SUM(n) FROM (SELECT {select} FROM rh WHERE {where_h} "
                        f"UNION ALL SELECT {select} FROM r WHERE {where_e}){tail}")
                 return self.s._q(sql, hp + cparams + ep + cparams)
-        if use_r:
+        if use_r or use_l:
             tsql, tp = _ranges_sql("b", self._bucket_ranges(ranges))
-            table = "r"
+            table = "r" if use_r else "rl"
         else:
             tsql, tp = _ranges_sql("m", ranges)
             table = "f"
@@ -1136,6 +1163,9 @@ class _Engine:
             btot["minutes"] = base_minutes
             btot["max_rpm"] = round(max([series[i] for i in ref_idx] or [0]) / (self.step / 60), 1)
             btot["global_n"] = sum(ghost[i] for i in ref_idx)
+        tot["latency"] = self._latency(where, win)
+        if btot is not None:
+            btot["latency"] = self._latency(where, base)
         self.passes = {}
         ip_pass = self._pass("ip", where, win)
         tot.update({"ips": ip_pass["count"], "nets": ip_pass["nets"], "nets_capped": ip_pass.get("nets_capped", False)})
@@ -1146,10 +1176,11 @@ class _Engine:
         if "uri" not in q["inc"] and "uri" not in q["exc"]:
             self.passes["uri"] = uri_pass
 
+        self.probed: set = set()  # chemins comptés comme sondes dans cette vue
+        sens = self._sensitive(where, win)
         facets = {}
         for name in q["facets"]:
             facets[name] = self._facet(name, win, base, q["top"])
-        sens = self._sensitive(where, win, base)
         vh_all = self.s._q("SELECT COUNT(*) FROM dim WHERE kind=?", [K_VH])[0][0]
         tot["vhosts_total"] = vh_all
 
@@ -1159,7 +1190,8 @@ class _Engine:
                "selected": selected, "query": q}
         verdict = verdict_mod.evaluate(ctx)
         kpis = verdict_mod.kpis(ctx)
-        acts = actions_mod.for_view(q, facets, verdict, logs_hint=self.s.logs_hint, fmt=self.s.fmt)
+        acts = actions_mod.for_view(q, facets, verdict, logs_hint=self.s.logs_hint, fmt=self.s.fmt,
+                                    sensitive=sens)
         return {
             "window": {"a": a, "b": b, "selected": selected, "from": self.t0 + a * self.step,
                        "to": self.t0 + (b + 1) * self.step, "label": self._span(a, b)},
@@ -1198,6 +1230,18 @@ class _Engine:
                 bots += cnt
         vh = self._sum_group(["vh"], where, ranges)
         return {"n": n, "cls": cls, "codes": codes, "bots_n": bots, "vhosts_hit": len(vh)}
+
+    def _latency(self, where, ranges) -> dict | None:
+        """Percentiles de durée (requête et upstream) ; ``None`` si les logs n'en portent pas."""
+        if not self.s.timed or not ranges:
+            return None
+        rt: dict = {}
+        ut: dict = {}
+        for rb, ub, cnt in self._sum_group(["rb", "ub"], where, ranges, extra=("rb IS NOT NULL", [])):
+            rt[rb] = rt.get(rb, 0) + cnt
+            if ub is not None:
+                ut[ub] = ut.get(ub, 0) + cnt
+        return latency.summary(rt, ut)
 
     def _pass(self, col: str, where, ranges) -> dict:
         """Une seule passe en flux groupée par IP (ou URI) : nombre distinct, réseaux /24|/64 distincts (plafonnés),
@@ -1297,8 +1341,10 @@ class _Engine:
             if ids:
                 variants = dict(self.s._q(f"SELECT uri, v FROM uv WHERE uri IN ({','.join('?' * len(ids))})", ids))
             for uri, cnt in rows:
-                rows_out.append({"v": lab.get(uri, "?"), "n": cnt, "b": basec.get((uri,)),
-                                 "variants": variants.get(uri, 0)})
+                label = lab.get(uri, "?")
+                rows_out.append({"v": label, "n": cnt, "b": basec.get((uri,)), "variants": variants.get(uri, 0)})
+                if label in self.probed:  # jamais le wp-login.php d'un WordPress légitime
+                    rows_out[-1]["probe"] = probes.KINDS[probes.kind(label)]
         elif name == "ip":
             pas = self.passes.get("ip") or self._pass("ip", where, win)
             if q["net"] == "ip":
@@ -1323,25 +1369,59 @@ class _Engine:
         rows = self._sum_group(group, where, base, extra=extra, hourly=hourly)
         return {tuple(r[:-1]): r[-1] for r in rows}
 
-    def _sensitive(self, where, win, base) -> dict:
-        """URI sensibles (``/.env``, ``/.git``…) par code, et POST de brute-force (wp-login, xmlrpc)."""
-        extra = (f"uri IN (SELECT id FROM dim WHERE kind={K_URI} AND sens = 1)", [])
-        rows = self._sum_group(["uri", "st", "me"], where, win, extra=extra, order_limit=200, hourly="ruri")
+    def _sensitive(self, where, win) -> dict:
+        """Sondes (chemins sensibles, voir ``probes.py``) et brute-force d'authentification ; vide s'il n'y en a pas."""
+        extra = (_uris_of((probes.SECRET, probes.EXPLOIT, probes.AUTH, probes.LOGIN)), [])
+        rows = self._sum_group(["uri", "st", "me"], where, win, extra=extra, order_limit=1000, hourly="ruri")
+        if not rows:
+            return {"hits": [], "post_bf": 0, "probes": None, "bf": None}
         lab = self.s.labels([r[0] for r in rows])
         hits: dict = {}
-        post_bf = 0
+        kinds: dict = {}
+        post_bf = tries = 0
         for uri, st, me, cnt in rows:
             label = lab.get(uri, "?")
-            entry = hits.setdefault(label, {"v": label, "n": 0, "ok": 0, "secret": bool(SECRET_PATHS.search(label))})
+            kind = probes.kind(label)
+            if METHODS[me] == "POST" and (kind == probes.AUTH or (kind == probes.LOGIN and st >= 400)):
+                tries += cnt
+                post_bf += cnt if kind == probes.AUTH else 0
+            if not probes.counts(kind, st):
+                continue
+            entry = hits.setdefault(label, {"v": label, "n": 0, "ok": 0, "secret": probes.leaks(label),
+                                            "kind": probes.KINDS[kind]})
             entry["n"] += cnt
+            kinds[probes.KINDS[kind]] = kinds.get(probes.KINDS[kind], 0) + cnt
             if 200 <= st < 300:
                 entry["ok"] += cnt
-            if METHODS[me] == "POST" and re.search(r"wp-login\.php|xmlrpc\.php", label):
-                post_bf += cnt
+        seen = None
+        self.probed = set(hits)
+        if hits:
+            cond, params = _probe_cond(["*"])
+            ips = self._sum_group(["ip"], where, win, extra=(cond, params), order_limit=PROBE_IPS)
+            total = self._sum_group([], where, win, extra=(cond, params))[0][0] or 0
+            seen = {"n": total, "ok": sum(h["ok"] for h in hits.values()), "kinds": kinds,
+                    "ips": len(ips), "ips_capped": len(ips) >= PROBE_IPS}
         return {"hits": sorted(hits.values(), key=lambda e: (-(e["ok"] > 0 and e["secret"]), -e["n"]))[:20],
-                "post_bf": post_bf}
+                "post_bf": post_bf, "probes": seen, "bf": self._bruteforce(where, win) if tries >= BF_MIN else None}
+
+    def _bruteforce(self, where, win) -> dict | None:
+        """IP qui envoie le plus de ``POST`` d'authentification, avec son débit par minute **active** (une rafale de
+        5 min ne se dilue pas dans une fenêtre de 24 h). Connexions ordinaires : seulement les réponses ≥ 400."""
+        parts, params, _ = where
+        tsql, tp = _ranges_sql("m", win)
+        cond = (f"me = {METHOD_INDEX['POST']} AND ({_uris_of([probes.AUTH])} OR ({_uris_of([probes.LOGIN])} "
+                "AND st >= 400))")
+        rows = self.s._q(f"SELECT ip, uri, SUM(n), COUNT(DISTINCT m) FROM f WHERE {' AND '.join([tsql, cond, *parts])} "
+                         "GROUP BY ip, uri ORDER BY 3 DESC LIMIT 1", tp + params)
+        if not rows or rows[0][2] < BF_MIN:
+            return None
+        ip, uri, n, minutes = rows[0]
+        lab = self.s.labels([ip, uri])
+        return {"ip": lab.get(ip, "?"), "uri": lab.get(uri, "?"), "n": n, "per_min": round(n / minutes, 1)}
 
 
+BF_MIN = 30  # POST d'authentification d'une même IP : en dessous, ce sont des erreurs de frappe
+PROBE_IPS = 1000
 NETS_MAX = 100_000
 
 

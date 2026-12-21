@@ -51,7 +51,7 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(self.tmp.name, page)
         self.assertNotIn(os.path.expanduser("~"), page)
         self.assertNotIn(os.environ.get("USER", "nobody-here"), page)
-        self.assertNotRegex(page, r"<(link|img|iframe)\b")
+        self.assertNotRegex(page, r"<(?!link rel=\"icon\" type=\"image/svg\+xml\" href=\"data:)(link|img|iframe)\b")
         self.assertNotRegex(page, r"(src|href)=\"https?:")
 
     def test_usage_errors(self):

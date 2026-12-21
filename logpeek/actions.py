@@ -19,11 +19,17 @@ import ipaddress
 import re
 import shlex
 
+from . import probes
 from .classify import taxonomy
 
 RELOAD = "nginx -t && systemctl reload nginx"
 ACME = "/.well-known/acme-challenge/"
 _SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]{0,120}$")
+
+
+# équivalent grep des sondes les plus courantes (constante : rien ne vient des logs)
+PROBE_GREP = (r"/\.(env|git|svn|aws|ssh|htpasswd|DS_Store)|/wp-(login|config)\.php|/xmlrpc\.php|/phpmyadmin|/actuator|"
+              r"/vendor/phpunit|/cgi-bin/|\.(sql|bak|swp)[ .?]|(\.|%2e){2}(/|%2f)")
 
 
 def ua_regex(value: str) -> str:
@@ -86,6 +92,8 @@ def verify_command(query: dict, logs: str, fmt: str, tail: str = "wc -l") -> str
             cmd += " | " + _status_awk(fmt, v)
         else:
             cmd += " | grep -E -- " + shlex.quote(f'"status": ?"?{v[0]}' + ("" if v.endswith("xx") else v[1:]))
+    if inc.get("probe"):
+        cmd += " | grep -iE -- " + shlex.quote(PROBE_GREP)
     return cmd + " | " + tail
 
 
@@ -206,6 +214,41 @@ def _ip_block(nets: list, logs: str) -> dict:
             "warning": "IP derrière un CDN ou un proxy : vérifier que c'est bien l'IP client"}
 
 
+def _probe_block(paths: list[str], vhost: str | None, logs: str, fmt: str) -> dict | None:
+    """Ferme les chemins sondés, tous sites confondus. Motifs constants (``probes.rules_for``), choisis d'après les
+    chemins vus ; jamais ``wp-login.php`` & co (un site voisin peut en avoir besoin)."""
+    rules = probes.rules_for(paths)
+    if not rules:
+        return None
+    alt = "|".join(rules)
+    ip_col = "$2" if fmt == "vhost_combined" else "$1"
+    tail = f"awk '{{print {ip_col}}}' | sort | uniq -c | sort -rn | head" if fmt != "json" else "wc -l"
+    sample = next((p.partition("?")[0] for p in paths if probes.rules_for([p]) and _SAFE_PATH.match(p.partition("?")[0])),
+                  "/.env")
+    prefix = r"^\S+ " if fmt == "vhost_combined" else "^"
+    logpath = logs.split("*")[0].rstrip(".") or "/var/log/nginx/access.log"
+    jail = ("# /etc/fail2ban/filter.d/logpeek-sondes.conf\n[Definition]\n"
+            f'failregex = {prefix}<HOST> \\S+ \\S+ \\[[^]]+\\] "[A-Z]+ [^" ]*(?i:{alt.replace("$", "(?=[ ?])")})\n\n'
+            "# /etc/fail2ban/jail.d/logpeek-sondes.local\n[logpeek-sondes]\nenabled = true\nport = http,https\n"
+            f"filter = logpeek-sondes\nlogpath = {logpath}\nmaxretry = 3\nfindtime = 600\nbantime = 86400\n"
+            "# fail2ban-client reload && fail2ban-client status logpeek-sondes")
+    tabs = [
+        _tab("Vérifier", f"zcat -f {logs} | grep -iE -- {shlex.quote(PROBE_GREP)} | {tail}", "IP qui sondent"),
+        _tab("Nginx", "# bloc server {}, avant les autres « location ~ »\n"
+                      f'location ~* "{alt}" {{ return 444; }}', "444 : connexion fermée ; /.well-known/ reste servi"),
+        _tab("Apache", f'<LocationMatch "(?i){alt}">\n    Require all denied\n</LocationMatch>', "403"),
+        _tab("Caddy", f"@logpeek_sondes path_regexp (?i){alt}\nabort @logpeek_sondes"),
+        _tab("Traefik", "http:\n  routers:\n    logpeek-sondes:\n"
+                        f"      rule: 'PathRegexp(`(?i){alt}`)'\n      priority: 10000\n      service: noop@internal"),
+        _tab("fail2ban", jail, "bannit 24 h dès la 3e sonde en 10 min"),
+    ]
+    warning = "/actuator : garder l'accès de la supervision (allow IP) avant de fermer" if "/actuator(/|$)" in rules else ""
+    return {"id": "block-probes", "level": "bloquer", "title": "Fermer les chemins sondés (Nginx 444)", "tabs": tabs,
+            "test": f"curl -s -o /dev/null -w '%{{http_code}}\\n' "
+                    f"{shlex.quote('https://' + (vhost or 'example.com') + sample)}   # 000 attendu (444)",
+            "rollback": f"retirer la location ajoutée, puis : {RELOAD}", "reload": RELOAD, "warning": warning}
+
+
 def _uri_limit(uri: str, logs: str) -> dict | None:
     path = uri.split("?", 1)[0].split("{", 1)[0]
     if path.startswith(ACME) or not _SAFE_PATH.match(path):
@@ -217,9 +260,10 @@ def _uri_limit(uri: str, logs: str) -> dict | None:
         title = "Fermer xmlrpc.php (403)"
         level = "bloquer"
     else:
-        nginx = ("# bloc http {}\nlimit_req_zone $binary_remote_addr zone=logpeek_uri:10m rate=5r/s;\n"
+        auth = probes.kind(path) in (probes.AUTH, probes.LOGIN)  # 10 essais/min suffisent à un humain
+        nginx = (f"# bloc http {{}}\nlimit_req_zone $binary_remote_addr zone=logpeek_uri:10m rate={'10r/m' if auth else '5r/s'};\n"
                  f"# bloc server {{}} : dans la location existante qui sert {path}\n"
-                 "limit_req zone=logpeek_uri burst=20 nodelay;\nlimit_req_status 429;")
+                 f"limit_req zone=logpeek_uri burst={5 if auth else 20} nodelay;\nlimit_req_status 429;")
         title = f"Ralentir {path} par IP (429)"
         level = "ralentir"
     tabs += [_tab("Nginx", nginx),
@@ -246,7 +290,8 @@ CHECKLIST = ("systemctl status 'php*-fpm' nginx --no-pager\njournalctl -u nginx 
              "df -h\ndmesg | grep -i oom | tail")
 
 
-def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None = None, fmt: str = "combined") -> list:
+def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None = None, fmt: str = "combined",
+             sensitive: dict | None = None) -> list:
     """Actions classées (la première est l'action principale, touche ``c``)."""
     logs = logs_hint or "/var/log/nginx/access.log*"
     inc = query.get("inc") or {}
@@ -293,15 +338,20 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
                 spoof["title"] = "Si spoof confirmé : " + spoof["title"]
                 out.append(spoof)
 
-    nets = [_net(v) for v in inc.get("ip", [])]
-    nets = [n for n in nets if n is not None]
+    isolate = verdict.get("isolate") or {}
+    targets = inc.get("ip") or ([isolate["ip"]] if isolate.get("ip") and not inc else [])
+    nets = [n for n in map(_net, targets) if n is not None]
     if nets:
         out.insert(0, _ip_block(nets, logs))
 
-    uris = inc.get("uri") or ([verdict["isolate"]["uri"]] if verdict.get("isolate") and
-                              verdict["isolate"].get("uri") and not inc else [])
-    for uri in uris[:1]:
-        act = _uri_limit(uri, logs)
+    uris = inc.get("uri") or ([isolate["uri"]] if isolate.get("uri") and not inc else [])
+    hits = [h["v"] for h in (sensitive or {}).get("hits") or []]
+    closing = _probe_block([u for u in uris if probes.kind(u)] or hits, vhost, logs, fmt)
+    probing = bool(inc.get("probe")) or isolate.get("probe") or any(probes.rules_for([u]) for u in uris[:1])
+    if closing and probing:
+        out.insert(0, closing)
+    for uri in uris[:1] or [h for h in hits if inc.get("probe") and not closing][:1]:
+        act = _uri_limit(uri, logs) if not (closing and probing) else None
         if act:
             out.append(act)
 
@@ -316,9 +366,9 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
             top = [n for n in top if n is not None]
             if top:
                 out.append(_ip_block(top, logs))
-        out.append(_observe(query, logs, fmt, "Vérifier le filtre actif"))
-    else:
-        out.append(_observe(query, logs, fmt, "Vérifier le filtre actif"))
+    out.append(_observe(query, logs, fmt, "Vérifier le filtre actif"))
+    if closing and not probing:  # sondes en bruit de fond : proposé, jamais en premier
+        out.append(closing)
     for i, act in enumerate(out):
         act["primary"] = i == 0
     return out

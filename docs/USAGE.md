@@ -51,7 +51,7 @@ fenêtre.
 | --- | --- |
 | `--last 24h` · `--since 2026-12-19T14:00` · `--all` | fenêtre analysée (`--last` part de la dernière ligne lue) |
 | `--format-name combined\|vhost_combined\|json` | forcer un format (sinon détection auto) |
-| `--format REGEX` | regex à groupes nommés `ip`, `time`, `status`, `request` (ou `method` + `path`), optionnels `vhost`, `ua` |
+| `--format REGEX` | regex à groupes nommés `ip`, `time`, `status`, `request` (ou `method` + `path`), optionnels `vhost`, `ua`, `rt` et `urt` (latence totale et upstream, en secondes) |
 | `--glob '*access*.log*'` | fichiers retenus dans un dossier |
 | `--factor 3` | seuil de pic en × médiane |
 | `--cli` · `--json` · `--export F` · `--no-open` · `--port N` | sorties |
@@ -80,14 +80,26 @@ quels (`BatchMode=yes` : clé ou agent requis).
 
 Sans vhost dans la ligne, il est déduit du nom de fichier (`boutique.example.com.access.log`).
 
+**Latence, si elle est loggée.** Rien à configurer : logpeek la reconnaît après l'User-Agent d'un `combined` étendu
+(`rt=$request_time urt="$upstream_response_time"`, ou les deux valeurs nues), dans le JSON Nginx (`request_time`,
+`upstream_response_time`), Caddy (`duration`) et Traefik (`Duration`, `OriginDuration`, ou `12ms` en fin de ligne CLF).
+Une 5e carte affiche alors p95, p50 et p95 du backend, recalculés à chaque filtre ; un p95 ≥ 1 s et ×3 devient un
+verdict (« backend » ou « clients lents / réseau »). Sans ces champs : ni carte, ni colonne, ni 0. Les percentiles
+viennent d'un histogramme (±12 %). `%D` d'Apache est un entier sans unité : passer par `--format` après conversion.
+
+```nginx
+log_format timed '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
+                 '"$http_referer" "$http_user_agent" rt=$request_time urt="$upstream_response_time"';
+```
+
 ## Dans la page : 2 secondes, 3 clics
 
 Écran d'analyse (les 5 facettes tiennent en 1280×800, sans scroll) :
 
 ```
-logpeek  DÉMO · données fictives  3 sites · toute la période · 9 488 requêtes      Quitter la démo  ↻ Relire  Exporter
+logpeek  DÉMO · 3 sites · toute la période · 9 488 requêtes   Quitter la démo  ↻ Relire  Copier le post-mortem  Exporter
 ▲ CAUSE crawl Meta · meta-externalagent ×999+ · 94 % → EFFETS 5xx 45 % · 1/3 vhosts                    [Isoler ↵]
-  ◆ UA déclaré · non vérifié · 100 % du trafic de la fenêtre · 1 698 réponses 5xx
+  ◆ UA déclaré · non vérifié · 100 % du trafic de la fenêtre · 1 698 réponses 5xx   (▲ 4 sondes · 1 IP)
 Filtrer… (/)  [14:05–14:25 ×] [+ vhost: boutique.example.com ×] [− classe: bot-search ×]       Effacer ⇧Esc
 VOLUME · valeur · % du total · ×baseline   DÉBIT   ERREURS   ORIGINES
 TIMELINE [● Pic 1][Tout]   silhouette fantôme = trafic total, devant = trafic filtré (2xx 3xx 4xx 5xx)
@@ -102,15 +114,18 @@ Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison im
 
 - **Verdict** `CAUSE → EFFETS` calculé contre une baseline explicite (« ×14 vs 40 min avant » : même durée juste
   avant la sélection, hors pics ; à défaut la médiane de la fenêtre). Le pire pic est pré-sélectionné (chip de période).
-  Scénarios : crawl storm, flood L7 (mono-source, brute-force `POST wp-login|xmlrpc`), panne backend, scanner
-  (un **200 sur `/.env`, `/.git`…** passe en tête, `✕`), boucle de redirections.
+  Scénarios : crawl storm, flood L7 (mono-source), brute-force d'authentification, panne backend, scanner
+  (un **200 sur `/.env`, `/.git`…** passe en tête, `✕`), latence, boucle de redirections.
+- **Sondes** : pastille `▲ N sondes · N IP` sous le verdict, absente s'il n'y en a pas. Un clic = `+ sondes: toutes`.
+  Voir [Sondes et brute-force](#sondes-et-brute-force).
+- **Copier le post-mortem** : voir [Post-mortem](#post-mortem-markdown).
 - **Chips** : `+` inclure (fond mauve), `−` exclure (bordure orange pointillée), chip gris = période. Plusieurs valeurs d'une
   même dimension : **OU** ; dimensions différentes : **ET** ; exclusions : **ET NON**. Clic sur `+`/`−` : inverser ;
   `×` : retirer. Résultat vide : le dernier chip est désigné, `Esc` le retire. L'état vit dans le fragment d'URL
   (lien partageable).
 - **4 KPI** recalculés à chaque filtre : valeur · % du total de la même fenêtre · ×baseline du même filtre. Clic sur
-  `5xx` → `+ code: 5xx` ; clic sur Origines → bots seuls, `Alt+clic` → humains seuls. Bande passante et latence ne
-  sont pas dans le format de log actuel : « non loggé » au survol, jamais 0.
+  `5xx` → `+ code: 5xx` ; clic sur Origines → bots seuls, `Alt+clic` → humains seuls. 5e carte Latence si
+  les logs la portent. Ce qui n'est pas loggé est signalé au survol, jamais affiché à 0.
 - **Timeline** : glisser = plage, clic sur un pic = pic entier, double-clic = tout. Ligne de lecture fixe dessous.
 - **Facettes** : chaque facette est calculée avec tous les filtres **sauf le sien**. Tri par ×baseline (ce qui a
   changé d'abord), 5 lignes puis `+ N autres` ; le fond de la ligne montre sa part. Clic sur la ligne = inclure ; bouton `−` (au survol ou au focus) ou `Alt+clic` =
@@ -133,7 +148,7 @@ Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison im
 | Reculer d'une couche | `Esc` : bulle whois → panneau → vider la recherche → quitter la recherche → dernier chip | `×` |
 | Tout effacer · annuler | `⇧Esc` (`⌘Esc` macOS) · `Ctrl+Z` (`⌘Z`) | Effacer |
 | Pic N · tout | `1`–`9` · `0` (touches physiques : pas de `⇧` en AZERTY) | pilules `Pic N` |
-| Copier la mitigation · `zgrep` · résumé Markdown | `c` · `Ctrl+⇧L` · `Ctrl+⇧M` | Copier |
+| Copier la mitigation · `zgrep` · post-mortem Markdown | `c` · `Ctrl+⇧L` · `Ctrl+⇧M` | Copier |
 | Relire les logs · commande d'échantillon (10 lignes) | `r` · `l` | ↻ |
 | Toutes les actions et l'aide | `Ctrl+K` (`⌘K`) | Actions |
 
@@ -180,6 +195,37 @@ Classification par **User-Agent déclaré** (`logpeek/data/ua-taxonomy.json`, ve
 - Aucun ASN ni plage IP n'est embarqué : chaque famille porte le badge **« UA déclaré · non vérifié (RDNS/ASN) »**.
   Googlebot, bingbot, Applebot et la supervision ne reçoivent jamais de blocage par UA : l'action proposée est un
   contrôle rDNS, puis un blocage des IP observées si le spoof est confirmé.
+
+## Sondes et brute-force
+
+Une **sonde** est une requête vers un chemin qu'un scanner teste sur n'importe quel serveur (`logpeek/probes.py`) :
+
+| Genre (`probe=`) | Exemples | Compté |
+| --- | --- | --- |
+| `secret` | `/.env`, `/.git/`, `/.aws/`, `/.ssh/`, `*.sql`, `*.bak`, `/backup*.zip` | toujours |
+| `exploit` | `/vendor/phpunit`, `/actuator`, `../` (chemin ou paramètre), `/cgi-bin/`, `${jndi:` | toujours |
+| `auth` | `/wp-login.php`, `/xmlrpc.php`, `/phpmyadmin` | **seulement si refusé** (code ≥ 400) |
+
+Le WordPress ou le phpMyAdmin légitime d'un client répond 200 ou 302 : il n'est jamais signalé. `/actuator/health`,
+`/actuator/prometheus` et `/server-status?auto` (supervision) sont exclus. Un 2xx sur un secret passe en verdict
+critique : à vérifier avec `curl`, une application qui répond 200 à toute URL produit le même code. Un `../` en paramètre est signalé
+par `?file=../*`, sans conserver le chemin visé.
+
+**Brute-force** : une même IP qui envoie au moins 30 `POST` d'authentification à 10/min ou plus, mesuré sur ses minutes
+**actives** (une rafale de 5 min ne se dilue pas dans une fenêtre de 24 h). Pour une connexion ordinaire (`/login`,
+`/api/auth`…), seules les réponses ≥ 400 comptent.
+
+L'action « Fermer les chemins sondés » ne contient que des motifs constants, choisis d'après les chemins vus ; elle ne
+ferme jamais `wp-login.php` (ralenti à 10/min par IP) ni `/.well-known/`. En terminal, `--cli` ajoute une ligne « N sondes »
+et `--json` un objet `probes`, tous deux absents s'il n'y en a pas.
+
+## Post-mortem Markdown
+
+« Copier le post-mortem » (barre du haut, `Ctrl+⇧M` ou `Ctrl+K`) copie un résumé de **la vue affichée** : période et fuseau,
+cause → effets, filtres, chiffres, top sites / bots / codes / pages / IP, sondes, puis la mitigation proposée avec sa
+vérification, son test et son retour arrière. Listes simples (pas de tableau : Slack et Jira ne les rendent pas). Toute
+valeur issue des logs est en `code` : ni lien, ni image, ni mention injectable dans un ticket. Avec
+`--export-mask-ip`, les IP y sont tronquées aussi. Marche également dans un rapport exporté.
 
 ## Whois à la demande
 
@@ -285,7 +331,7 @@ logpeek ne doit jamais charger un serveur de production, ni en CPU, ni en I/O di
 
 `./install.sh` installe `~/.local/bin/logpeek` (sans sudo, relançable ; `LOGPEEK_PREFIX=/opt/x ./install.sh` pour un
 autre préfixe). `logpeek uninstall` (ou `--uninstall`) demande confirmation `o/N` (`-y` pour l'ignorer) et ne
-supprime que ce qu'a créé `install.sh`.
+supprime que ce qu'a créé `install.sh`, plus `~/.cache/logpeek` et `~/.local` s'ils sont vides.
 
 ## Tests
 
@@ -301,7 +347,8 @@ référence en Python pur (avec et sans rollups), la sécurité de l'API (Host, 
 fuzz sans erreur 500), l'autocomplétion et le whois (registre simulé : aucun test ne sort du poste), un parcours
 complet dans un vrai Chromium (ignoré s'il est absent ; `LOGPEEK_CHROME` choisit le binaire, `LOGPEEK_SHOTS=dossier`
 écrit les captures), le cycle de vie de la base (`~/.cache`, `SIGTERM`, `kill -9`), le verrou `set_authorizer`, la
-taxonomie (60 UA), les mitigations (UA hostiles, moteurs de recherche jamais bloqués) et l'UI (zéro vert, zéro Vim).
+taxonomie (60 UA), les sondes, le brute-force et la latence (y compris leur absence totale quand il n'y a rien à
+montrer), le post-mortem copié depuis des logs hostiles, les mitigations (UA hostiles, moteurs de recherche jamais bloqués) et l'UI (zéro vert, zéro Vim).
 `python3 tests/fixtures/bench_facets.py [lignes]` mesure le moteur de filtres. La fixture simule 3 nœuds, 8 vhosts et trois
 incidents (scan, crawler, brute-force `wp-login` + panne d'amont en 502/504), avec uniquement des adresses et
 domaines réservés à la documentation.

@@ -1,8 +1,11 @@
-"""Désinstallation : retire exactement ce que ``install.sh`` crée, et rien d'autre.
+"""Désinstallation : retire exactement ce que ``install.sh`` et logpeek créent, et rien d'autre.
 
 install.sh crée sous ``$LOGPEEK_PREFIX`` (défaut ``$HOME/.local``) :
 - ``share/logpeek/``        (copie du paquet + ``bin/logpeek``)
 - ``bin/logpeek``           (lien symbolique vers ``share/logpeek/bin/logpeek``)
+
+À l'usage, logpeek crée ``~/.cache/logpeek`` (bases de filtres, supprimées à la sortie) : le dossier est retiré s'il
+est vide, donc jamais sous les pieds d'une instance encore en cours.
 """
 
 from __future__ import annotations
@@ -42,6 +45,26 @@ def plan(base: str) -> tuple[list[tuple[str, str]], list[str]]:
     return actions, warnings
 
 
+def _rmdir_if_empty(path: str) -> None:
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _clean_cache() -> None:
+    from .facets import FacetsUnavailable, cache_root, sweep_orphans
+    try:
+        root = cache_root()
+    except FacetsUnavailable:
+        return
+    if os.path.isdir(root) and not os.path.islink(root):
+        sweep_orphans(root)  # bases d'un processus tué ; celles d'un logpeek vivant restent
+        _rmdir_if_empty(root)
+        if os.path.dirname(root) == os.path.join(os.path.expanduser("~"), ".cache"):
+            _rmdir_if_empty(os.path.dirname(root))
+
+
 def uninstall(assume_yes: bool, stdin=None, out=None, err=None) -> int:
     stdin, out, err = stdin or sys.stdin, out or sys.stdout, err or sys.stderr
     base = prefix()
@@ -69,10 +92,10 @@ def uninstall(assume_yes: bool, stdin=None, out=None, err=None) -> int:
         else:
             shutil.rmtree(path)
     for sub in ("bin", "share"):  # dossiers créés par install.sh, retirés seulement s'ils sont vides
-        try:
-            os.rmdir(os.path.join(base, sub))
-        except OSError:
-            pass
+        _rmdir_if_empty(os.path.join(base, sub))
+    if base == os.path.join(os.path.expanduser("~"), ".local"):  # préfixe par défaut ; un préfixe choisi est gardé
+        _rmdir_if_empty(base)
+    _clean_cache()
     print("logpeek désinstallé.", file=out)
     return 0
 

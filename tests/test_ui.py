@@ -164,7 +164,7 @@ class ExportTests(unittest.TestCase):
         self.assertIn("connect-src &#x27;none&#x27;", page)
         self.assertIn("form-action &#x27;none&#x27;", page)
         self.assertIn("instantané de la vue exportée", page)
-        self.assertNotRegex(page, r"<(link|img|iframe)\b")
+        self.assertNotRegex(page, r"<(?!link rel=\"icon\" type=\"image/svg\+xml\" href=\"data:)(link|img|iframe)\b")
         self.assertNotRegex(page, r"(src|href)=\"https?:")
         self.assertNotIn("fbclid", page)
 

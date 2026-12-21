@@ -22,10 +22,12 @@ Sécurité (les logs sont des données hostiles : User-Agent et URL contrôlés 
 
 from __future__ import annotations
 
+import base64
 import copy
 import html
 import ipaddress
 import json
+import re
 import time
 
 from .classify import CLASSES, NON_HUMAN, UNVERIFIED
@@ -34,6 +36,18 @@ PALETTE = {"ink": "#18131f", "ink-raised": "#201927", "ink-high": "#2a2132", "ma
            "mauve-light": "#b999c7", "orange": "#d96542", "orange-hover": "#ed7752", "crit": "#f2555a",
            "text": "#f5f1f4", "text-soft": "#ded6e0", "muted": "#aaa1ae"}
 GLYPHS = {"ok": "●", "info": "◆", "warn": "▲", "crit": "✕"}
+
+
+# Logo (``assets/logo.png``) redessiné sur une grille de 24 px : net à toute densité, sans image externe
+LOGO_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" class="logo" aria-hidden="true">'
+            '<rect x=".5" y=".5" width="23" height="23" rx="6.5" fill="#2a2132" stroke="#69407b"/>'
+            '<rect x="4" y="4" width="7" height="3" rx=".7" fill="#b999c7"/>'
+            '<rect x="4" y="8" width="10" height="3" rx=".7" fill="#69407b"/>'
+            '<rect x="4" y="12" width="16" height="3" rx=".7" fill="#ed7752"/>'
+            '<rect x="4" y="16" width="7" height="3" rx=".7" fill="#b999c7"/></svg>')
+FAVICON = ('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,'
+           + base64.b64encode(LOGO_SVG.encode()).decode() + '">')
+BRAND = f'<span class="brand">{LOGO_SVG}logpeek</span>'
 
 
 def _e(value: object) -> str:
@@ -96,14 +110,32 @@ def mask_report_ips(report: dict) -> dict:
         dims["ip"]["l"] = [_mask(x) for x in dims["ip"]["l"]]
     if out.get("profiles"):
         out["profiles"]["ip"] = {}
+        for prof in (out["profiles"].get("vhost") or {}).values():
+            prof["ip"] = _mask_deep(prof.get("ip") or [])
     verdict = out.get("verdict") or {}
     if verdict.get("line"):
         verdict["line"] = " · ".join(_mask(part) for part in verdict["line"].split(" · "))
     return out
 
 
+_IP_LIKE = re.compile(r"(?<![\w.:])(?:(?:\d{1,3}\.){3}\d{1,3}(?![\w./])|"
+                      r"(?=[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:)[0-9A-Fa-f:.]{3,45}(?![\w:/]))")
+
+
+def _mask_deep(value):
+    """Tronque toute IP d'une structure JSON, où qu'elle soit dans le texte."""
+    if isinstance(value, str):
+        return _IP_LIKE.sub(lambda m: _mask(m.group(0)), value)
+    if isinstance(value, list):
+        return [_mask_deep(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _mask_deep(v) for k, v in value.items()}
+    return value
+
+
 def mask_view(view: dict) -> dict:
-    """Vue exportée avec ``--export-mask-ip`` : IP des facettes tronquées, actions ciblant des IP retirées."""
+    """Vue exportée avec ``--export-mask-ip`` : IP tronquées partout, actions qui citent une IP retirées (une règle
+    sur une IP tronquée viserait des innocents)."""
     out = copy.deepcopy(view)
     ip = (out.get("facets") or {}).get("ip")
     if ip:
@@ -114,14 +146,9 @@ def mask_view(view: dict) -> dict:
             cur["n"] += row["n"]
             cur["share"] = round(cur["share"] + (row.get("share") or 0), 4)
         ip["rows"] = sorted(merged.values(), key=lambda r: -r["n"])
-    out["actions"] = [a for a in out.get("actions", []) if "ip" not in a.get("id", "")]
-    verdict = out.get("verdict") or {}
-    for key in ("line", "facts", "cause", "effects"):
-        if isinstance(verdict.get(key), str):
-            verdict[key] = " ".join(_mask(w) for w in verdict[key].split(" "))
-    for sc in verdict.get("scenarios") or []:
-        sc["facts"] = [" ".join(_mask(w) for w in f.split(" ")) for f in sc.get("facts", [])]
-        sc["cause"] = " ".join(_mask(w) for w in sc.get("cause", "").split(" "))
+    out["actions"] = [a for a in out.get("actions", []) if "ip" not in a.get("id", "") and _mask_deep(a) == a]
+    for key in ("verdict", "sensitive"):
+        out[key] = _mask_deep(out.get(key))
     return out
 
 
@@ -173,6 +200,8 @@ def _header(report: dict, toolbar: dict | None) -> str:
         if src.get("error"):
             chips.append(f'<span class="chip chip-crit" title="{_e(src["error"])}">✕ {_e(src["node"])} illisible</span>')
     tools = ""
+    postmortem = ('<button type="button" class="btn ghost" id="pm-btn" title="Résumé Markdown de la vue affichée, prêt à '
+                  'coller dans un ticket (Ctrl+⇧M)">Copier le post-mortem</button>' if report.get("series") else "")
     if toolbar:
         if toolbar.get("home"):
             tools += ('<a class="btn ghost" href="/accueil" title="Démo, fichier ou serveur SSH">'
@@ -181,11 +210,12 @@ def _header(report: dict, toolbar: dict | None) -> str:
             tools += (f'<form method="post" action="/refresh" class="tools" id="refresh-form"><input type="hidden" '
                       f'name="csrf" value="{_e(toolbar["csrf"])}"><button type="submit" class="btn ghost">↻ Relire '
                       f'<kbd>r</kbd></button></form>')
+        tools += postmortem
         tools += ('<form method="get" action="/export" class="tools" id="export-form">'
                   '<button type="submit" class="btn ghost" title="Rapport HTML autonome, sans chemin local">Exporter'
                   '</button></form>')
-    return (f'<header class="top"><span class="brand">logpeek</span>{"".join(chips)}'
-            f'<span class="grow"></span>{tools}</header>')
+    return (f'<header class="top">{BRAND}{"".join(chips)}'
+            f'<span class="grow"></span>{tools or postmortem}</header>')
 
 
 def _verdict(report: dict) -> str:
@@ -213,7 +243,8 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
     mode = "export" if export else ("live" if toolbar and toolbar.get("live") else "static")
     data = dict(report)
     data["_ui"] = {"mode": mode, "cube": cube, "view": view, "unverified": UNVERIFIED, "classes": list(CLASSES),
-                   "bots": list(NON_HUMAN), "mask_ip": bool(mask_ip), "whois": bool(toolbar)}
+                   "bots": list(NON_HUMAN), "mask_ip": bool(mask_ip or (toolbar or {}).get("mask_ip")),
+                   "whois": bool(toolbar)}
     title = f"logpeek · {' + '.join(report['verdict'].get('badges', []))}"
     body = _header(report, toolbar) + '<div id="banner" class="banner" role="status"></div>' + _verdict(report)
     if export:
@@ -254,6 +285,7 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
 <meta http-equiv="Content-Security-Policy" content="{_e(meta_csp)}">
 <meta name="referrer" content="{referrer}">
 <meta name="color-scheme" content="dark">
+{FAVICON}
 <title>{_e(title)}</title>
 <style nonce="{_e(nonce)}">{_CSS}</style>
 </head>
@@ -286,7 +318,8 @@ border-radius:4px;padding:0 4px;margin-left:4px}
 .top{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:34px}
 .ctx{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .chip-demo{border-color:var(--orange);color:var(--orange-hover);background:transparent;font-weight:700;letter-spacing:.04em;font-size:11px}
-.brand{font:800 20px/1 var(--font-display);letter-spacing:-.02em;margin-right:2px}
+.brand{display:inline-flex;align-items:center;gap:8px;font:800 20px/1 var(--font-display);letter-spacing:-.02em;margin-right:2px}
+.logo{flex:none;display:block}
 .chip{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border:1px solid var(--line-strong);
 border-radius:999px;color:var(--text-soft);font-size:12px;background:var(--ink-raised);white-space:nowrap}
 .chip-crit{border-color:var(--crit);color:var(--crit)}
@@ -325,6 +358,13 @@ border:1px solid var(--line-strong);border-radius:5px;padding:1px 5px}
 .vline{font:650 17px/1.3 var(--font-display);min-width:0}
 .vsub{display:flex;gap:6px 14px;align-items:center;flex-wrap:wrap;color:var(--text-soft);font-size:12.5px;margin:4px 0 0 26px}
 .truth{color:var(--muted)}
+.probe{font:inherit;font-weight:600;color:var(--orange-hover);background:transparent;border:1px solid var(--line-strong);border-radius:999px;
+padding:0 9px;margin:-1px 0;white-space:nowrap}
+button.probe{cursor:pointer}
+button.probe:hover{border-color:var(--orange)}
+button.probe:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px}
+.probe[aria-pressed=true]{background:var(--ink-high);border-color:var(--orange);color:var(--text)}
+.probe.leak{border-color:var(--crit);color:var(--crit)}
 .fbar{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--ink);
 padding:6px 0;border-bottom:1px solid var(--line)}
 .search{position:relative;flex:0 1 230px;min-width:160px}
@@ -348,7 +388,8 @@ border:1px solid var(--mauve-light);background:var(--mauve);color:var(--text)}
 .fchip .x{color:var(--text-soft)}
 .fchip button:focus-visible,.fchip:focus-within{outline:2px solid var(--text);outline-offset:1px}
 .kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px}
-@media (max-width:760px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.kpis.k5{grid-template-columns:repeat(5,minmax(0,1fr))}
+@media (max-width:760px){.kpis,.kpis.k5{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .kpi{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:7px 14px;min-width:0}
 .kpi h3{font:600 10.5px var(--font-sans);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0}
 .kpi .v{display:block;font:700 22px/1.3 var(--font-display);letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -481,7 +522,9 @@ const HCLS = ["2xx", "3xx", "4xx", "5xx", "autre"];
 const HCOL = ["#b999c7", "#aaa1ae", "#d96542", "#f2555a", "#69407b"];
 const GHOST_FILL = "#b999c7", GHOST_OPACITY = 0.14;
 const GLYPH = {ok: "●", info: "◆", warn: "▲", crit: "✕"};
-const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "page", status: "code", method: "méthode", q: "texte"};
+const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "page", status: "code", method: "méthode", probe: "sondes", q: "texte"};
+const PROBE_LABEL = {"*": "toutes", secret: "fichiers secrets", exploit: "failles connues", auth: "admin refusée"};
+const valLabel = (dim, v) => (dim === "probe" && PROBE_LABEL[v]) || v;
 const NO_VHOST = "—";
 const BOTS = new Set(UI.bots || []);
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
@@ -803,13 +846,14 @@ function renderVerdict() {
     if (m[2]) row.append(el("span", "varrow", "→"), el("span", "vtag", "Effets"), el("span", "vline", m[2]));
   } else row.append(el("span", "vline", v.line || ""));
   row.append(el("span", "grow"));
-  if (v.isolate) { const b = btn("btn", "Isoler ", isolate, "Appliquer le filtre du verdict"); b.append(el("kbd", null, "↵")); row.append(b); }
+  if (v.isolate && !Object.entries(v.isolate).every(([d, x]) => (st.inc[d] || []).includes(x))) { const b = btn("btn", "Isoler ", isolate, "Appliquer le filtre du verdict"); b.append(el("kbd", null, "↵")); row.append(b); }
   box.append(row);
   const sub = el("div", "vsub");
   const botish = (v.scenarios || []).some((s) => s.unverified) || ["cls", "fam", "agent", "ua"].some((d) => st.inc[d]);
   if (botish) { const t = el("span", "truth", "◆ " + unverShort()); t.title = R.unverified || UI.unverified; sub.append(t); }
   if (v.facts) sub.append(el("span", null, v.facts));
   for (const o of v.also || []) sub.append(el("span", null, "+ " + o));
+  const pt = probeTag(); if (pt) sub.append(pt);
   if (R.ignored && R.ignored.length) sub.append(el("span", "warn-l", "▲ filtres non appliqués ici : " + R.ignored.join(", ")));
   if (v.empty || (R.totals && R.totals.n === 0)) {
     const last = order[order.length - 1];
@@ -819,12 +863,25 @@ function renderVerdict() {
   }
   if (sub.childNodes.length) box.append(sub);
 }
+const probesSeen = () => (R.sensitive ? R.sensitive.probes : R.local ? D.probes : null) || null;
+const topProbes = () => (R.sensitive ? R.sensitive.hits : ((D.probes || {}).paths || []).map(([v, n, ok, leak]) => ({v, n, ok, secret: leak}))) || [];
+function probeTag() {                                                      // absent s'il n'y a aucune sonde
+  const p = probesSeen(), on = (st.inc.probe || []).includes("*");
+  if (!p || !p.n) return null;
+  const leak = topProbes().find((h) => h.secret && h.ok), s = p.n > 1 ? "s" : "";
+  const text = (leak ? "✕ " : "▲ ") + nf(p.n) + " sonde" + s + " · " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP" + (p.ok ? " · " + nf(p.ok) + " en 2xx" : "");
+  const tip = "Chemins sensibles visés : " + topProbes().slice(0, 5).map((h) => h.v + " ×" + nf(h.n)).join(", ");
+  if (R.local) { const t = el("span", "probe" + (leak ? " leak" : ""), text); t.title = tip; return t; }     // vue figée : pas de filtre
+  const b = btn("probe" + (leak ? " leak" : ""), text, () => addFilter("probe", "*", false), tip + " · clic : " + (on ? "retirer le filtre" : "voir seulement les sondes"));
+  b.setAttribute("aria-pressed", String(on));
+  return b;
+}
 function unverShort() { return String(R && R.unverified || UI.unverified || "").replace(/\s*\(.*\)\s*$/, ""); }
 function chipName(key) {
   if (key === "time") return "période";
   if (key === "q") return "texte « " + st.q + " »";
   const [side, dim, ...v] = key.split("|");
-  return (side === "exc" ? "− " : "+ ") + DIM_LABEL[dim] + ": " + v.join("|");
+  return (side === "exc" ? "− " : "+ ") + DIM_LABEL[dim] + ": " + valLabel(dim, v.join("|"));
 }
 function isolate() {
   const f = R && R.verdict && R.verdict.isolate;
@@ -853,7 +910,7 @@ function renderChips() {
     const c = el("span", "fchip" + (neg ? " neg" : ""));
     c.dataset.side = side; c.dataset.dim = dim;
     const pre = btn("pre", neg ? "−" : "+", () => invertDim(side, dim), "Inverser inclure / exclure (i)");
-    c.append(pre, el("span", "lab", DIM_LABEL[dim] + ": " + st[side][dim].join(", ")), btn("x", "×", () => removeDim(side, dim), "Retirer (Esc retire le dernier)"));
+    c.append(pre, el("span", "lab", DIM_LABEL[dim] + ": " + st[side][dim].map((v) => valLabel(dim, v)).join(", ")), btn("x", "×", () => removeDim(side, dim), "Retirer (Esc retire le dernier)"));
     c.title = (neg ? "ET NON " : "") + DIM_LABEL[dim] + " ∈ {" + st[side][dim].join(" OU ") + "}";
     box.append(c);
   }
@@ -862,6 +919,7 @@ function renderChips() {
 }
 function renderKpis() {
   const box = $("kpis"); box.replaceChildren();
+  box.classList.toggle("k5", (R.kpis || []).length === 5);                 // latence : seulement si elle est loggée
   for (const k of R.kpis || []) {
     const card = el("div", "kpi k-" + (k.level || "info"));
     card.append(el("h3", null, k.title));
@@ -1052,7 +1110,7 @@ function facetCard(f) {
         const sw = el("i", "sw"); sw.style.background = HCOL[k]; prefix = sw;
       }
       if (f.id === "ip" && st.net !== "ip" && r.v !== "non-IP") value = r.v;
-      const row = frow(f.dim, value, f.id === "vhost" && r.v === NO_VHOST ? "sans vhost" : r.v, r, {prefix});
+      const row = frow(f.dim, value, f.id === "vhost" && r.v === NO_VHOST ? "sans vhost" : r.v, r, {prefix, suffix: r.probe ? el("span", "tag", "sonde") : null});
       if (f.id === "uri" && r.variants) row.firstChild.title = r.v + " · " + nf(r.variants) + " variantes · clic : inclure · − : exclure";
       if (f.id === "ip") addWhois(row, r.v);
       body.append(row);
@@ -1229,14 +1287,60 @@ function findTab(name) {
 }
 function copyZgrep() { const [a, t] = findTab("Vérifier"); if (t) copy(t.code, "zgrep"); else toast("◆ Pas de commande de vérification"); }
 function openSample() { const [a] = findTab("Échantillon"); if (a) togglePanel(a, "Échantillon"); else toast("◆ Échantillon : disponible avec la base de filtres"); }
-function markdown() {
-  const lines = ["## logpeek · " + (R.window && R.window.label || ""), "", "**" + ((R.verdict && R.verdict.line) || "") + "**", ""];
-  const chips = order.map(chipName); if (chips.length) lines.push("Filtres : " + chips.join(" · "), "");
-  for (const k of R.kpis || []) lines.push("- " + k.title + " : " + k.value + " · " + (k.sub || "") + " · " + (k.ratio_label || ""));
-  const a = primary();
-  if (a) { const t = a.tabs.find((x) => x.name === defaultTab(a)); lines.push("", "Action : " + a.title, "", "```", t.code, "```"); }
-  copy(lines.join("\n"), "résumé Markdown");
+// ------------------------------------------------------------------ post-mortem Markdown (vue affichée, valeurs hostiles neutralisées)
+const mdCode = (v) => "`" + String(v).replace(/`/g, "'").replace(/\s+/g, " ").trim() + "`";       // ni lien, ni image, ni mention possibles
+function mdBlock(text) {
+  let fence = "```"; while (text.includes(fence)) fence += "`";
+  return [fence, text, fence];
 }
+function maskIps(text) {                                                    // --export-mask-ip : /24 et /48
+  return text.replace(/(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}(?![\d./])/g, "$1.0/24")
+    .replace(/(?<![\w:])(?=[0-9a-f:]*:[0-9a-f:]*:)[0-9a-f]{1,4}:[0-9a-f:]+(?![\w:/])/gi, (ip) => ip.split("::")[0].split(":").slice(0, 3).join(":") + "::/48");
+}
+function postmortem() {
+  const w = R.window || {}, v = R.verdict || {}, F = R.facets || {}, tot = R.totals || {}, out = [];
+  const day = (ts) => dm(ts) + "/" + dt(ts).getUTCFullYear(), tz = (TZ < 0 ? "-" : "+") + pad(Math.floor(Math.abs(TZ) / 3600)) + ":" + pad(Math.floor(Math.abs(TZ) % 3600 / 60));
+  const from = w.from || T0, to = w.to || tsOf(N), sameDay = day(from) === day(to - 1);
+  const when = day(from) + " " + hm(from) + " → " + (sameDay ? "" : day(to) + " ") + hm(to) + " (UTC" + tz + ")";
+  const m = /^CAUSE (.*?)(?: → EFFETS (.*))?$/.exec(v.line || "");
+  const top = (title, rows, line, n) => { if (rows.length) out.push("", "**" + title + "**", ...rows.slice(0, n || 5).map((r) => "- " + line(r))); };
+  const part = (r) => " : " + nf(r.n) + " req (" + pct(r.share || 0) + ")";
+  out.push("## Post-mortem · " + when, "");
+  if (m) { out.push("- **Cause** : " + mdCode(m[1])); if (m[2]) out.push("- **Effets** : " + mdCode(m[2])); }
+  else out.push("- **Constat** : " + mdCode(v.line || "aucune requête"));
+  for (const o of v.also || []) out.push("- **Aussi** : " + mdCode(o));
+  for (const f of (v.scenarios || []).flatMap((s) => s.facts || []).slice(0, 4)) out.push("- Détail : " + mdCode(f));
+  out.push("- Référence : " + ((R.baseline || {}).label || "aucune"));
+  out.push("- Filtres : " + (order.filter((k) => k !== "time").map((k) => mdCode(chipName(k))).join(" · ") || "aucun"));
+  if (!D.demo) out.push("- Sources : " + (D.nodes || []).map(mdCode).join(", ")); else out.push("- Sources : démo, données fictives");
+  if (R.ignored && R.ignored.length) out.push("- Attention : filtres non appliqués à cette vue figée : " + R.ignored.join(", "));
+  out.push("", "**Chiffres**");
+  for (const k of R.kpis || []) out.push("- " + k.title + " : " + [k.value, k.sub, k.ratio_label && !k.ratio_label.startsWith("—") ? k.ratio_label : ""].filter(Boolean).join(" · "));
+  const note = (f) => (F[f] && F[f].note ? " (" + F[f].note + ")" : "");
+  top("Sites touchés", ((F.vhost || {}).rows || []).filter((r) => r.v !== NO_VHOST), (r) => mdCode(r.v) + part(r) + (r.cls && r.cls[3] ? " · 5xx " + pct(r.cls[3] / r.n) : ""));
+  top("Bots et User-Agents (" + unverShort() + ")", (F.bot || {}).rows || [], (r) => mdCode(r.v) + " " + r.cls + part(r));
+  top("Codes HTTP", (F.status || {}).rows || [], (r) => mdCode(r.v) + part(r), 6);
+  top("Pages les plus appelées" + note("uri"), (F.uri || {}).rows || [], (r) => mdCode(r.v) + part(r));
+  top("IP / réseaux" + note("ip"), (F.ip || {}).rows || [], (r) => mdCode(r.v) + part(r) + (WHO.has(r.v) ? " · " + mdCode(whoLabel(r.v)) : ""));
+  const p = probesSeen();
+  if (p && p.n) {
+    top("Sondes de chemins sensibles : " + nf(p.n) + " req, " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP, " + nf(p.ok) + " en 2xx" + (R.sensitive ? "" : " (toute la période)"), topProbes(),
+      (h) => mdCode(h.v) + " : " + nf(h.n) + " req" + (h.ok ? " · **" + nf(h.ok) + " en 2xx" + (h.secret ? ", fuite à vérifier" : "") + "**" : " · aucun 2xx"));
+  }
+  const acts = (R.actions || []).filter((a) => !(UI.mask_ip && a.id.includes("ip"))), a = acts[0];
+  if (a && tot.n) {
+    const t = a.tabs.find((x) => x.name === defaultTab(a)), check = a.tabs.find((x) => x.name === "Vérifier");
+    out.push("", "**Mitigation proposée, à valider avant application : " + a.title.replace(/[`*_[\]<>|@]/g, " ") + "**", ...mdBlock(t.code));
+    if (check && check !== t) out.push("Vérifier dans les logs :", ...mdBlock(check.code));
+    if (a.test && a.test !== t.code && !(check && check.code === a.test)) out.push("Tester :", ...mdBlock(a.test));
+    if (a.rollback && a.rollback !== "—") out.push("Retour arrière : " + mdCode(a.rollback));
+    if (a.warning) out.push("", "Attention : " + a.warning.replace(/[`*_[\]<>|@]/g, " "));
+  }
+  out.push("", "logpeek " + D.version + " · chiffres issus des access logs, lecture seule");
+  const text = out.join("\n") + "\n";
+  return UI.mask_ip ? maskIps(text) : text;
+}
+function copyPostmortem() { if (R) copy(postmortem(), "post-mortem Markdown"); }
 function reloadLogs() { const f = $("refresh-form"); if (f) f.requestSubmit(); else toast("◆ Relecture : UI locale seulement"); }
 
 // ------------------------------------------------------------------ recherche (/) et suggestions
@@ -1247,6 +1351,7 @@ function localCandidates(text) {
   const add = (dim, v) => { if (String(v).toLowerCase().includes(t) && !out.some((o) => o.dim === dim && o.v === v)) out.push({dim, v}); };
   for (const c of UI.classes || []) add("cls", c);
   add("cls", "bot-*"); add("cls", "human-*");
+  if (probesSeen() && !R.local) for (const v of Object.keys(PROBE_LABEL)) if (("sondes " + PROBE_LABEL[v]).includes(t)) out.push({dim: "probe", v});
   for (const s of ["2xx", "3xx", "4xx", "5xx", "404", "429", "444", "499", "502", "503", "504"]) add("status", s);
   const F = R && R.facets || {};
   for (const r of (F.vhost || {}).rows || []) add("vhost", r.v);
@@ -1260,7 +1365,7 @@ function showSugg(items) {
   sugg.replaceChildren();
   items.forEach((it, k) => {
     const b = btn(null, null, (ev) => pick(k, ev.altKey));
-    b.append(el("span", "d", DIM_LABEL[it.dim]), el("span", null, it.v));
+    b.append(el("span", "d", DIM_LABEL[it.dim]), el("span", null, valLabel(it.dim, it.v)));
     b.setAttribute("role", "option"); b.setAttribute("aria-selected", String(k === suggSel));
     b.tabIndex = -1; sugg.append(b);
   });
@@ -1330,7 +1435,7 @@ const KEYMAP = [
   {keys: "1–9 · 0", label: "Aller au pic N · tout", run: null},
   {keys: "c", label: "Copier la mitigation", run: () => copyPrimary()},
   {keys: MODK + "+⇧L", label: "Copier la vérification zgrep", run: copyZgrep},
-  {keys: MODK + "+⇧M", label: "Copier le résumé Markdown", run: markdown},
+  {keys: MODK + "+⇧M", label: "Copier le post-mortem Markdown (ticket Linear, Jira, Slack)", run: copyPostmortem},
   {keys: "r", label: "Relire (UI locale)", run: reloadLogs},
   {keys: "l", label: "Échantillon de lignes brutes (commande, 10 lignes)", run: openSample},
   {keys: MODK + "+K", label: "Actions et aide", run: null},
@@ -1411,7 +1516,7 @@ document.addEventListener("keydown", (ev) => {
     ev.preventDefault(); escLayer(); return;
   }
   if (mod && ev.shiftKey && !ev.altKey && lower === "l") { ev.preventDefault(); copyZgrep(); return; }
-  if (mod && ev.shiftKey && !ev.altKey && lower === "m") { ev.preventDefault(); markdown(); return; }
+  if (mod && ev.shiftKey && !ev.altKey && lower === "m") { ev.preventDefault(); copyPostmortem(); return; }
   if (typing) return;                                   // touches seules neutralisées pendant la saisie
   if (mod && !ev.shiftKey && !ev.altKey && lower === "z") { ev.preventDefault(); undo(); return; }
   if (mod || (ev.altKey && key !== "Enter") || !$("palette").hidden) return;
@@ -1440,6 +1545,7 @@ document.addEventListener("keydown", (ev) => {
 
 // ------------------------------------------------------------------ démarrage
 if (IS_MAC && $("modk")) $("modk").textContent = "⌘K";
+$("pm-btn").addEventListener("click", copyPostmortem);
 const legend = $("legend");
 HCLS.slice(0, 4).forEach((c, k) => { const i = el("i"); i.style.background = HCOL[k]; legend.append(el("span", null, i, c)); });
 { const i = el("i"); i.style.background = "rgb(185 153 199 / 0.28)"; legend.append(el("span", null, i, "trafic total")); }
@@ -1472,7 +1578,7 @@ def render_home(*, nonce: str, csrf: str, error: str | None = None, current: boo
     flash = (f'<div class="flash" role="alert"><b>✕ Lecture impossible.</b> {_e(error)}</div>' if error else "")
     back = ('<a class="btn ghost" href="/">← Revenir à l\'analyse</a>' if current else "")
     body = f"""
-<header class="htop"><span class="brand">logpeek</span><span class="grow"></span>{back}</header>
+<header class="htop">{BRAND}<span class="grow"></span>{back}</header>
 <main class="home">
   <h1>Qu'est-ce qui brûle sur ton serveur&nbsp;?</h1>
   <p class="lede">Choisis une source. Lecture seule&nbsp;: rien n'est modifié, tes logs ne quittent pas ta machine.</p>
@@ -1542,6 +1648,7 @@ def render_home(*, nonce: str, csrf: str, error: str | None = None, current: boo
 <meta http-equiv="Content-Security-Policy" content="{_e(csp(nonce, forms=True, connect=True))}">
 <meta name="referrer" content="same-origin">
 <meta name="color-scheme" content="dark">
+{FAVICON}
 <title>logpeek · accueil</title>
 <style nonce="{_e(nonce)}">{_CSS}{_HOME_CSS}</style>
 </head>

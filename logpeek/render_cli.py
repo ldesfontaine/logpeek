@@ -7,6 +7,7 @@ import os
 import time
 
 from .analyzer import fmt_factor, fmt_int, fmt_pct
+from .latency import fmt_ms
 
 # Palette perso en couleurs 24 bits (aucun vert) ; désactivée hors TTY ou avec NO_COLOR.
 _RGB = {"ok": (185, 153, 199), "warn": (217, 101, 66), "crit": (242, 85, 90), "info": (170, 161, 174),
@@ -66,6 +67,18 @@ def render(report: dict, color: bool = False) -> str:
     out.append("")
     out.append(p(sparkline(series["total"]), "ok") + "  " + p(span, "muted"))
     out.append(p(f"médiane {fmt_int(totals['median_rpm'])} req/min · max {fmt_int(totals['max_rpm'])} req/min", "muted"))
+    lat, seen = report.get("latency"), report.get("probes")
+    if lat:
+        out.append(p(f"latence médiane {fmt_ms(lat['p50'])} · p95 {fmt_ms(lat['p95'])} · p99 {fmt_ms(lat['p99'])}"
+                     + (f" · backend p95 {fmt_ms(lat['up95'])}" if lat["up95"] is not None else ""), "muted"))
+    if seen:
+        leak = next((row for row in seen["paths"] if row[2] and row[3]), None)
+        level = "crit" if leak else "warn"
+        out.append(p(f"{_ICON[level]} {fmt_int(seen['n'])} sonde{'s' if seen['n'] > 1 else ''}", level, True)
+                   + f" de {fmt_int(seen['ips'])} IP · "
+                   + (p(f"200 sur {_cut(leak[0], 44)} ({fmt_int(leak[2])}×) : fuite probable", "crit") + " · " if leak
+                      else "")
+                   + p(" · ".join(f"{_cut(row[0], 32)} ×{fmt_int(row[1])}" for row in seen["paths"][:4]), "muted"))
     for peak in report["peaks"]:
         factor = fmt_factor(peak["factor"]) if peak.get("factor") else ""
         day = time.strftime("%d/%m", time.gmtime(peak["start"] + tz))
@@ -75,7 +88,7 @@ def render(report: dict, color: bool = False) -> str:
                        f"{' + '.join(peak['badges'])} · vs {peak['ref']['label']}", "muted"))
         for f in peak["findings"]:
             key, label = p(f"{f['key']:<10}", f["level"]), _cut(f["label"], 44)
-            out.append(f"  {key} {label:<45} {f['main']:<22} {p(f['sub'], 'muted')}")
+            out.append(f"  {key} {label:<45} {f['main']:<22} {p(f['sub'] + (' · sonde' if 'sonde' in f['tags'] else ''), 'muted')}")
     out.append("")
     for dim, title in (("ip", "Top IPs"), ("req", "Top URLs"), ("vhost", "Top vhosts"), ("status", "Codes")):
         rows = report["top"].get(dim, [])[:5]

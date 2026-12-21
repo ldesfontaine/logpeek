@@ -4,14 +4,16 @@ Entrée : un contexte ``ctx`` calculé par le moteur de facettes pour la vue fil
 ``w`` (totaux de la fenêtre W), ``b`` (baseline B ou ``None``), ``facets`` (lignes ``{v, n, b, share…}``),
 ``sensitive`` (URI sensibles par code), ``base_label`` (libellé explicite de la baseline, décision D11).
 
-Scénarios P0 (cumulables) : 1 crawl storm · 2 flood L7 · 3 panne backend · 4 scanner · 6 redirections.
-La bande passante (5) et la latence exigent des champs absents du parser : jamais affichées à 0 (D15).
+Scénarios P0 (cumulables) : 1 crawl storm · 2 flood L7 · 3 panne backend · 4 scanner · 5 latence · 6 redirections.
+La latence n'existe que si les logs la portent (``request_time``) ; sans elle, et pour la bande passante, rien n'est
+affiché à 0 (D15).
 """
 
 from __future__ import annotations
 
 from .analyzer import fmt_factor, fmt_int, fmt_pct
 from .classify import NON_HUMAN, UNVERIFIED
+from .latency import fmt_ms
 
 GLYPH = {"ok": "●", "info": "◆", "warn": "▲", "crit": "✕"}
 LEVEL_ORDER = {"crit": 0, "warn": 1, "info": 2, "ok": 3}
@@ -106,7 +108,13 @@ def scenarios(ctx: dict) -> list[dict]:
                           "cause": f"flood {top['v']} {_x(x)} · {fmt_pct(share)}", "effects": effects_5xx,
                           "facts": sub, "filter": {"uri": top["v"]}})
     bf = (ctx.get("sensitive") or {}).get("post_bf", 0) / w_min
-    if bf >= 100:
+    single = (ctx.get("sensitive") or {}).get("bf")
+    if single and single["per_min"] >= 10:  # mesuré en minutes actives : visible même sur une fenêtre de 24 h
+        found.append({"id": 2, "name": "bruteforce", "level": "crit" if single["per_min"] >= 60 else "warn",
+                      "cause": f"brute-force {single['uri']} {fmt_int(single['per_min'])}/min depuis {single['ip']}",
+                      "effects": effects_5xx, "facts": [f"{fmt_int(single['n'])} POST"],
+                      "filter": {"ip": single["ip"], "uri": single["uri"]}})
+    elif bf >= 100:
         found.append({"id": 2, "name": "bruteforce", "level": "crit",
                       "cause": f"brute-force POST wp-login / xmlrpc {fmt_int(bf)}/min", "effects": effects_5xx,
                       "facts": [], "filter": {"uri": "/wp-login.php", "method": "POST"}})
@@ -119,7 +127,7 @@ def scenarios(ctx: dict) -> list[dict]:
             if xr is not None and xr <= 1.5:
                 found.append({"id": 3, "name": "backend", "level": "crit",
                               "cause": f"panne backend · 5xx {fmt_pct(share5)} (B {fmt_pct(b5)})",
-                              "effects": f"{vh5}/{vh_total} vhosts", "facts": [f"latence : {NOT_LOGGED}"],
+                              "effects": f"{vh5}/{vh_total} vhosts", "facts": [_latency_fact(w, b)],
                               "filter": {"status": "5xx"}})
             elif xr is not None and xr > 3 and not any(s["id"] in (1, 2) for s in found):
                 found.append({"id": 3, "name": "backend", "level": "warn",
@@ -136,12 +144,24 @@ def scenarios(ctx: dict) -> list[dict]:
         h = leaked[0]
         found.append({"id": 4, "name": "scanner", "level": "crit", "priority": True,
                       "cause": f"✕ 200 sur {h['v']} ({fmt_int(h['ok'])}×) : fuite probable",
-                      "effects": "secret servi : rotation immédiate", "facts": [], "filter": {"uri": h["v"]}})
+                      "effects": "vérifier avec curl, puis révoquer le secret", "facts": [], "filter": {"uri": h["v"]}})
     elif (s4 >= 0.30 and not status_filtered) or sum(h["n"] for h in hits if h.get("secret")) >= 20:
-        probes = sum(h["n"] for h in hits)
+        probes = ((ctx.get("sensitive") or {}).get("probes") or {}).get("n") or sum(h["n"] for h in hits)
         found.append({"id": 4, "name": "scanner", "level": "warn",
-                      "cause": f"scanner · 403/404 {fmt_pct(s4)}" + (f" · {fmt_int(probes)} sondes sensibles" if probes else ""),
-                      "effects": "", "facts": [h["v"] for h in hits[:3]], "filter": {"status": "404"}})
+                      "cause": f"scanner · 403/404 {fmt_pct(s4)}" + (f" · {fmt_int(probes)} sonde{'s' if probes > 1 else ''}" if probes else ""),
+                      "effects": "", "facts": [h["v"] for h in hits[:3]],
+                      "filter": {"probe": "*"} if hits else {"status": "404"}})
+
+    # 5. latence : p95 ≥ 1 s et ≥ ×3 vs B (seulement si elle est loggée)
+    lat, lat_b = w.get("latency"), (b or {}).get("latency")
+    if lat and lat_b and lat["n"] >= 50 and lat["p95"] >= 1000 and lat["p95"] >= 3 * max(lat_b["p95"], 1):
+        upstream = lat["up95"] is not None and lat["up95"] >= 0.7 * lat["p95"]
+        found.append({"id": 5, "name": "latency", "level": "warn",
+                      "cause": f"latence p95 {fmt_ms(lat['p95'])} {fmt_factor(lat['p95'] / max(lat_b['p95'], 1))}",
+                      "effects": effects_5xx, "facts": ["temps passé dans le backend" if upstream else
+                                                       "backend non mesuré" if lat["up95"] is None else
+                                                       "hors backend : clients lents ou réseau"],
+                      "filter": None})
 
     # 6. redirections : 3xx ≥ 30 % d'un vhost et ≥ ×5, ou vhost sans aucun 2xx
     for r in ([] if status_filtered else vh_rows):
@@ -158,6 +178,13 @@ def scenarios(ctx: dict) -> list[dict]:
             break
     found.sort(key=lambda s: (not s.get("priority"), LEVEL_ORDER[s["level"]]))
     return found
+
+
+def _latency_fact(w: dict, b: dict) -> str:
+    lat, before = w.get("latency"), b.get("latency")
+    if not lat:
+        return f"latence : {NOT_LOGGED}"
+    return f"latence p95 {fmt_ms(lat['p95'])}" + (f" (avant : {fmt_ms(before['p95'])})" if before else "")
 
 
 def evaluate(ctx: dict) -> dict:
@@ -200,7 +227,8 @@ def _facts(ctx: dict) -> str:
 
 
 def kpis(ctx: dict) -> list[dict]:
-    """4 cartes « valeur · % du global (même fenêtre) · ×baseline (même filtre) » (décision D10)."""
+    """4 cartes « valeur · % du global (même fenêtre) · ×baseline (même filtre) » (décision D10), et une 5e, la
+    latence, seulement si les logs la portent."""
     w, b = ctx["w"], ctx.get("b")
     label = ctx.get("base_label") or "baseline"
     n = w.get("n") or 0
@@ -220,7 +248,7 @@ def kpis(ctx: dict) -> list[dict]:
     mitigated = sum((w.get("codes") or {}).get(c, 0) for c in ("444", "429"))
     level5 = "crit" if share5 >= 0.05 else "warn" if share5 >= 0.01 else "ok"
     bots = (w.get("bots_n") or 0) / n if n else 0
-    return [
+    cards = [
         {"id": "volume", "title": "Volume", "value": f"{fmt_int(n)} req", "level": "info",
          "sub": f"{fmt_pct(n / g) if g else '—'} du total", "ratio": _json_ratio(x_vol),
          "ratio_label": f"{_x(x_vol)} vs {label}" if x_vol is not None else f"— ({label})"},
@@ -234,5 +262,15 @@ def kpis(ctx: dict) -> list[dict]:
         {"id": "origins", "title": "Origines", "value": f"{fmt_int(w.get('ips', 0))} IP · {'≥ ' if w.get('nets_capped') else ''}{fmt_int(w.get('nets', 0))} réseau{'x' if w.get('nets', 0) > 1 else ''}",
          "level": "info", "click": {"cls": "bot-*"}, "alt_click": {"cls": "human-*"},
          "sub": f"{fmt_pct(bots)} bots · {w.get('vhosts_hit', 0)}/{w.get('vhosts_total', 0)} vhosts",
-         "ratio": None, "ratio_label": "", "note": "bande passante : " + NOT_LOGGED},
+         "ratio": None, "ratio_label": "", "note": "" if w.get("latency") else "bande passante : " + NOT_LOGGED},
     ]
+    lat, before = w.get("latency"), (b or {}).get("latency")
+    if lat:
+        x = lat["p95"] / before["p95"] if before and before["p95"] >= 1 else None
+        cards.append({"id": "latency", "title": "Latence", "value": f"p95 {fmt_ms(lat['p95'])}",
+                      "level": "warn" if x and x >= 3 and lat["p95"] >= 1000 else "info",
+                      "sub": f"p50 {fmt_ms(lat['p50'])}" + (f" · backend p95 {fmt_ms(lat['up95'])}"
+                                                               if lat["up95"] is not None else ""),
+                      "ratio": round(x, 2) if x else None, "ratio_label": f"{_x(x)} vs {label}" if x else "",
+                      "note": f"request_time, percentiles à ±12 % · p99 {fmt_ms(lat['p99'])}"})
+    return cards

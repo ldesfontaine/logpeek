@@ -13,7 +13,11 @@ Un enregistrement est un tuple ``(ts, node, vhost, ip, method, path, status, ua,
 ``path`` est l'URI **normalisée** au parsing (décision D7) : paramètres de tracking retirés (``fbclid``,
 ``utm_*``…), clés de query conservées et triées, valeurs masquées en ``*``, segments variables remplacés par
 ``{n}``, ``{uuid}`` et ``{hex}``. La valeur brute n'est jamais conservée : ``var`` n'en garde qu'une empreinte
-CRC32 (0 si l'URI était déjà sous forme normale), pour compter les variantes d'un motif.
+CRC32 (0 si l'URI était déjà sous forme normale), pour compter les variantes d'un motif. Seule exception : un
+``../`` dans une valeur (traversée de répertoire) est signalé par ``clé=../*``, sans le chemin visé.
+
+Latence (facultative) : si la ligne porte ``request_time`` / ``upstream_response_time``, le tuple a deux champs de plus,
+``rt`` et ``ut``, en millisecondes entières (``None`` si absent). Les formats standards restent à 9 champs.
 """
 
 from __future__ import annotations
@@ -24,8 +28,10 @@ import re
 import sys
 import zlib
 
+from .probes import TRAVERSAL
+
 FORMATS = ("vhost_combined", "combined", "json")
-TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA, VAR = range(9)
+TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA, VAR, RT, UT = range(11)
 NO_VHOST = "—"
 MAX_FIELD = 300
 MAX_PATH = 160
@@ -141,6 +147,7 @@ def normalize_uri(uri: str) -> tuple[str, int]:
     out = clean(base, MAX_PATH)
     if sep:
         keys = set()
+        climbs = TRAVERSAL.search(query) is not None
         for pair in query.partition("#")[0].split("&"):
             key = pair.partition("=")[0].strip()
             if not key:
@@ -148,10 +155,10 @@ def normalize_uri(uri: str) -> tuple[str, int]:
             low = key.lower()
             if low in TRACKING or low.startswith("utm_"):
                 continue
-            keys.add(_KEY.sub("_", key[:40]))
+            keys.add(_KEY.sub("_", key[:40]) + ("=../*" if climbs and TRAVERSAL.search(pair) else "=*"))
         if keys:
             ordered = sorted(keys)
-            out += "?" + "&".join(k + "=*" for k in ordered[:MAX_QUERY_KEYS]) + ("&…" if len(ordered) > MAX_QUERY_KEYS else "")
+            out += "?" + "&".join(ordered[:MAX_QUERY_KEYS]) + ("&…" if len(ordered) > MAX_QUERY_KEYS else "")
     if out == uri:
         return out, 0
     return out, zlib.crc32(uri.encode("utf-8", "surrogatepass"))
@@ -172,28 +179,73 @@ def vhost_from_filename(name: str) -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------- latence (facultative)
+
+_RT = re.compile(r"\b(?:rt|request_time)[=:]\s?\"?(\d{1,5}(?:\.\d+)?)")
+_UT = re.compile(r"\b(?:urt|upstream_response_time)[=:]\s?\"?(\d[\d., :-]*)")
+_BARE = re.compile(r"(?<![^\s\"])\d{1,5}\.\d{3}(?![^\s\",])")  # Nginx écrit toujours 3 décimales ; $msec (10 chiffres) exclu
+_TRAEFIK_MS = re.compile(r" (\d{1,8})ms$")
+
+
+def _ms(value: object, scale: float = 1000.0) -> int | None:
+    """Durée → millisecondes ; ``0.004, 0.120`` ou ``0.004 : 0.120`` (plusieurs upstreams) → somme."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        total = float(value)
+    else:
+        parts = [p for p in re.split(r"[\s,:]+", str(value).strip()) if p and p != "-"]
+        try:
+            total = sum(float(p) for p in parts) if parts else -1.0
+        except ValueError:
+            return None
+    ms = total * scale
+    return int(ms + 0.5) if 0 <= ms < 1e8 else None  # au-delà d'un jour (ou NaN) : ce n'est pas une durée
+
+
+def _timed(record: tuple, rt: int | None, ut: int | None) -> tuple:
+    """Ajoute la latence si elle est loggée ; upstream seul : il vaut aussi pour la requête."""
+    return record if rt is None and ut is None else (*record, ut if rt is None else rt, ut)
+
+
+def tail_times(tail: str) -> tuple[int | None, int | None]:
+    """Champs ajoutés après l'User-Agent : ``rt=0.120 urt="0.110"``, ``0.120 0.110`` ou Traefik ``… 12ms``."""
+    rt, ut = _RT.findall(tail), _UT.findall(tail)
+    if rt or ut:  # dernière occurrence : un en-tête client loggé avant (X-Forwarded-For) ne peut pas la remplacer
+        return _ms(rt[-1] if rt else None), _ms(ut[-1] if ut else None)
+    bare = _BARE.findall(tail)
+    if bare:  # deux valeurs : la requête dure au moins autant que l'upstream ; trois et plus : ordre inconnu
+        times = [_ms(x) for x in bare]
+        return (max(times), min(times)) if len(times) == 2 else (times[0], None)
+    traefik = _TRAEFIK_MS.search(tail)
+    return (int(traefik.group(1)) if traefik else None), None
+
+
 # --------------------------------------------------------------------------- parseurs de ligne
 
-def _from_clf(groups, offset_g: int, node: str, vhost: str):
+def _from_clf(match, line: str, offset_g: int, node: str, vhost: str):
+    groups = match.groups()
     ip, _user, when, request, status, _size, _ref, ua = groups[offset_g:offset_g + 8]
     ts, tz = parse_clf_time(when)
     method, path, var = split_request(request)
-    return (ts, node, vhost, clean(ip, 64), method, path, int(status), clean(ua or "-"), var), tz
+    record = (ts, node, vhost, clean(ip, 64), method, path, int(status), clean(ua or "-"), var)
+    if ua is not None and match.end() < len(line):  # format étendu ; une ligne standard s'arrête à l'User-Agent
+        record = _timed(record, *tail_times(line[match.end():]))
+    return record, tz
 
 
 def parse_combined(line: str, node: str, vhost: str = NO_VHOST):
     match = RE_COMBINED.match(line)
     if not match:
         return None
-    return _from_clf(match.groups(), 0, node, vhost)
+    return _from_clf(match, line, 0, node, vhost)
 
 
 def parse_vhost_combined(line: str, node: str, vhost: str = NO_VHOST):
     match = RE_VHOST.match(line)
     if not match:
         return None
-    groups = match.groups()
-    return _from_clf(groups, 1, node, clean(groups[0].lower(), 120))
+    return _from_clf(match, line, 1, node, clean(match.group(1).lower(), 120))
 
 
 def _jget(data: dict, *keys: str):
@@ -244,7 +296,13 @@ def parse_json(line: str, node: str, vhost: str = NO_VHOST):
         return None
     if host:
         vhost = clean(str(host).lower().rsplit(":", 1)[0] if str(host).count(":") == 1 else str(host).lower(), 120)
-    return (ts, node, vhost, clean(str(ip), 64), method, path, code, clean(str(ua or "-")), var), tz
+    if "Duration" in data:  # Traefik : nanosecondes
+        rt, ut = _ms(data["Duration"], 1e-6), _ms(data.get("OriginDuration"), 1e-6)
+    else:
+        rt = _ms(_jget(data, "request_time") if not req else data.get("duration"))  # Caddy : secondes
+        ut = _ms(_jget(data, "upstream_response_time"))
+    record = (ts, node, vhost, clean(str(ip), 64), method, path, code, clean(str(ua or "-")), var)
+    return _timed(record, rt, ut), tz
 
 
 PARSERS = {"combined": parse_combined, "vhost_combined": parse_vhost_combined, "json": parse_json}
@@ -253,7 +311,7 @@ PARSERS = {"combined": parse_combined, "vhost_combined": parse_vhost_combined, "
 def compile_custom(pattern: str):
     """Regex à groupes nommés : ``ip``, ``time``, ``status`` et ``request`` (ou ``method`` + ``path``).
 
-    Optionnels : ``vhost``, ``ua``. Retourne une fonction de parsing de ligne.
+    Optionnels : ``vhost``, ``ua``, ``rt`` et ``urt`` (latence totale et upstream, en secondes). Retourne une fonction de parsing de ligne.
     """
     try:
         regex = re.compile(pattern)
@@ -280,8 +338,9 @@ def compile_custom(pattern: str):
             method = clean(fields.get("method") or "-", 10)
             path, var = normalize_uri(fields.get("path") or "-")
         host = fields.get("vhost")
-        return (ts, node, clean(host.lower(), 120) if host else vhost, clean(fields["ip"], 64), method, path,
-                code, clean(fields.get("ua") or "-"), var), tz
+        record = (ts, node, clean(host.lower(), 120) if host else vhost, clean(fields["ip"], 64), method, path,
+                  code, clean(fields.get("ua") or "-"), var)
+        return _timed(record, _ms(fields.get("rt")), _ms(fields.get("urt"))), tz
 
     return parse_custom
 
