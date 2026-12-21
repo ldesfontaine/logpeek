@@ -259,14 +259,23 @@ class _Stream:
 
     def __exit__(self, *exc):
         if self.proc is not None:
+            killed = False
+            if exc[0] is None:
+                # flux lu jusqu'à EOF : laisser ssh se terminer pour récupérer son vrai code de sortie
+                # (sinon un `cat` en échec, ex. permission refusée, serait tué avant d'être vu)
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
             if self.proc.poll() is None:
                 self.proc.kill()
+                killed = True
             self.proc.stdout.close()
             code = self.proc.wait()
             self.stderr.seek(0)
             err = self.stderr.read()
             self.stderr.close()
-            if code not in (0, -9) and exc[0] is None:
+            if exc[0] is None and code != 0 and not (killed and code == -9):
                 raise SourceError("lecture SSH : " + (_first_line(err) if err else f"code {code}"))
         elif self.raw is not None and self.logfile.source.kind == "local":
             self.raw.close()

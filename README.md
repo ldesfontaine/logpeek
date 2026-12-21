@@ -17,8 +17,8 @@ quels codes ont changé), avec pour chaque constat la commande de vérification 
 git clone https://github.com/ldesfontaine/logpeek && cd logpeek && ./install.sh
 ```
 
-Installe `~/.local/bin/logpeek` (sans sudo, relançable). Désinstaller :
-`rm -rf ~/.local/share/logpeek ~/.local/bin/logpeek`.
+Installe `~/.local/bin/logpeek` (sans sudo, relançable). Désinstaller : `logpeek uninstall`
+(ou `logpeek --uninstall`), confirmation o/N, `--yes` / `-y` pour l'ignorer ; ne supprime que ce qu'a créé `install.sh`.
 
 ## Utilisation
 

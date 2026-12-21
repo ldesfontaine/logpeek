@@ -31,6 +31,8 @@ EXAMPLES = """exemples :
   zcat access.log.*.gz | logpeek - --all --json    stdin, JSON pour les scripts
   logpeek web1:/var/log/nginx/ --export rapport.html
 
+désinstaller : logpeek uninstall [--yes]   (retire ce que install.sh a installé)
+
 codes de sortie : 0 calme · 1 pic · 2 pic critique (attaque / 5xx) · 3 sources illisibles · 64 usage"""
 
 
@@ -143,6 +145,10 @@ def _exit_code(report: dict) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] == ["uninstall"] or "--uninstall" in raw:
+        from .uninstall import main as uninstall_main
+        return uninstall_main(raw)
     args = build_parser().parse_args(argv)
     if args.port and not 1024 <= args.port <= 65535:
         print("logpeek : --port entre 1024 et 65535", file=sys.stderr)
