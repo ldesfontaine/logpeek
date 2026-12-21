@@ -42,7 +42,10 @@ class SourceParsingTests(unittest.TestCase):
         self.assertTrue(cmd.startswith("if [ -d /var/log/nginx ]"))
         for word in ("rm ", ">", "tee", "sudo", "mv "):
             self.assertNotIn(word, cmd)
-        self.assertEqual(cat_command("/var/log/nginx/access.log"), "cat -- /var/log/nginx/access.log")
+        cat = cat_command("/var/log/nginx/access.log")
+        self.assertIn("exec nice -n 19 ionice -c 3 cat -- /var/log/nginx/access.log", cat)
+        self.assertIn("else exec nice -n 19 cat -- /var/log/nginx/access.log; fi", cat)
+        self.assertIn("-exec wc -c {} +", cmd)
         with self.assertRaises(SourceError):
             cat_command("/var/log/x; rm -rf /")
         with self.assertRaises(SourceError):
@@ -137,7 +140,9 @@ class LoadingTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)  # 1 listing + 2 lectures
         for call in calls:
             self.assertIn('"--", "ops@web1.example.com"', call)
+        self.assertIn("nice -n 19", calls[1])
         self.assertIn("cat -- ", calls[1])
+        self.assertEqual(report.files[0]["name"], "access.log")
 
     def test_missing_remote_path_is_reported(self):
         fake = os.path.join(self.dir, "ssh")

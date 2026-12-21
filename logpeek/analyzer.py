@@ -6,16 +6,24 @@
 - Diff : sur la fenêtre du pic, part et débit de chaque IP / URL / vhost / UA / code / nœud
   comparés à la période précédente (4 × la durée du pic, 30 min minimum, hors autres pics).
 - Chaque constat porte ses commandes de vérification prêtes à copier (valeurs échappées).
+
+Mémoire bornée : les enregistrements ne sont jamais conservés. ``Aggregator`` les agrège au fil
+de l'eau dans des créneaux de temps (1 min, élargis au-delà de ``MAX_SLOTS``) qui ne gardent
+que des compteurs et un top-K élagué par dimension, et dans des blocs horaires (top global,
+profils, cardinalités). La RAM reste plate quel que soit le nombre de lignes lues.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 import shlex
 import statistics
+import threading
 import time
 from collections import Counter
+from operator import itemgetter
 
 from . import __version__
 from .parser import IP, METHOD, NODE, NO_VHOST, PATH, STATUS, TS, UA, VHOST
@@ -240,13 +248,6 @@ def _pick_step(span_s: int) -> int:
     return STEPS_MIN[-1] * 60
 
 
-def _sum(counters: list[Counter], idx) -> Counter:
-    total: Counter = Counter()
-    for i in idx:
-        total.update(counters[i])
-    return total
-
-
 def detect_peaks(total: list[int], c5: list[int], step_min: float, factor: float) -> tuple[list[tuple[int, int]], float, float]:
     """Fenêtres [a, b] (indices inclus) ; retourne aussi la base (médiane) et le seuil par barre."""
     if len(total) < 10:
@@ -284,70 +285,445 @@ def reference_window(a: int, b: int, n: int, flagged: set[int], step_s: int) -> 
     return after, "après"
 
 
-def analyze(records: list, *, sources: list[dict], window: dict, factor: float = 3.0, fmt: str = "combined",
+
+
+# --------------------------------------------------------------------------- agrégation en flux
+
+SLOT_WIDTHS = (60, 300, 900, 3600, 10800, 43200, 86400)  # chaque largeur divise les pas d'affichage suivants
+MAX_SLOTS = 1500  # créneaux vivants au plus (24 h à la minute)
+SLOT_CAP, SLOT_KEEP = 32, 16  # top-K par créneau et par dimension : élagué à KEEP au-delà de CAP
+VCLS_CAP = 64  # vhosts suivis par créneau (timeline filtrable)
+BLOCK_WIDTH, MAX_BLOCKS = 3600, 48  # blocs du top global / profils, doublés au-delà de MAX_BLOCKS
+TOP_CAP, TOP_KEEP = 384, 192
+PROF_IP_CAP, PROF_IP_KEEP = 96, 48
+PROF_VH_CAP, PROF_VH_KEEP = 64, 32
+PROF_CAP, PROF_KEEP = 16, 8
+DISTINCT_EXACT = 4096  # cardinalité exacte jusque-là, HyperLogLog (≈1,6 %) au-delà
+HLL_P = 12
+_VALUE = itemgetter(1)
+
+
+def _prune(counts: dict, keep: int) -> None:
+    """Garde les ``keep`` plus gros compteurs (heavy hitters) ; à égalité, les plus récents."""
+    for key, _ in sorted(counts.items(), key=_VALUE)[: len(counts) - keep]:
+        del counts[key]
+
+
+def _bump(counts: dict, key, cap: int, keep: int, n: int = 1) -> None:
+    counts[key] = counts.get(key, 0) + n
+    if len(counts) > cap:
+        _prune(counts, keep)
+
+
+def _merge(dst: dict, src: dict, cap: int | None = None, keep: int = 0) -> None:
+    for key, n in src.items():
+        dst[key] = dst.get(key, 0) + n
+    if cap is not None and len(dst) > cap:
+        _prune(dst, keep)
+
+
+def _hll_add(reg: bytearray, value) -> None:
+    h = hash(value) & 0xFFFFFFFFFFFFFFFF
+    idx = h & ((1 << HLL_P) - 1)
+    rank = 64 - HLL_P - (h >> HLL_P).bit_length() + 1
+    if rank > reg[idx]:
+        reg[idx] = rank
+
+
+class Distinct:
+    """Nombre de valeurs distinctes : ensemble exact, puis HyperLogLog (4 Ko) passé ``DISTINCT_EXACT``."""
+
+    __slots__ = ("exact", "reg")
+
+    def __init__(self):
+        self.exact: set | None = set()
+        self.reg: bytearray | None = None
+
+    def add(self, value) -> None:
+        if self.exact is not None:
+            self.exact.add(value)
+            if len(self.exact) > DISTINCT_EXACT:
+                self._to_hll()
+        else:
+            _hll_add(self.reg, value)
+
+    def _to_hll(self) -> None:
+        if self.reg is None:
+            self.reg = bytearray(1 << HLL_P)
+            for value in self.exact:
+                _hll_add(self.reg, value)
+            self.exact = None
+
+    def merge(self, other: "Distinct") -> None:
+        if self.exact is not None and other.exact is not None:
+            self.exact |= other.exact
+            if len(self.exact) > DISTINCT_EXACT:
+                self._to_hll()
+            return
+        self._to_hll()
+        if other.exact is not None:
+            for value in other.exact:
+                _hll_add(self.reg, value)
+        else:
+            self.reg = bytearray(map(max, self.reg, other.reg))
+
+    def __len__(self) -> int:
+        if self.exact is not None:
+            return len(self.exact)
+        m = len(self.reg)
+        estimate = 0.7213 / (1 + 1.079 / m) * m * m / sum(2.0 ** -r for r in self.reg)
+        zeros = self.reg.count(0)
+        if estimate <= 2.5 * m and zeros:
+            estimate = m * math.log(m / zeros)
+        return int(round(estimate))
+
+
+class _Slot:
+    """Créneau de la timeline : compteurs exacts + top-K élagué par dimension."""
+
+    __slots__ = ("total", "cls", "vcls", "conc", "dims", "tmin", "tmax")
+
+    def __init__(self, ts: int):
+        self.total = 0
+        self.cls = [0] * 5
+        self.vcls: dict = {}
+        self.conc: dict = {}
+        self.dims = tuple({} for _ in DIMS)
+        self.tmin = self.tmax = ts
+
+    def absorb(self, other: "_Slot") -> None:
+        self.total += other.total
+        for k in range(5):
+            self.cls[k] += other.cls[k]
+        for vhost, row in other.vcls.items():
+            mine = self.vcls.get(vhost)
+            if mine is None:
+                if len(self.vcls) < VCLS_CAP:
+                    self.vcls[vhost] = row[:]
+            else:
+                for k in range(5):
+                    mine[k] += row[k]
+        _merge(self.conc, other.conc, SLOT_CAP, SLOT_KEEP)
+        for mine, theirs in zip(self.dims, other.dims):
+            _merge(mine, theirs, SLOT_CAP, SLOT_KEEP)
+        self.tmin = min(self.tmin, other.tmin)
+        self.tmax = max(self.tmax, other.tmax)
+
+    def compact(self) -> None:
+        for counts in (*self.dims, self.conc):
+            if len(counts) > SLOT_KEEP:
+                _prune(counts, SLOT_KEEP)
+
+
+class _Block:
+    """Bloc horaire : top global, cardinalités et profils (fiches IP / vhost) de la période."""
+
+    __slots__ = ("dims", "ips", "vhosts", "ip_prof", "vh_prof", "tmax")
+
+    def __init__(self, ts: int):
+        self.dims = tuple({} for _ in DIMS)
+        self.ips, self.vhosts = Distinct(), Distinct()
+        self.ip_prof: dict = {}  # ip → [total, first, last, req, status, ua, vhost, node]
+        self.vh_prof: dict = {}  # vhost → [total, status, ip, req, node]
+        self.tmax = ts
+
+    def absorb(self, other: "_Block") -> None:
+        for mine, theirs in zip(self.dims, other.dims):
+            _merge(mine, theirs, TOP_CAP, TOP_KEEP)
+        self.ips.merge(other.ips)
+        self.vhosts.merge(other.vhosts)
+        _merge_profiles(self.ip_prof, other.ip_prof, 3, PROF_IP_CAP, PROF_IP_KEEP)
+        _merge_profiles(self.vh_prof, other.vh_prof, 1, PROF_VH_CAP, PROF_VH_KEEP)
+        self.tmax = max(self.tmax, other.tmax)
+
+
+def _merge_profiles(dst: dict, src: dict, first_counter: int, cap: int | None, keep: int) -> None:
+    for key, theirs in src.items():
+        mine = dst.get(key)
+        if mine is None:
+            dst[key] = [*theirs[:first_counter], *(dict(c) for c in theirs[first_counter:])]
+            continue
+        mine[0] += theirs[0]
+        if first_counter == 3:
+            mine[1], mine[2] = min(mine[1], theirs[1]), max(mine[2], theirs[2])
+        for a, b in zip(mine[first_counter:], theirs[first_counter:]):
+            _merge(a, b, PROF_CAP if cap is not None else None, PROF_KEEP)
+    if cap is not None and len(dst) > cap:
+        for key, _ in sorted(dst.items(), key=lambda kv: kv[1][0])[: len(dst) - keep]:
+            del dst[key]
+
+
+class Aggregator:
+    """Agrège des enregistrements en flux, mémoire bornée, fenêtre ``since`` / ``last`` / ``until``.
+
+    ``add_many`` est sûr entre threads (un verrou par lot). ``last`` est relatif à l'horodatage le
+    plus récent vu : les créneaux sortis de la fenêtre sont libérés au fil de la lecture.
+    """
+
+    def __init__(self, *, tz: int | None = None, last: int | None = None, since: int | None = None,
+                 until: int | None = None):
+        self.tz = tz
+        self.last, self.since, self.until = last, since, until
+        self.lo = since if since is not None else -math.inf
+        self.hi = until if until is not None else math.inf
+        self.end: int | None = None
+        self.seen = 0
+        self.width = SLOT_WIDTHS[0]
+        self.slots: dict[int, _Slot] = {}
+        self.current: _Slot | None = None
+        self.bwidth = BLOCK_WIDTH
+        self.blocks: dict[int, _Block] = {}
+        self.lock = threading.Lock()
+
+    # ---------------------------------------------------------------- ingestion
+
+    def add_many(self, records, tz: int | None = None) -> None:
+        with self.lock:
+            if self.tz is None:
+                self.tz = tz or 0
+            add = self._add
+            for r in records:
+                add(r)
+
+    def _add(self, r) -> None:
+        ts = r[TS]
+        self.seen += 1
+        if ts > self.hi:
+            return
+        if self.end is None or ts > self.end:
+            self.end = ts
+            if self.last is not None and ts - self.last > self.lo:
+                self.lo = ts - self.last
+        if ts < self.lo:
+            return
+        tz = self.tz
+        slot = self.slots.get((ts + tz) // self.width)
+        if slot is None:
+            slot = self._new_slot(ts)
+        elif ts < slot.tmin:
+            slot.tmin = ts
+        elif ts > slot.tmax:
+            slot.tmax = ts
+        block = self.blocks.get((ts + tz) // self.bwidth)
+        if block is None:
+            block = self._new_block(ts)
+        elif ts > block.tmax:
+            block.tmax = ts
+
+        code, vhost, ip, ua, node = r[STATUS], r[VHOST], r[IP], r[UA], r[NODE]
+        req = f"{r[METHOD]} {r[PATH]}"
+        k = code // 100 - 2 if 200 <= code < 600 else 4
+        slot.total += 1
+        slot.cls[k] += 1
+        row = slot.vcls.get(vhost)
+        if row is None and len(slot.vcls) < VCLS_CAP:
+            row = slot.vcls[vhost] = [0] * 5
+        if row is not None:
+            row[k] += 1
+        if code >= 500:
+            _bump(slot.conc, (vhost, code), SLOT_CAP, SLOT_KEEP)
+        values = (ip, req, vhost, ua, code, node)
+        for counts, value in zip(slot.dims, values):
+            counts[value] = counts.get(value, 0) + 1
+            if len(counts) > SLOT_CAP:
+                _prune(counts, SLOT_KEEP)
+        for counts, value in zip(block.dims, values):
+            counts[value] = counts.get(value, 0) + 1
+            if len(counts) > TOP_CAP:
+                _prune(counts, TOP_KEEP)
+        block.ips.add(ip)
+        block.vhosts.add(vhost)
+
+        prof = block.ip_prof.get(ip)
+        if prof is None:
+            prof = block.ip_prof[ip] = [0, ts, ts, {}, {}, {}, {}, {}]
+        prof[0] += 1
+        if ts < prof[1]:
+            prof[1] = ts
+        elif ts > prof[2]:
+            prof[2] = ts
+        for counts, value in zip(prof[3:], (req, code, ua, vhost, node)):
+            _bump(counts, value, PROF_CAP, PROF_KEEP)
+        if len(block.ip_prof) > PROF_IP_CAP:
+            _merge_profiles(block.ip_prof, {}, 3, PROF_IP_CAP, PROF_IP_KEEP)
+        vp = block.vh_prof.get(vhost)
+        if vp is None:
+            vp = block.vh_prof[vhost] = [0, {}, {}, {}, {}]
+        vp[0] += 1
+        for counts, value in zip(vp[1:], (code, ip, req, node)):
+            _bump(counts, value, PROF_CAP, PROF_KEEP)
+        if len(block.vh_prof) > PROF_VH_CAP:
+            _merge_profiles(block.vh_prof, {}, 1, PROF_VH_CAP, PROF_VH_KEEP)
+
+    def _evict(self, bins: dict, width: int) -> None:
+        """Libère les créneaux / blocs entièrement antérieurs à la fenêtre."""
+        if self.lo == -math.inf or not bins:
+            return
+        tz = self.tz
+        for key in [key for key in bins if (key + 1) * width - tz <= self.lo]:
+            del bins[key]
+
+    def _new_slot(self, ts: int) -> _Slot:
+        if self.current is not None:
+            self.current.compact()  # le temps avance : le créneau précédent passe au top-K réduit
+        self._evict(self.slots, self.width)
+        key = (ts + self.tz) // self.width
+        keys = (min(self.slots, default=key), max(self.slots, default=key))
+        while max(keys[1], key) - min(keys[0], key) + 1 > MAX_SLOTS and self.width < SLOT_WIDTHS[-1]:
+            self._coarsen_slots()
+            key = (ts + self.tz) // self.width
+            keys = (min(self.slots, default=key), max(self.slots, default=key))
+        slot = self.slots.get(key)
+        if slot is None:
+            slot = self.slots[key] = _Slot(ts)
+        self.current = slot
+        return slot
+
+    def _coarsen_slots(self) -> None:
+        old, new = self.width, SLOT_WIDTHS[SLOT_WIDTHS.index(self.width) + 1]
+        merged: dict[int, _Slot] = {}
+        for key in sorted(self.slots):
+            slot = self.slots.pop(key)
+            nkey = key * old // new
+            if nkey in merged:
+                merged[nkey].absorb(slot)
+            else:
+                merged[nkey] = slot
+        for slot in merged.values():
+            slot.compact()
+        self.slots, self.width, self.current = merged, new, None
+
+    def _new_block(self, ts: int) -> _Block:
+        self._evict(self.blocks, self.bwidth)
+        key = (ts + self.tz) // self.bwidth
+        while self.blocks and max(max(self.blocks), key) - min(min(self.blocks), key) + 1 > MAX_BLOCKS:
+            old = self.bwidth
+            self.bwidth *= 2
+            merged: dict[int, _Block] = {}
+            for k in sorted(self.blocks):
+                block = self.blocks.pop(k)
+                nk = k * old // self.bwidth
+                if nk in merged:
+                    merged[nk].absorb(block)
+                else:
+                    merged[nk] = block
+            self.blocks = merged
+            key = (ts + self.tz) // self.bwidth
+        block = self.blocks.get(key)
+        if block is None:
+            block = self.blocks[key] = _Block(ts)
+        return block
+
+    # ---------------------------------------------------------------- restitution
+
+    def finalize(self) -> dict | None:
+        """Séries par pas d'affichage et agrégats globaux ; ``None`` si rien dans la fenêtre.
+
+        Consomme l'agrégateur (les créneaux sont libérés au fur et à mesure).
+        """
+        with self.lock:
+            if self.end is None:
+                return None
+            tz = self.tz or 0
+            end = self.end
+            bound = self.since
+            if self.last is not None:
+                bound = end - self.last if bound is None else max(bound, end - self.last)
+            if bound is not None:
+                self.lo = bound
+                self._evict(self.slots, self.width)
+                self._evict(self.blocks, self.bwidth)
+            if not self.slots:
+                return None
+            width = self.width
+            start = min(s.tmin for s in self.slots.values())
+            if bound is not None:
+                start = max(start, bound)
+            want = _pick_step(end - start)
+            step = next((m * 60 for m in STEPS_MIN if m * 60 >= want and m * 60 % width == 0), STEPS_MIN[-1] * 60)
+            t0 = (start + tz) // step * step - tz
+            n = (end - t0) // step + 1
+            total = [0] * n
+            cls = [[0] * 5 for _ in range(n)]
+            vcls: list[dict] = [{} for _ in range(n)]
+            dims = {d: [Counter() for _ in range(n)] for d in DIMS}
+            conc = [Counter() for _ in range(n)]
+            for key in sorted(self.slots):
+                slot = self.slots.pop(key)
+                i = (key * width - tz - t0) // step
+                if not 0 <= i < n:
+                    continue
+                total[i] += slot.total
+                for k in range(5):
+                    cls[i][k] += slot.cls[k]
+                for vhost, row in slot.vcls.items():
+                    mine = vcls[i].get(vhost)
+                    if mine is None:
+                        vcls[i][vhost] = row
+                    else:
+                        for k in range(5):
+                            mine[k] += row[k]
+                _merge(conc[i], slot.conc, SLOT_CAP, SLOT_KEEP)
+                for d, counts in zip(DIMS, slot.dims):
+                    _merge(dims[d][i], counts, SLOT_CAP, SLOT_KEEP)
+            self.current = None
+
+            glob = _Block(end)
+            ip_prof: dict = {}
+            vh_prof: dict = {}
+            for key in sorted(self.blocks):
+                block = self.blocks.pop(key)
+                if bound is not None and block.tmax < bound:
+                    continue
+                for mine, theirs in zip(glob.dims, block.dims):
+                    _merge(mine, theirs)
+                glob.ips.merge(block.ips)
+                glob.vhosts.merge(block.vhosts)
+                _merge_profiles(ip_prof, block.ip_prof, 3, None, 0)
+                _merge_profiles(vh_prof, block.vh_prof, 1, None, 0)
+            return {"start": start, "end": end, "step": step, "t0": t0, "n": n, "total": total, "cls": cls,
+                    "vcls": vcls, "dims": dims, "conc": conc, "top": {d: Counter(c) for d, c in zip(DIMS, glob.dims)},
+                    "ips": len(glob.ips), "vhosts": len(glob.vhosts), "ip_prof": ip_prof, "vh_prof": vh_prof}
+
+
+def _sum(counters: list[Counter], idx) -> Counter:
+    total: Counter = Counter()
+    for i in idx:
+        total.update(counters[i])
+    return total
+
+
+def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt: str = "combined",
             logs_hint: str = "/var/log/nginx/access.log*", tz: int | None = None) -> dict:
-    """Rapport complet (dict sérialisable JSON)."""
+    """Rapport complet (dict sérialisable JSON).
+
+    ``data`` : un ``Aggregator`` déjà alimenté (lecture en flux) ou une liste d'enregistrements.
+    """
+    if isinstance(data, Aggregator):
+        agg = data
+    else:
+        agg = Aggregator(tz=tz or 0, last=window.get("last"), since=window.get("since"), until=window.get("until"))
+        agg.add_many(data)
+    tz = agg.tz if agg.tz is not None else (tz or 0)
     nodes = sorted({s["node"] for s in sources if not s.get("error")}) or sorted({s["node"] for s in sources})
     report = {"tool": "logpeek", "version": __version__,
               "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "format": fmt, "logs_hint": logs_hint, "factor": factor, "sources": sources,
-              "nodes": nodes, "tz": tz or 0}
+              "nodes": nodes, "tz": tz}
     tpl = command_templates(fmt, logs_hint)
     report["commands"] = tpl
-    if not records:
-        report.update({"empty": True, "window": {**window, "start": None, "end": None, "step": 60},
-                       "verdict": {"level": "info", "badges": ["Aucune donnée"], "line": "Aucune ligne exploitable"},
+    seen = agg.seen
+    view = agg.finalize()
+    if view is None:
+        line = "Aucune ligne dans la fenêtre" if seen else "Aucune ligne exploitable"
+        report.update({"empty": True, "window": {**window, "start": None, "end": agg.end, "step": 60},
+                       "verdict": {"level": "info", "badges": ["Aucune donnée"], "line": line},
                        "totals": {"requests": 0}, "peaks": [], "top": {}, "series": None})
         return report
-    end = max(r[TS] for r in records)
-    if window.get("since") is not None:
-        start = window["since"]
-    elif window.get("last") is not None:
-        start = end - window["last"]
-    else:
-        start = min(r[TS] for r in records)
-    if window.get("until") is not None:
-        end = min(end, window["until"])
-    records = [r for r in records if start <= r[TS] <= end]
-    if not records:
-        report.update({"empty": True, "window": {**window, "start": start, "end": end, "step": 60},
-                       "verdict": {"level": "info", "badges": ["Aucune donnée"], "line": "Aucune ligne dans la fenêtre"},
-                       "totals": {"requests": 0}, "peaks": [], "top": {}, "series": None})
-        return report
-    start = min(r[TS] for r in records)
-    tz = report["tz"]
-    step = _pick_step(end - start)
+    start, end, step, t0, n = view["start"], view["end"], view["step"], view["t0"], view["n"]
     step_min = step / 60
-    t0 = (start + tz) // step * step - tz
-    n = (end - t0) // step + 1
+    total, cls, vcls, dims, conc, top = (view[k] for k in ("total", "cls", "vcls", "dims", "conc", "top"))
 
-    total = [0] * n
-    cls = [[0] * 5 for _ in range(n)]
-    dims = {d: [Counter() for _ in range(n)] for d in DIMS}
-    vcls: list[dict] = [dict() for _ in range(n)]
-    conc = [Counter() for _ in range(n)]
-    d_ip, d_req, d_vh, d_ua, d_st, d_node = (dims[d] for d in DIMS)
-    for r in records:
-        i = (r[TS] - t0) // step
-        total[i] += 1
-        code = r[STATUS]
-        k = status_class(code)
-        cls[i][k] += 1
-        vhost = r[VHOST]
-        d_ip[i][r[IP]] += 1
-        d_req[i][f"{r[METHOD]} {r[PATH]}"] += 1
-        d_vh[i][vhost] += 1
-        d_ua[i][r[UA]] += 1
-        d_st[i][code] += 1
-        d_node[i][r[NODE]] += 1
-        row = vcls[i].get(vhost)
-        if row is None:
-            row = vcls[i][vhost] = [0] * 5
-        row[k] += 1
-        if code >= 500:
-            conc[i][(vhost, code)] += 1
-
-    top = {d: _sum(dims[d], range(n)) for d in DIMS}
     c5 = [c[3] for c in cls]
     windows, base, threshold = detect_peaks(total, c5, step_min, factor)
     flagged = {i for a, b in windows for i in range(a, b + 1)}
@@ -384,7 +760,7 @@ def analyze(records: list, *, sources: list[dict], window: dict, factor: float =
         })
 
     # verdict
-    requests = len(records)
+    requests = sum(total)
     tot_cls = [sum(c[k] for c in cls) for k in range(5)]
     max_rpm = max(total) / step_min
     if peaks:
@@ -401,13 +777,13 @@ def analyze(records: list, *, sources: list[dict], window: dict, factor: float =
                    "line": f"Aucun pic · max {fmt_int(max_rpm)} req/min · 5xx {fmt_pct(tot_cls[3] / requests)}",
                    "peak": None}
 
-    # profils (fiches détaillées au clic)
+    # profils (fiches détaillées au clic) : IPs / vhosts suivis par l'agrégateur
     want_ips = {ip for ip, _ in top["ip"].most_common(15)}
     for p in peaks:
         want_ips.update(f["label"] for f in p["findings"] if f["kind"] == "ip")
         want_ips.update(ip for ip, _ in _sum(dims["ip"], range(p["a"], p["b"] + 1)).most_common(10))
     want_vh = {v for v, _ in top["vhost"].most_common(30)}
-    report["profiles"] = _profiles(records, want_ips, want_vh, requests)
+    report["profiles"] = _profiles(view["ip_prof"], view["vh_prof"], want_ips, want_vh, requests)
 
     # séries compactes pour l'UI
     vh_labels = [v for v, _ in top["vhost"].most_common(20)]
@@ -436,7 +812,7 @@ def analyze(records: list, *, sources: list[dict], window: dict, factor: float =
     report.update({
         "empty": False,
         "window": {**window, "start": start, "end": end, "step": step},
-        "totals": {"requests": requests, "ips": len(top["ip"]), "vhosts": len(top["vhost"]),
+        "totals": {"requests": requests, "ips": view["ips"], "vhosts": view["vhosts"],
                    "classes": dict(zip(CLASSES, tot_cls)), "rate_5xx": round(tot_cls[3] / requests, 4),
                    "max_rpm": round(max_rpm, 1), "median_rpm": round(base / step_min, 1)},
         "verdict": verdict, "peaks": peaks,
@@ -446,47 +822,27 @@ def analyze(records: list, *, sources: list[dict], window: dict, factor: float =
                    "vhosts": vh_labels, "vcls": vrows},
         "dims": ui_dims,
     })
-    for d in report["top"]["status"]:
-        d[0] = str(d[0])
     return report
 
 
-def _profiles(records: list, ips: set, vhosts: set, requests: int) -> dict:
-    ip_p: dict = {}
-    vh_p: dict = {}
-    for r in records:
-        ip = r[IP]
-        if ip in ips:
-            p = ip_p.get(ip)
-            if p is None:
-                p = ip_p[ip] = {"total": 0, "first": r[TS], "last": r[TS], "req": Counter(), "status": Counter(),
-                                "ua": Counter(), "vhost": Counter(), "node": Counter()}
-            p["total"] += 1
-            p["first"] = min(p["first"], r[TS])
-            p["last"] = max(p["last"], r[TS])
-            p["req"][f"{r[METHOD]} {r[PATH]}"] += 1
-            p["status"][str(r[STATUS])] += 1
-            p["ua"][r[UA]] += 1
-            p["vhost"][r[VHOST]] += 1
-            p["node"][r[NODE]] += 1
-        vhost = r[VHOST]
-        if vhost in vhosts:
-            v = vh_p.get(vhost)
-            if v is None:
-                v = vh_p[vhost] = {"total": 0, "status": Counter(), "ip": Counter(), "req": Counter(),
-                                   "node": Counter()}
-            v["total"] += 1
-            v["status"][str(r[STATUS])] += 1
-            v["ip"][ip] += 1
-            v["req"][f"{r[METHOD]} {r[PATH]}"] += 1
-            v["node"][r[NODE]] += 1
+def _profiles(ip_prof: dict, vh_prof: dict, ips: set, vhosts: set, requests: int) -> dict:
+    def top(counts: dict, limit: int) -> list:
+        return [[str(k), c] for k, c in Counter(counts).most_common(limit)]
 
-    def pack(profile: dict, limits: dict) -> dict:
-        out = {k: v for k, v in profile.items() if not isinstance(v, Counter)}
-        out["share"] = round(profile["total"] / requests, 4) if requests else 0
-        for key, limit in limits.items():
-            out[key] = [[k, c] for k, c in profile[key].most_common(limit)]
-        return out
+    def share(total: int) -> float:
+        return round(total / requests, 4) if requests else 0
 
-    return {"ip": {k: pack(v, {"req": 6, "status": 6, "ua": 3, "vhost": 4, "node": 4}) for k, v in ip_p.items()},
-            "vhost": {k: pack(v, {"status": 8, "ip": 6, "req": 6, "node": 4}) for k, v in vh_p.items()}}
+    out_ip = {}
+    for ip in ips:
+        p = ip_prof.get(ip)
+        if p is not None:
+            out_ip[ip] = {"total": p[0], "first": p[1], "last": p[2], "share": share(p[0]),
+                          "req": top(p[3], 6), "status": top(p[4], 6), "ua": top(p[5], 3), "vhost": top(p[6], 4),
+                          "node": top(p[7], 4)}
+    out_vh = {}
+    for vhost in vhosts:
+        v = vh_prof.get(vhost)
+        if v is not None:
+            out_vh[vhost] = {"total": v[0], "share": share(v[0]), "status": top(v[1], 8), "ip": top(v[2], 6),
+                             "req": top(v[3], 6), "node": top(v[4], 4)}
+    return {"ip": out_ip, "vhost": out_vh}

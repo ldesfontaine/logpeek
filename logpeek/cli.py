@@ -12,16 +12,21 @@ import webbrowser
 from dataclasses import asdict
 
 from . import __version__
-from .analyzer import analyze
+from .analyzer import Aggregator, analyze
 from .parser import FormatError, compile_custom, parse_iso_time
 from .render_cli import render as render_cli
 from .render_cli import render_json, use_color
 from .render_html import render as render_html
 from .server import ReportServer
-from .sources import DEFAULT_GLOB, LoadOptions, SourceError, load_all, parse_source, validate_glob
+from .sources import (DEFAULT_GLOB, GZ_RATIO, SSH_RATE, LoadOptions, SourceError, load_all, parse_source,
+                      plan_sources, preflight, validate_glob)
 
 EXIT_CODES = {"ok": 0, "info": 0, "warn": 1, "crit": 2}
 EXIT_SOURCES = 3
+EXIT_ABORT = 4
+MB = 1024 * 1024
+WARN_MB = 200  # au-delà (sur disque), ou au-delà de WARN_MB × 7,5 estimés décompressés : avertissement
+MAX_BYTES = 10 * 1024 * MB  # plafond dur (estimé décompressé) en non interactif sans --yes
 EXIT_USAGE = 64
 
 EXAMPLES = """exemples :
@@ -33,7 +38,12 @@ EXAMPLES = """exemples :
 
 désinstaller : logpeek uninstall [--yes]   (retire ce que install.sh a installé)
 
-codes de sortie : 0 calme · 1 pic · 2 pic critique (attaque / 5xx) · 3 sources illisibles · 64 usage"""
+codes de sortie : 0 calme · 1 pic · 2 pic critique (attaque / 5xx) · 3 sources illisibles
+                  4 lecture annulée (volume) · 64 usage"""
+
+
+class VolumeRefused(Exception):
+    """Pre-flight : lecture refusée (réponse « n » ou plafond dur dépassé)."""
 
 
 class _Parser(argparse.ArgumentParser):
@@ -81,6 +91,34 @@ def _factor(value: str) -> float:
     return number
 
 
+def parse_size(value: str) -> int:
+    """``500M``, ``2G``, ``1.5G``, ``800k`` ; sans unité : octets."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kmgt]?)[oib]{0,2}\s*", value.lower())
+    if not match:
+        raise argparse.ArgumentTypeError(f"taille invalide : {value!r} (ex. 500M, 2G)")
+    return int(float(match.group(1)) * 1024 ** " kmgt".index(match.group(2) or " "))
+
+
+def _positive(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number <= 0:
+        raise argparse.ArgumentTypeError("entier > 0 attendu")
+    return number
+
+
+def _positive_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        number = 0
+    if not number > 0:
+        raise argparse.ArgumentTypeError("nombre > 0 attendu")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _Parser(prog="logpeek", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EXAMPLES,
                 description="Analyse visuelle d'access logs Nginx/Apache/Traefik/Caddy : pics, diff pic vs avant, "
@@ -101,6 +139,15 @@ def build_parser() -> argparse.ArgumentParser:
     out.add_argument("--cli", action="store_true", help="sortie terminal")
     out.add_argument("--json", action="store_true", help="sortie JSON")
     p.add_argument("--no-open", action="store_true", help="n'ouvre pas le navigateur")
+    safe = p.add_argument_group("garde-fous (RAM, serveur distant)")
+    safe.add_argument("--warn-mb", type=_positive_float, default=WARN_MB, metavar="MO",
+                      help=f"avertit (et demande o/N) au-delà de MO sur disque ou MO × 7,5 décompressés (défaut : {WARN_MB})")
+    safe.add_argument("--max-bytes", type=parse_size, default=MAX_BYTES, metavar="TAILLE",
+                      help="plafond dur estimé décompressé si non interactif et sans --yes (défaut : 10G)")
+    safe.add_argument("--max-lines", type=_positive, metavar="N", help="arrête la lecture après N lignes (analyse partielle)")
+    safe.add_argument("--rate-limit", type=parse_size, default=SSH_RATE, metavar="DÉBIT",
+                      help="débit max par lecture SSH, octets/s (défaut : 5M ; 0 = illimité)")
+    safe.add_argument("-y", "--yes", action="store_true", help="ne pas demander confirmation au pre-flight")
     p.add_argument("--port", type=int, default=0, help="port de l'UI locale (défaut : aléatoire)")
     p.add_argument("--version", action="version", version=f"logpeek {__version__}")
     return p
@@ -114,14 +161,62 @@ def _logs_hint(sources) -> str:
     return "/var/log/nginx/access.log*"
 
 
-def run(args) -> dict:
+def _human(n: int) -> str:
+    if n >= 1024 * MB:
+        return f"{n / (1024 * MB):.1f} Go".replace(".", ",")
+    return f"{max(n, 0) / MB:.0f} Mo" if n >= MB else f"{max(n, 0) / 1024:.0f} Ko"
+
+
+def volume_gate(pf: dict, args, *, interactive: bool, ask=None, err=None) -> bool:
+    """Pre-flight : ``True`` pour lancer la lecture. Avertit sur stderr au-delà de ``--warn-mb``."""
+    err = sys.stderr if err is None else err
+    limit = args.warn_mb * MB
+    if pf["bytes"] <= limit and pf["estimated"] <= limit * 7.5:
+        return True
+    gz = f", dont {pf['gz']} .gz comptés ×{GZ_RATIO}" if pf["gz"] else ""
+    print(f"logpeek : volume important — {pf['files']} fichier{'s' if pf['files'] > 1 else ''}, "
+          f"{_human(pf['bytes'])} sur disque, ~{_human(pf['estimated'])} décompressés estimés{gz} (au pire, "
+          f"seuil --warn-mb {args.warn_mb:g}).\n  Lecture en flux : RAM bornée, mais l'analyse peut être longue ; "
+          f"en SSH, lecture en nice/ionice, plafonnée à --rate-limit.", file=err)
+    if args.yes:
+        print("logpeek : --yes : lecture lancée.", file=err)
+        return True
+    if interactive:
+        if ask is None:
+            def ask(prompt: str) -> str:
+                err.write(prompt)
+                err.flush()
+                return sys.stdin.readline()
+        answer = ask("Continuer ? [o/N] ").strip().lower()
+        return answer in ("o", "oui", "y", "yes")
+    if pf["estimated"] > args.max_bytes:
+        print(f"logpeek : non interactif : ~{_human(pf['estimated'])} > --max-bytes {_human(args.max_bytes)}, "
+              "arrêt sans rien lire (ajouter --yes, relever --max-bytes ou réduire --glob / --last).", file=err)
+        return False
+    print(f"logpeek : non interactif : sous --max-bytes ({_human(args.max_bytes)}), lecture lancée.", file=err)
+    return True
+
+
+def _interactive(sources) -> bool:
+    return (not any(s.kind == "stdin" for s in sources) and hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
+            and sys.stderr.isatty())
+
+
+def run(args, gate: bool = True) -> dict:
     sources = [parse_source(s) for s in args.sources]
     if sum(s.kind == "stdin" for s in sources) > 1:
         raise SourceError("stdin (-) ne peut être donné qu'une fois")
     custom = compile_custom(args.format) if args.format else None
     options = LoadOptions(glob=args.glob, fmt=args.format_name, custom=custom,
-                          last=None if (args.all or args.since) else args.last, since=args.since)
-    records, reports = load_all(sources, options)
+                          last=None if (args.all or args.since) else args.last, since=args.since,
+                          ssh_rate=getattr(args, "rate_limit", SSH_RATE), max_lines=getattr(args, "max_lines", None))
+    plans = plan_sources(sources, options)
+    if gate and not volume_gate(preflight(plans), args, interactive=_interactive(sources)):
+        raise VolumeRefused()
+    agg = Aggregator(last=options.last, since=options.since)
+    _, reports = load_all(sources, options, agg, plans=plans)
+    if any(r.truncated for r in reports):
+        print(f"logpeek : --max-lines {args.max_lines} atteint : analyse partielle.", file=sys.stderr)
     src_dicts = []
     formats: dict = {}
     for src, rep in zip(sources, reports):
@@ -134,7 +229,7 @@ def run(args) -> dict:
     fmt = max(formats, key=formats.get) if formats else (args.format_name or "combined")
     tz = next((r.tz for r in reports if r.tz is not None), 0)
     window = {"last": options.last, "since": options.since, "all": bool(args.all)}
-    return analyze(records, sources=src_dicts, window=window, factor=args.factor, fmt=fmt,
+    return analyze(agg, sources=src_dicts, window=window, factor=args.factor, fmt=fmt,
                    logs_hint=_logs_hint(sources), tz=tz)
 
 
@@ -158,6 +253,9 @@ def main(argv: list[str] | None = None) -> int:
     except (SourceError, FormatError) as exc:
         print(f"logpeek : {exc}", file=sys.stderr)
         return EXIT_USAGE
+    except VolumeRefused:
+        print("logpeek : lecture annulée.", file=sys.stderr)
+        return EXIT_ABORT
     except KeyboardInterrupt:
         return 130
     if args.export:
@@ -176,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         args.sources = [s for s in args.sources]  # stdin déjà consommé : pas de relecture possible
         reload = None
     else:
-        reload = lambda: run(args)  # noqa: E731
+        reload = lambda: run(args, gate=False)  # noqa: E731
     server = ReportServer(report, reload, port=args.port)
     print(f"logpeek : {server.url}  (Ctrl+C pour quitter)", file=sys.stderr)
     if not args.no_open:

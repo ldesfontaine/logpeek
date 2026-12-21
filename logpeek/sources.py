@@ -1,8 +1,18 @@
 """Lecture seule des logs : fichiers locaux, répertoires, ``.gz``, stdin et SSH système.
 
 SSH : on appelle le binaire ``ssh`` local, qui hérite de ``~/.ssh/config`` (alias, agent,
-ProxyJump, port). Rien n'est installé ni écrit sur le serveur : seules ``find`` (lister) et
-``cat`` (lire) sont exécutées à distance ; la décompression ``.gz`` se fait localement.
+ProxyJump, port). Rien n'est installé ni écrit sur le serveur : seules ``find`` + ``wc -c``
+(lister, mesurer) et ``cat`` (lire) sont exécutées à distance ; la décompression ``.gz`` se fait
+localement.
+
+Protection du serveur distant :
+- ``cat`` tourne sous ``nice -n 19`` et ``ionice -c 3`` (repli sans ``ionice`` s'il manque) ;
+- débit de lecture plafonné côté client (``ssh_rate``, 5 Mo/s par défaut) : la contre-pression
+  TCP/SSH ralentit ``cat`` sans rien installer sur le serveur ;
+- les fichiers d'un même hôte sont lus l'un après l'autre (jamais deux ``cat`` simultanés).
+
+Mémoire : les lignes sont parsées puis transmises par lots à un collecteur (``Aggregator``) ;
+aucun enregistrement n'est conservé ici.
 
 Anti-injection :
 - hôte, utilisateur, port, chemin et motif validés par listes blanches strictes ;
@@ -14,6 +24,7 @@ Anti-injection :
 from __future__ import annotations
 
 import gzip
+import io
 import ipaddress
 import os
 import re
@@ -21,15 +32,20 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from .parser import NO_VHOST, PARSERS, detect, intern_record, vhost_from_filename
+from .parser import NO_VHOST, PARSERS, detect, vhost_from_filename
 
 DEFAULT_GLOB = "*access*.log*"
 MAX_LINE = 65536
 MAX_FILES = 64
+BATCH = 4096  # lignes parsées transmises au collecteur par lot
+GZ_RATIO = 8  # estimation taille décompressée / taille .gz (access logs)
+SSH_RATE = 5 * 1024 * 1024  # débit SSH par défaut (octets/s), 0 = illimité
 SSH_OPTIONS = ("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
 _HOST = re.compile(r"^(?!-)[A-Za-z0-9_.-]{1,253}$")
 _USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$")
@@ -69,6 +85,7 @@ class LogFile:
     source: Source
     name: str  # chemin complet (distant) ou local
     explicit: bool = False
+    size: int | None = None  # octets sur disque (None : inconnu, ex. stdin)
 
     @property
     def basename(self) -> str:
@@ -83,6 +100,9 @@ class LoadOptions:
     last: int | None = 86400
     since: int | None = None
     ssh_binary: str = "ssh"
+    ssh_rate: int = SSH_RATE  # octets/s par lecture SSH, 0 = illimité
+    max_lines: int | None = None  # garde-fou dur : lignes lues au total, toutes sources
+    budget: "LineBudget | None" = None
 
 
 @dataclass
@@ -92,6 +112,7 @@ class SourceReport:
     files: list = field(default_factory=list)
     error: str | None = None
     tz: int | None = None
+    truncated: bool = False
 
 
 # --------------------------------------------------------------------------- validation
@@ -162,12 +183,15 @@ def ssh_argv(source: Source, remote_command: str, ssh_binary: str = "ssh") -> li
 def list_command(path: str, pattern: str) -> str:
     """Commande distante en lecture seule : liste les logs d'un répertoire (ou le fichier lui-même)."""
     p, g = shlex.quote(validate_remote_path(path).rstrip("/") or "/"), shlex.quote(validate_glob(pattern))
-    return (f"if [ -d {p} ]; then find -H {p} -maxdepth 1 -type f -name {g} -print; "
-            f"elif [ -f {p} ]; then printf '%s\\n' {p}; else exit 3; fi")
+    return (f"if [ -d {p} ]; then nice -n 19 find -H {p} -maxdepth 1 -type f -name {g} -exec wc -c {{}} +; "
+            f"elif [ -f {p} ]; then wc -c -- {p}; else exit 3; fi")
 
 
 def cat_command(path: str) -> str:
-    return "cat -- " + shlex.quote(validate_remote_path(path))
+    """Lecture brute à priorité CPU et I/O minimales ; sans ``ionice`` (macOS, BSD…) : ``nice`` seul."""
+    p = shlex.quote(validate_remote_path(path))
+    return (f"if ionice -c 3 true 2>/dev/null; then exec nice -n 19 ionice -c 3 cat -- {p}; "
+            f"else exec nice -n 19 cat -- {p}; fi")
 
 
 def _run_ssh(source: Source, command: str, ssh_binary: str) -> str:
@@ -206,38 +230,147 @@ def rotation_key(name: str) -> tuple:
 
 
 def list_files(source: Source, options: LoadOptions) -> list[LogFile]:
+    """Fichiers à lire (plus récent d'abord) avec leur taille sur disque, sans rien lire."""
     if source.kind == "stdin":
         return [LogFile(source, "-", explicit=True)]
+    sizes: dict[str, int | None] = {}
     if source.kind == "local":
         if os.path.isfile(source.path):
-            return [LogFile(source, source.path, explicit=True)]
+            return [LogFile(source, source.path, explicit=True, size=_local_size(source.path))]
         import fnmatch
         names = [os.path.join(source.path, n) for n in sorted(os.listdir(source.path))
                  if fnmatch.fnmatch(n, options.glob) and os.path.isfile(os.path.join(source.path, n))]
+        sizes = {n: _local_size(n) for n in names}
     else:
         output = _run_ssh(source, list_command(source.path, options.glob), options.ssh_binary)
         names = []
         for line in output.splitlines():
-            line = line.strip().replace("//", "/")
+            size, _, name = line.strip().partition(" ")
+            name = name.strip().replace("//", "/")
             try:
-                names.append(validate_remote_path(line))
+                names.append(validate_remote_path(name))
             except SourceError:
-                continue  # nom de fichier inattendu côté serveur : ignoré
+                continue  # ligne « total » ou nom de fichier inattendu côté serveur : ignoré
+            sizes[name] = int(size) if size.isdigit() else None
         if len(names) == 1 and names[0] == source.path:
-            return [LogFile(source, names[0], explicit=True)]
+            return [LogFile(source, names[0], explicit=True, size=sizes[names[0]])]
     if not names:
         raise SourceError(f"aucun fichier « {options.glob} »")
     names.sort(key=rotation_key)
-    return [LogFile(source, n) for n in names[:MAX_FILES]]
+    return [LogFile(source, n, size=sizes.get(n)) for n in names[:MAX_FILES]]
+
+
+def _local_size(path: str) -> int | None:
+    try:
+        return os.stat(path).st_size
+    except OSError:
+        return None
+
+
+# --------------------------------------------------------------------------- pre-flight
+
+@dataclass
+class Plan:
+    """Fichiers retenus pour une source (listés une seule fois, avant toute lecture)."""
+    source: Source
+    files: list = field(default_factory=list)
+    error: str | None = None
+
+
+def plan_sources(sources: list[Source], options: LoadOptions) -> list[Plan]:
+    """Liste les fichiers de chaque source (en parallèle entre hôtes distincts)."""
+    def one(source: Source) -> Plan:
+        try:
+            return Plan(source, list_files(source, options))
+        except (SourceError, OSError) as exc:
+            return Plan(source, error=str(exc) if isinstance(exc, SourceError)
+                        else f"lecture impossible : {exc.__class__.__name__}")
+    if len(sources) == 1:
+        return [one(sources[0])]
+    with ThreadPoolExecutor(max_workers=min(8, len(sources))) as pool:
+        return list(pool.map(one, sources))
+
+
+def estimated_size(logfile: LogFile) -> int:
+    if logfile.size is None:
+        return 0
+    return logfile.size * (GZ_RATIO if logfile.basename.endswith(".gz") else 1)
+
+
+def preflight(plans: list[Plan]) -> dict:
+    """Volume au pire (tous les fichiers retenus lus) : nombre, octets sur disque, estimation décompressée."""
+    files = [f for p in plans for f in p.files]
+    return {"files": len(files), "bytes": sum(f.size or 0 for f in files),
+            "estimated": sum(estimated_size(f) for f in files),
+            "gz": sum(f.basename.endswith(".gz") for f in files),
+            "unknown": sum(f.size is None for f in files)}
 
 
 # --------------------------------------------------------------------------- flux
 
+class LineBudget:
+    """Garde-fou ``--max-lines`` partagé entre sources : chaque lecteur réserve des tranches."""
+
+    def __init__(self, limit: int | None):
+        self.left = limit
+        self.lock = threading.Lock()
+
+    def take(self, n: int) -> int:
+        if self.left is None:
+            return n
+        with self.lock:
+            granted = min(n, self.left)
+            self.left -= granted
+            return granted
+
+    def give_back(self, n: int) -> None:
+        if self.left is not None and n > 0:
+            with self.lock:
+                self.left += n
+
+
+class BudgetExhausted(Exception):
+    """``--max-lines`` atteint : lecture interrompue proprement."""
+
+
+class RateLimitedReader(io.RawIOBase):
+    """Lit un flux par morceaux en plafonnant le débit moyen (``rate`` octets/s).
+
+    En SSH, ne pas vider le tube assez vite remplit les tampons TCP : ``cat`` est alors bloqué
+    côté serveur par la contre-pression, sans rien installer à distance.
+    """
+
+    CHUNK = 64 * 1024
+
+    def __init__(self, raw, rate: int, clock=time.monotonic, sleep=time.sleep):
+        super().__init__()
+        self.raw, self.rate, self.clock, self.sleep = raw, rate, clock, sleep
+        self.start: float | None = None
+        self.total = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if self.start is None:
+            self.start = self.clock()
+        want = min(len(buffer), self.CHUNK)
+        data = self.raw.read1(want) if hasattr(self.raw, "read1") else self.raw.read(want)
+        n = len(data)
+        buffer[:n] = data
+        self.total += n
+        if self.rate > 0 and n:
+            ahead = self.total / self.rate - (self.clock() - self.start)
+            if ahead > 0:
+                self.sleep(ahead)
+        return n
+
+
 class _Stream:
     """Ouvre un fichier en binaire (gzip détecté aux octets magiques) et ferme proprement."""
 
-    def __init__(self, logfile: LogFile, ssh_binary: str):
-        self.logfile, self.ssh_binary = logfile, ssh_binary
+    def __init__(self, logfile: LogFile, ssh_binary: str, rate: int = 0):
+        self.logfile, self.ssh_binary, self.rate = logfile, ssh_binary, rate
         self.proc = None
         self.raw = None
         self.stderr = None
@@ -253,6 +386,8 @@ class _Stream:
             self.proc = subprocess.Popen(ssh_argv(src, cat_command(self.logfile.name), self.ssh_binary),
                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=self.stderr)
             raw = self.proc.stdout
+            if self.rate > 0:
+                raw = io.BufferedReader(RateLimitedReader(raw, self.rate), buffer_size=RateLimitedReader.CHUNK)
         self.raw = raw
         head = raw.peek(2)[:2] if hasattr(raw, "peek") else b""
         return gzip.GzipFile(fileobj=raw) if head == b"\x1f\x8b" else raw
@@ -298,102 +433,194 @@ def iter_lines(stream, limit: int = MAX_LINE):
         yield line.decode("utf-8", "replace").rstrip("\r\n")
 
 
-def read_file(logfile: LogFile, options: LoadOptions) -> tuple[list, dict]:
-    """Parse un fichier ; retourne (enregistrements, stats)."""
+class RecordList(list):
+    """Collecteur simple (tests, petits volumes) : conserve tous les enregistrements."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+    def add_many(self, records, tz=None) -> None:
+        with self.lock:
+            self.extend(records)
+
+
+def read_file(logfile: LogFile, options: LoadOptions, sink) -> dict:
+    """Parse un fichier en flux et transmet les enregistrements à ``sink.add_many`` par lots ; retourne ses stats.
+
+    Lève ``BudgetExhausted`` (stats dans ``exc.args[0]``) si ``--max-lines`` est atteint.
+    """
     source = logfile.source
     default_vhost = vhost_from_filename(logfile.basename) or NO_VHOST
     stats = {"name": logfile.basename, "format": None, "lines": 0, "parsed": 0, "skipped": 0,
              "min": None, "max": None, "tz": None}
-    records: list = []
     tzs: Counter = Counter()
-    with _Stream(logfile, options.ssh_binary) as stream:
-        lines = iter_lines(stream)
-        head: list = []
-        for line in lines:
-            head.append(line)
-            if len(head) >= 64:
-                break
-        if options.custom is not None:
-            parse, stats["format"] = options.custom, "custom"
-        else:
-            name = options.fmt or detect([h for h in head if h])
-            if name is None:
-                stats["lines"] = len(head)
-                stats["skipped"] = len(head)
-                stats["format"] = "inconnu"
-                for _ in lines:
-                    stats["lines"] += 1
-                    stats["skipped"] += 1
-                return records, stats
-            parse, stats["format"] = PARSERS[name], name
-        node = source.node
+    budget = options.budget
+    batch: list = []
+    state = {"allow": 0, "min": None, "max": None, "tz": None}
 
-        def consume(it):
-            for line in it:
-                stats["lines"] += 1
-                if not line:
-                    if line is None:
-                        stats["skipped"] += 1
-                    continue
-                try:
-                    parsed = parse(line, node, default_vhost)
-                except (ValueError, KeyError, IndexError):
-                    parsed = None
-                if parsed is None:
-                    stats["skipped"] += 1
-                    continue
-                record, tz = parsed
-                tzs[tz] += 1
-                records.append(intern_record(record))
+    def flush():
+        if batch:
+            sink.add_many(batch, state["tz"])
+            batch.clear()
 
-        consume(head)
-        consume(lines)
-    stats["parsed"] = len(records)
-    if records:
-        stats["min"] = min(r[0] for r in records)
-        stats["max"] = max(r[0] for r in records)
-        stats["tz"] = tzs.most_common(1)[0][0]
-    return records, stats
+    def admit() -> None:
+        if budget is None:
+            return
+        if state["allow"] == 0:
+            state["allow"] = budget.take(BATCH)
+            if state["allow"] == 0:
+                raise BudgetExhausted(stats)
+        state["allow"] -= 1
 
-
-def load_source(source: Source, options: LoadOptions) -> tuple[list, SourceReport]:
-    """Lit les fichiers du plus récent au plus ancien et s'arrête dès qu'un fichier sort de la fenêtre."""
-    report = SourceReport(node=source.node, spec=source.public_spec)
-    records: list = []
+    rate = options.ssh_rate if source.kind == "ssh" else 0
     try:
-        files = list_files(source, options)
+        with _Stream(logfile, options.ssh_binary, rate) as stream:
+            lines = iter_lines(stream)
+            head: list = []
+            for line in lines:
+                head.append(line)
+                if len(head) >= 64:
+                    break
+            if options.custom is not None:
+                parse, stats["format"] = options.custom, "custom"
+            else:
+                name = options.fmt or detect([h for h in head if h])
+                if name is None:
+                    stats["format"] = "inconnu"
+                    for _ in head:
+                        admit()
+                        stats["lines"] += 1
+                        stats["skipped"] += 1
+                    for _ in lines:
+                        admit()
+                        stats["lines"] += 1
+                        stats["skipped"] += 1
+                    return stats
+                parse, stats["format"] = PARSERS[name], name
+            node = source.node
+            lo = hi = None
+
+            def consume(it):
+                nonlocal lo, hi
+                for line in it:
+                    admit()
+                    stats["lines"] += 1
+                    if not line:
+                        if line is None:
+                            stats["skipped"] += 1
+                        continue
+                    try:
+                        parsed = parse(line, node, default_vhost)
+                    except (ValueError, KeyError, IndexError):
+                        parsed = None
+                    if parsed is None:
+                        stats["skipped"] += 1
+                        continue
+                    record, tz = parsed
+                    tzs[tz] += 1
+                    if state["tz"] is None:
+                        state["tz"] = tz
+                    ts = record[0]
+                    if lo is None or ts < lo:
+                        lo = ts
+                    if hi is None or ts > hi:
+                        hi = ts
+                    stats["parsed"] += 1
+                    batch.append(record)
+                    if len(batch) >= BATCH:
+                        flush()
+
+            try:
+                consume(head)
+                consume(lines)
+            finally:
+                flush()
+                stats["min"], stats["max"] = lo, hi
+                if tzs:
+                    stats["tz"] = tzs.most_common(1)[0][0]
+    finally:
+        if budget is not None:
+            budget.give_back(state["allow"])
+    return stats
+
+
+def _unread(files) -> list[dict]:
+    return [{"name": f.basename, "format": None, "lines": 0, "parsed": 0, "skipped": 0,
+             "min": None, "max": None, "tz": None, "unread": True} for f in files]
+
+
+def load_source(source: Source, options: LoadOptions, sink=None, files: list | None = None):
+    """Lit les fichiers du plus récent au plus ancien, un à la fois, et s'arrête dès qu'un fichier sort de la fenêtre.
+
+    Retourne ``(sink, SourceReport)`` ; sans ``sink``, une ``RecordList`` (tous les enregistrements).
+    """
+    sink = RecordList() if sink is None else sink
+    report = SourceReport(node=source.node, spec=source.public_spec)
+    try:
+        files = list_files(source, options) if files is None else files
         newest = None
         for index, logfile in enumerate(files):
-            recs, stats = read_file(logfile, options)
+            try:
+                stats = read_file(logfile, options, sink)
+            except BudgetExhausted as exc:
+                stats = exc.args[0]
+                stats["truncated"] = True
+                report.truncated = True
+                report.files.append(stats)
+                report.files.extend(_unread(files[index + 1:]))
+                break
             if stats["max"] is not None:
                 newest = stats["max"] if newest is None else max(newest, stats["max"])
                 if report.tz is None:
                     report.tz = stats["tz"]
             since = options.since if options.since is not None else (
                 newest - options.last if options.last is not None and newest is not None else None)
-            if since is not None:
-                recs = [r for r in recs if r[0] >= since]
-            records.extend(recs)
             report.files.append(stats)
             # fichiers plus anciens : inutiles dès que celui-ci commence avant la fenêtre
             if since is not None and stats["min"] is not None and stats["min"] < since and not logfile.explicit:
-                report.files.extend({"name": f.basename, "format": None, "lines": 0, "parsed": 0, "skipped": 0,
-                                     "min": None, "max": None, "tz": None, "unread": True}
-                                    for f in files[index + 1:])
+                report.files.extend(_unread(files[index + 1:]))
                 break
     except (SourceError, OSError, EOFError, gzip.BadGzipFile) as exc:
         report.error = str(exc) if isinstance(exc, SourceError) else f"lecture impossible : {exc.__class__.__name__}"
-    return records, report
+    return sink, report
 
 
-def load_all(sources: list[Source], options: LoadOptions) -> tuple[list, list[SourceReport]]:
-    """Plusieurs sources (ex. 3 nœuds d'un cluster) lues en parallèle puis fusionnées."""
-    if len(sources) == 1:
-        records, report = load_source(sources[0], options)
-        return records, [report]
-    with ThreadPoolExecutor(max_workers=min(8, len(sources))) as pool:
-        results = list(pool.map(lambda s: load_source(s, options), sources))
-    merged: list = []
-    for recs, _ in results:
-        merged.extend(recs)
-    return merged, [rep for _, rep in results]
+def host_key(source: Source) -> tuple:
+    """Sources sur un même serveur SSH : lues en série, jamais en parallèle."""
+    return ("ssh", source.user, source.host, source.port) if source.kind == "ssh" else ("local", id(source))
+
+
+def load_all(sources: list[Source], options: LoadOptions, sink=None, plans: list[Plan] | None = None):
+    """Plusieurs sources (ex. 3 nœuds d'un cluster) lues en parallèle entre hôtes, en série sur un même hôte.
+
+    Retourne ``(sink, [SourceReport])`` dans l'ordre des sources.
+    """
+    sink = RecordList() if sink is None else sink
+    if options.budget is None:
+        options.budget = LineBudget(options.max_lines) if options.max_lines else None
+    if plans is None:
+        plans = [Plan(s, files=None) for s in sources]
+    reports: list = [None] * len(plans)
+
+    def one(index: int) -> None:
+        plan = plans[index]
+        if plan.error is not None:
+            reports[index] = SourceReport(node=plan.source.node, spec=plan.source.public_spec, error=plan.error)
+            return
+        reports[index] = load_source(plan.source, options, sink, plan.files)[1]
+
+    groups: dict = {}
+    for index, plan in enumerate(plans):
+        groups.setdefault(host_key(plan.source), []).append(index)
+
+    def run_group(indexes: list) -> None:
+        for index in indexes:
+            one(index)
+
+    if len(groups) == 1:
+        run_group(next(iter(groups.values())))
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
+            list(pool.map(run_group, groups.values()))
+    return sink, reports

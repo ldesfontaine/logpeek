@@ -111,6 +111,32 @@ class RealSshTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 3)
         self.assertIn("introuvable", proc.stdout)
 
+    def test_preflight_sizes_over_ssh(self):
+        env = dict(os.environ, PATH=self.bindir + os.pathsep + os.environ["PATH"])
+        code = ("import sys, json; sys.path.insert(0, %r); from logpeek.sources import *; "
+                "p = plan_sources([parse_source(sys.argv[1])], LoadOptions()); "
+                "print(json.dumps([p[0].error, {f.basename: f.size for f in p[0].files}, preflight(p)]))" % ROOT)
+        out = subprocess.run([sys.executable, "-c", code, f"lpbox:{self.logs}/"], capture_output=True, text=True,
+                             env=env, timeout=60, check=True)
+        error, sizes, pf = json.loads(out.stdout)
+        self.assertIsNone(error)
+        expected = {n: os.path.getsize(os.path.join(self.logs, n)) for n in os.listdir(self.logs)}
+        self.assertEqual(sizes, expected)
+        self.assertEqual(pf["bytes"], sum(expected.values()))
+        self.assertEqual(pf["estimated"], pf["bytes"] + 7 * expected["access.log.2.gz"])
+
+    def test_preflight_gate_and_rate_limit_over_ssh(self):
+        refused = self.logpeek(f"lpbox:{self.logs}/", "--all", "--json", "--warn-mb", "0.01", "--max-bytes", "1k")
+        self.assertEqual(refused.returncode, 4, refused.stderr)  # 3 fichiers listés : rien n'est lu
+        self.assertEqual(refused.stdout, "")
+        self.assertIn("--max-bytes", refused.stderr)
+        size = sum(os.path.getsize(os.path.join(self.logs, n)) for n in os.listdir(self.logs))
+        began = time.monotonic()
+        proc = self.logpeek(f"lpbox:{self.logs}/", "--all", "--json", "--rate-limit", str(size * 2))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["totals"]["requests"], len(spike_lines()))
+        self.assertGreaterEqual(time.monotonic() - began, 0.3)  # ~0,5 s au débit imposé
+
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignore les permissions")
     def test_unreadable_file_reports_error(self):
         path = os.path.join(self.logs, "access.log.1")
