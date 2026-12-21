@@ -2,7 +2,7 @@
 
 Écran « 2 secondes » (1366×768, sans scroll) : verdict ``CAUSE → EFFETS`` + barre sticky de filtres en chips
 ``+`` / ``−`` + 4 KPI (valeur · % du global · ×baseline) + timeline à silhouette fantôme (total en fond, trafic
-filtré devant) + 5 facettes cliquables (Vhosts, Bots & UA, Codes, URI, IP / réseaux) + barre d'action unique.
+filtré devant) + 5 facettes cliquables (Vhosts, Bots & UA, Codes, Pages, IP / réseaux) + barre d'action unique.
 
 Parcours « 3 clics » : clic = inclure ``+`` ; bouton ``−`` ou ``Alt+clic`` = exclure ; touche ``c`` = copier la
 mitigation adaptée au filtre actif. Clavier AZERTY sans Vim (Item 32) : ``/`` recherche, ``Esc`` par couches,
@@ -213,7 +213,7 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
     mode = "export" if export else ("live" if toolbar and toolbar.get("live") else "static")
     data = dict(report)
     data["_ui"] = {"mode": mode, "cube": cube, "view": view, "unverified": UNVERIFIED, "classes": list(CLASSES),
-                   "bots": list(NON_HUMAN), "mask_ip": bool(mask_ip)}
+                   "bots": list(NON_HUMAN), "mask_ip": bool(mask_ip), "whois": bool(toolbar)}
     title = f"logpeek · {' + '.join(report['verdict'].get('badges', []))}"
     body = _header(report, toolbar) + '<div id="banner" class="banner" role="status"></div>' + _verdict(report)
     if export:
@@ -223,27 +223,28 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
         body += """
 <div class="fbar" id="bar">
   <div class="search"><input id="q" type="search" placeholder="Filtrer… (/)" autocomplete="off" spellcheck="false"
-    aria-label="Filtrer : vhost, bot, code, URI, IP"><div id="sugg" class="sugg" role="listbox" hidden></div></div>
+    aria-label="Filtrer : vhost, bot, code, page, IP"><div id="sugg" class="sugg" role="listbox" hidden></div></div>
   <div id="chips" class="chips" aria-label="Filtres actifs"></div>
   <button type="button" class="btn ghost" id="clear">Effacer <kbd>⇧Esc</kbd></button>
 </div>
 <section class="kpis" id="kpis" aria-live="polite"></section>
 <section class="card tl" aria-label="Timeline">
-  <div class="tl-head"><h2>Timeline</h2><div id="peaks" class="peaks"></div><span class="grow"></span>
+  <div class="tl-head"><h2>Timeline</h2><div id="peaks" class="peaks"></div>
+    <div class="readout" id="readout">clic sur un pic ou glisser : choisir une période</div>
     <div class="legend" id="legend"></div></div>
   <div id="tl"><svg id="tl-svg" role="img" aria-label="Timeline : silhouette fantôme = total, devant = trafic filtré"
     tabindex="0"></svg></div>
-  <div class="readout" id="readout">Survolez pour le détail · cliquez un pic ou glissez pour choisir une période</div>
 </section>
 <div class="grid" id="facets"></div>
 <div class="actionbar" id="actionbar"></div>
 <div class="panel" id="panel" hidden></div>
+<div class="whois" id="whois" role="status" aria-live="polite" hidden></div>
 <div class="palette" id="palette" role="dialog" aria-label="Actions et aide" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>"""
-    tz = _tz_label(report.get("tz", 0))
+    tz, factor = _tz_label(report.get("tz", 0)), format(report.get("factor") or 0, "g")
     body += (f'<footer>logpeek {_e(report.get("version"))} · lecture seule · heure des logs {tz}'
-             f' · seuil pic ×{_e(report.get("factor"))} médiane · <kbd>Mod+K</kbd> actions et aide</footer>')
-    meta_csp = csp(nonce, forms=bool(toolbar), connect=mode == "live")
+             f' · seuil pic ×{factor} médiane · <kbd id="modk">Ctrl+K</kbd> actions et aide</footer>')
+    meta_csp = csp(nonce, forms=bool(toolbar), connect=bool(toolbar))
     referrer = "same-origin" if toolbar else "no-referrer"
     return f"""<!doctype html>
 <html lang="fr">
@@ -278,13 +279,13 @@ _CSS = """
 html{overflow-anchor:none;scroll-behavior:auto}
 body{margin:0;background:var(--ink);color:var(--text);font:14px/1.45 var(--font-sans)}
 a{color:inherit}
-.wrap{max-width:1360px;margin:0 auto;padding:10px 18px 64px}
+.wrap{max-width:1360px;margin:0 auto;padding:8px 18px 64px}
 .grow{flex:1}
 kbd{font:600 10.5px var(--font-mono);color:var(--text-soft);background:var(--ink);border:1px solid var(--line-strong);
 border-radius:4px;padding:0 4px;margin-left:4px}
 .top{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:34px}
 .ctx{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.chip-demo{border-color:var(--orange);color:var(--orange);background:transparent;font-weight:700;letter-spacing:.04em;font-size:11px}
+.chip-demo{border-color:var(--orange);color:var(--orange-hover);background:transparent;font-weight:700;letter-spacing:.04em;font-size:11px}
 .brand{font:800 20px/1 var(--font-display);letter-spacing:-.02em;margin-right:2px}
 .chip{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border:1px solid var(--line-strong);
 border-radius:999px;color:var(--text-soft);font-size:12px;background:var(--ink-raised);white-space:nowrap}
@@ -307,7 +308,7 @@ white-space:nowrap;text-decoration:none;transition:border-color .15s var(--ease)
 .b-info{background:var(--ink-high);color:var(--text-soft)}
 .b-warn{background:var(--orange);color:var(--ink)}
 .b-crit{background:var(--crit);color:var(--ink)}
-.verdict{margin:10px 0 6px;padding:10px 14px;background:var(--ink-raised);border:1px solid var(--line);
+.verdict{margin:8px 0 4px;padding:8px 14px;background:var(--ink-raised);border:1px solid var(--line);
 border-left:3px solid var(--line-strong);border-radius:var(--radius)}
 .verdict.l-crit{border-left-color:var(--crit)}
 .verdict.l-warn{border-left-color:var(--orange)}
@@ -322,7 +323,7 @@ border:1px solid var(--line-strong);border-radius:5px;padding:1px 5px}
 .g-warn{color:var(--orange)}
 .g-crit{color:var(--crit)}
 .vline{font:650 17px/1.3 var(--font-display);min-width:0}
-.vsub{display:flex;gap:6px 14px;align-items:center;flex-wrap:wrap;color:var(--text-soft);font-size:12.5px;margin:6px 0 0 26px}
+.vsub{display:flex;gap:6px 14px;align-items:center;flex-wrap:wrap;color:var(--text-soft);font-size:12.5px;margin:4px 0 0 26px}
 .truth{color:var(--muted)}
 .fbar{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--ink);
 padding:6px 0;border-bottom:1px solid var(--line)}
@@ -346,12 +347,12 @@ border:1px solid var(--mauve-light);background:var(--mauve);color:var(--text)}
 .fchip .lab{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:1px 4px 1px 6px}
 .fchip .x{color:var(--text-soft)}
 .fchip button:focus-visible,.fchip:focus-within{outline:2px solid var(--text);outline-offset:1px}
-.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:10px}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px}
 @media (max-width:760px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.kpi{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:9px 14px;min-width:0}
+.kpi{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:7px 14px;min-width:0}
 .kpi h3{font:600 10.5px var(--font-sans);text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0}
 .kpi .v{display:block;font:700 22px/1.3 var(--font-display);letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kpi .s,.kpi .r{display:block;font-size:12px;color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .s{display:block;font-size:12px;color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi .r{color:var(--muted)}
 .kpi button.lk{all:unset;cursor:pointer;border-bottom:1px dotted transparent}
 .kpi button.lk.v{display:block;max-width:100%;font:700 22px/1.3 var(--font-display);letter-spacing:-.01em;
@@ -359,9 +360,10 @@ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi button.lk:hover,.kpi button.lk:focus-visible{color:var(--text);border-bottom-color:var(--mauve-light)}
 .kpi.k-crit .v{color:var(--crit)}
 .kpi.k-warn .v{color:var(--orange)}
-.card{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:10px 14px;margin-top:10px;min-width:0}
+.card{background:var(--ink-raised);border:1px solid var(--line);border-radius:var(--radius);padding:8px 14px;margin-top:8px;min-width:0}
 .card h2{font:600 11px var(--font-sans);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0}
-.tl-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:24px}
+.tl-head{display:flex;align-items:center;gap:6px 12px;min-height:24px}
+@media (max-width:900px){.tl-head{flex-wrap:wrap}}
 .peaks{display:flex;gap:6px;flex-wrap:wrap}
 .pk{font:600 12px var(--font-sans);border-radius:999px;padding:1px 9px;cursor:pointer;background:var(--ink-high);
 color:var(--text-soft);border:1px solid var(--line-strong)}
@@ -371,44 +373,70 @@ color:var(--text-soft);border:1px solid var(--line-strong)}
 .legend{display:flex;gap:10px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
 #tl{margin-top:4px}
-#tl-svg{display:block;width:100%;height:150px;touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
+#tl-svg{display:block;width:100%;height:98px;touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
+@media (min-height:860px){#tl-svg{height:140px}}
 #tl-svg:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px;border-radius:6px}
-.readout{height:17px;margin-top:2px;font:12px/17px var(--font-mono);color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.grid{display:grid;gap:0 10px;grid-template-columns:minmax(0,1fr)}
+.readout{flex:1;min-width:0;text-align:right;font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.reading .readout{color:var(--text);font-variant-numeric:tabular-nums}
+.reading .legend{display:none}
+.grid{display:grid;gap:0 8px;grid-template-columns:minmax(0,1fr)}
 @media (min-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (min-width:1100px){.grid{grid-template-columns:repeat(6,minmax(0,1fr))}.grid>.s2{grid-column:span 2}
 .grid>.s3{grid-column:span 3}.grid>.s6{grid-column:1/-1}}
-.fhead{display:flex;align-items:center;gap:6px;min-height:22px;flex-wrap:wrap}
+.fhead{display:flex;align-items:center;gap:6px;min-height:22px;margin-bottom:3px}
+.fhead h2,.fhead .colh{white-space:nowrap}
+.fhead .sub{font-size:11.5px;color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.fhead [title]{cursor:help}
+.fhead .colh{margin-left:auto;font-size:11px;color:var(--muted)}
 .fhead .tog{all:unset;cursor:pointer;font-size:11px;color:var(--muted);padding:0 5px;border-radius:5px;border:1px solid transparent}
 .fhead .tog[aria-pressed=true]{color:var(--text);border-color:var(--line-strong)}
-.truth-b{font-size:11px;color:var(--text-soft)}
-.frow{display:grid;grid-template-columns:minmax(0,1fr) 58px 44px 62px 22px;gap:6px;align-items:center;min-height:25px;
-border-radius:6px;padding:0 2px}
-.frow.sub{padding-left:14px}
-.frow:hover,.frow:focus-within{background:var(--ink-high)}
+.truth-b{font-size:11px;color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.frow{display:grid;grid-template-columns:minmax(0,1fr) 20px 50px 44px 56px;gap:6px;align-items:center;height:22px;
+line-height:22px;margin:1px -6px 0;padding:0 6px;border-radius:5px;cursor:pointer;
+background:linear-gradient(var(--ghost),var(--ghost)) 0 0/var(--w,0%) 100% no-repeat}
+.nox .frow{grid-template-columns:minmax(0,1fr) 20px 50px 44px}
+.nox .frow .x{display:none}
+.frow.sub{margin-left:12px}
+.frow:hover,.frow:focus-within{background-color:var(--ink-high)}
 .frow.on-inc{box-shadow:inset 2px 0 0 var(--mauve-light)}
 .frow.on-exc{box-shadow:inset 2px 0 0 var(--orange);opacity:.75}
-.fv{all:unset;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12.5px var(--font-mono);
+.fv{all:unset;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12.5px/22px var(--font-mono);
 color:var(--text)}
 .fv:focus-visible{outline:2px solid var(--mauve-light);outline-offset:1px;border-radius:3px}
-.fv .tag{font:600 10.5px var(--font-sans);color:var(--muted);margin-right:5px}
-.fcell{display:flex;align-items:center;gap:2px;min-width:0}
+.fv .tag{font:11px var(--font-sans);color:var(--muted);margin-left:8px}
+.fcell{display:flex;align-items:center;gap:4px;min-width:0}
 .fcell .fv{flex:1}
-.unfold{all:unset;cursor:pointer;width:14px;text-align:center;color:var(--muted);font-size:11px}
+.unfold{all:unset;flex:none;cursor:pointer;width:14px;text-align:center;color:var(--muted);font-size:11px}
 .unfold:focus-visible{outline:2px solid var(--mauve-light)}
 .fv .sw{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px}
 .frow .n,.frow .p,.frow .x{text-align:right;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .frow .p{color:var(--muted)}
 .frow .x{color:var(--text-soft)}
-.frow .x.up{color:var(--orange)}
+.frow .x.up{color:var(--orange-hover)}
 .fx{all:unset;cursor:pointer;visibility:hidden;text-align:center;border-radius:5px;color:var(--orange);font-weight:700}
 .frow:hover .fx,.frow:focus-within .fx{visibility:visible}
 .fx:focus-visible{visibility:visible;outline:2px solid var(--orange)}
-.more{all:unset;cursor:pointer;font-size:12px;color:var(--mauve-light);padding:2px 2px}
+.more{all:unset;cursor:pointer;font-size:12px;color:var(--mauve-light);padding:3px 0 0}
+.more:hover{color:var(--text)}
+.more:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px;border-radius:3px}
+.who{all:unset;flex:none;box-sizing:border-box;max-width:min(230px,55%);cursor:pointer;overflow:hidden;text-overflow:ellipsis;
+white-space:nowrap;padding:0 6px;border:1px solid transparent;border-radius:5px;font:11px/17px var(--font-sans);color:var(--muted)}
+.frow:hover .who,.who:hover,.who[aria-expanded=true]{border-color:var(--line-strong);color:var(--text)}
+.who:focus-visible{outline:2px solid var(--mauve-light);outline-offset:1px}
+.who.known{color:var(--mauve-light)}
+.who,.fv,.more{scroll-margin:56px 0}
+.whois{position:fixed;z-index:8;width:320px;max-width:calc(100vw - 28px);padding:12px 14px;background:var(--ink-high);
+border:1px solid var(--line-strong);border-radius:10px;font-size:12.5px}
+.whois .org{font:700 16px/1.3 var(--font-display);overflow-wrap:anywhere}
+.whois .ip{font:12px var(--font-mono);color:var(--muted);overflow-wrap:anywhere}
+.whois dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 14px;margin:9px 0 0}
+.whois dt{color:var(--muted)}
+.whois dd{margin:0;overflow-wrap:anywhere}
+.whois .src{margin-top:9px;padding-top:7px;border-top:1px solid var(--line);font-size:11.5px;color:var(--muted)}
 .empty{color:var(--muted);font-size:12.5px;padding:4px 0}
 .zero{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .actionbar{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;gap:8px;align-items:center;flex-wrap:wrap;
-padding:7px 18px;background:var(--ink-raised);border-top:1px solid var(--line-strong);font-size:13px}
+padding:7px max(18px,calc((100vw - 1360px)/2 + 18px));background:var(--ink-raised);border-top:1px solid var(--line-strong);font-size:13px}
 .actionbar .lab{color:var(--muted);font:600 11px var(--font-sans);text-transform:uppercase;letter-spacing:.07em}
 .actionbar .lvl{color:var(--muted)}
 .actionbar .t{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -430,6 +458,7 @@ border-radius:8px;padding:6px 9px}
 .palette button{all:unset;display:flex;justify-content:space-between;gap:10px;width:100%;box-sizing:border-box;padding:5px 8px;
 border-radius:6px;cursor:pointer;font-size:13px}
 .palette button[aria-selected=true],.palette button:hover{background:var(--ink-high)}
+#clear.off{visibility:hidden}
 .toast{position:fixed;right:16px;bottom:52px;z-index:40;color:var(--mauve-light);background:var(--ink-high);border:1px solid var(--line-strong);
 border-radius:8px;padding:4px 10px;font-size:12.5px;opacity:0;transition:opacity .15s var(--ease);pointer-events:none}
 .toast.on{opacity:1}
@@ -452,7 +481,8 @@ const HCLS = ["2xx", "3xx", "4xx", "5xx", "autre"];
 const HCOL = ["#b999c7", "#aaa1ae", "#d96542", "#f2555a", "#69407b"];
 const GHOST_FILL = "#b999c7", GHOST_OPACITY = 0.14;
 const GLYPH = {ok: "●", info: "◆", warn: "▲", crit: "✕"};
-const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "URI", status: "code", method: "méthode", q: "texte"};
+const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "page", status: "code", method: "méthode", q: "texte"};
+const NO_VHOST = "—";
 const BOTS = new Set(UI.bots || []);
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
 const MODK = IS_MAC ? "⌘" : "Ctrl";
@@ -478,7 +508,7 @@ function sv(tag, attrs) {
 }
 const nf = (v) => Math.round(v).toLocaleString("fr-FR").replace(/\s/g, "\u202f");
 function pct(s) { const p = s * 100; return (p >= 10 || p === 0 ? p.toFixed(0) : p.toFixed(1).replace(".", ",")) + "\u00a0%"; }
-function fx(x) { if (x === null || x === undefined) return ""; if (x === Infinity) return "nouveau"; return "×" + (x >= 10 ? x.toFixed(0) : x.toFixed(1).replace(".", ",")); }
+function fx(x) { if (x === null || x === undefined) return ""; if (x === Infinity) return "nouveau"; if (x >= 1000) return "×999+"; return "×" + (x >= 10 ? x.toFixed(0) : x.toFixed(1).replace(".", ",")); }
 const pad = (x) => String(x).padStart(2, "0");
 const dt = (ts) => new Date((ts + TZ) * 1000);
 const hm = (ts) => { const d = dt(ts); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); };
@@ -499,7 +529,7 @@ function copy(text, label) {
 function fallbackCopy(text) {
   const ta = el("textarea", null); ta.value = text; ta.setAttribute("readonly", ""); document.body.append(ta); ta.select();
   let ok = false; try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
-  ta.remove(); toast(ok ? "● Copié" : "◆ Copie refusée par le navigateur : sélectionnez le texte");
+  ta.remove(); toast(ok ? "● Copié" : "◆ Copie refusée par le navigateur : sélectionne le texte");
 }
 
 // ------------------------------------------------------------------ état (fragment d'URL partageable)
@@ -618,7 +648,7 @@ async function fetchApi() {
     R = localQuery(); renderAll(); return;
   }
   if (!res.ok) { toast("✕ " + (data.error || "requête refusée")); return; }
-  if (data.partial) { banner("▲ Résultat partiel (budget 1,5 s dépassé) : affinez (vhost, bot ou plage)"); return; }
+  if (data.partial) { banner("▲ Résultat partiel (budget 1,5 s dépassé) : affine (vhost, bot ou plage)"); return; }
   banner(data.truncated ? "▲ Base pleine (4 Go) : vue tronquée" : "");
   R = data; renderAll();
 }
@@ -715,7 +745,7 @@ function localQuery() {
     {id: "volume", title: "Volume", value: nf(n) + " req", level: "info", sub: g ? pct(n / g) + " du total" : "", ratio_label: xv === null ? "" : fx(xv) + " vs " + baseLabel},
     {id: "rate", title: "Débit", value: nf(maxRpm) + " req/min pic", level: "info", sub: "médiane " + nf(med / (STEP / 60)) + " req/min", ratio_label: xr === null ? "" : fx(xr) + " vs " + (selected && bn ? baseLabel : "médiane")},
     {id: "errors", title: "Erreurs", value: pct(sh5) + " 5xx", level: lvl5, glyph: GLYPH[lvl5], click: {status: "5xx"}, sub: "4xx " + pct(n ? cls[2] / n : 0), ratio_label: b5 ? fx(sh5 / b5) + " vs " + baseLabel : ""},
-    {id: "origins", title: "Origines", value: nf(D.totals.ips || 0) + " IP", level: "info", click: {cls: "bot-*"}, alt_click: {cls: "human-*"}, sub: C.fallback ? "classes : base en préparation" : pct(n ? bots / n : 0) + " bots", ratio_label: "", note: "bande passante : non loggé → ajoutez $body_bytes_sent / $request_time"},
+    {id: "origins", title: "Origines", value: nf(D.totals.ips || 0) + " IP", level: "info", click: {cls: "bot-*"}, alt_click: {cls: "human-*"}, sub: C.fallback ? "classes : base en préparation" : pct(n ? bots / n : 0) + " bots", ratio_label: "", note: "bande passante : non loggé → ajoute $body_bytes_sent / $request_time"},
   ];
   const peaks = (D.peaks || []).map((p) => ({id: p.id, a: p.a, b: p.b, label: p.label, level: p.level}));
   const view = UI.view;
@@ -827,7 +857,8 @@ function renderChips() {
     c.title = (neg ? "ET NON " : "") + DIM_LABEL[dim] + " ∈ {" + st[side][dim].join(" OU ") + "}";
     box.append(c);
   }
-  if (!box.childNodes.length) box.append(el("span", "empty", "Cliquez une ligne pour filtrer · − pour exclure"));
+  $("clear").classList.toggle("off", !order.length);
+  if (!box.childNodes.length) box.append(el("span", "empty", "Clique une ligne pour filtrer · − pour exclure"));
 }
 function renderKpis() {
   const box = $("kpis"); box.replaceChildren();
@@ -840,8 +871,9 @@ function renderKpis() {
         "Clic : filtrer" + (k.alt_click ? " · Alt+clic : humains seuls" : ""));
       card.append(b);
     } else card.append(el("span", "v", value));
-    if (k.sub) card.append(el("span", "s", k.sub));
-    if (k.ratio_label && !k.ratio_label.startsWith("—")) card.append(el("span", "r", k.ratio_label));
+    const line = el("span", "s", k.sub || "");
+    if (k.ratio_label && !k.ratio_label.startsWith("—")) line.append(el("span", "r", (k.sub ? " · " : "") + k.ratio_label));
+    if (line.textContent) { line.title = line.textContent; card.append(line); }
     if (k.note) card.title = k.note;
     box.append(card);
   }
@@ -851,7 +883,7 @@ function renderKpis() {
 const svg = $("tl-svg"), READOUT_HINT = $("readout").textContent;
 let geo = null, gSel = null, drag = null;
 function draw() {
-  const W = Math.max(260, Math.round(svg.getBoundingClientRect().width || 600)), H = 132;
+  const W = Math.max(260, Math.round(svg.getBoundingClientRect().width || 600)), H = Math.round(svg.clientHeight || 98);
   const L = 40, Rr = 6, T = 6, B = 18, bw = (W - L - Rr) / N;
   svg.setAttribute("viewBox", "0 0 " + W + " " + H);
   svg.replaceChildren();
@@ -908,6 +940,7 @@ function idxAt(ev) {
   return Math.max(0, Math.min(N - 1, Math.floor((x - geo.L) / geo.bw)));
 }
 function readout(i) {
+  svg.closest(".tl").classList.add("reading");
   const v = R.timeline.cls[i], t = v.reduce((s, x) => s + x, 0), g = R.timeline.ghost[i] || 0, m = STEP / 60;
   $("readout").textContent = dm(tsOf(i)) + " " + span(i, i) + " · filtré " + nf(t / m) + " req/min · total " + nf(g / m) + " req/min · 4xx " + (t ? pct(v[2] / t) : "—") + " · 5xx " + (t ? pct(v[3] / t) : "—");
 }
@@ -928,7 +961,8 @@ svg.addEventListener("pointerup", (ev) => {
   else { const p = peakAt(idxAt(ev)); if (p) setTime(p.a, p.b); }
 });
 svg.addEventListener("pointercancel", () => { drag = null; drawSel(); });
-svg.addEventListener("pointerleave", () => { if (!drag) $("readout").textContent = READOUT_HINT; });
+svg.addEventListener("pointerleave", () => { if (!drag) { $("readout").textContent = READOUT_HINT; svg.closest(".tl").classList.remove("reading"); } });
+svg.addEventListener("blur", () => { $("readout").textContent = READOUT_HINT; svg.closest(".tl").classList.remove("reading"); });
 svg.addEventListener("dblclick", () => clearTime());
 svg.addEventListener("keydown", (ev) => {
   if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
@@ -954,7 +988,8 @@ const FACETS = [
   {id: "vhost", title: "Vhosts", dim: "vhost"},
   {id: "bot", title: "Bots & UA", dim: "agent"},
   {id: "status", title: "Codes HTTP", dim: "status"},
-  {id: "uri", title: "URI normalisées", dim: "uri"},
+  {id: "uri", title: "Pages les plus appelées", dim: "uri", sub: "paramètres regroupés",
+    tip: "Les adresses qui ne diffèrent que par un numéro ou un paramètre comptent pour une seule page : /produit/12?page=2 et /produit/98?page=7 → /produit/{n}?page=*"},
   {id: "ip", title: "IP / réseaux", dim: "ip"},
 ];
 function ratioOf(r) {
@@ -971,24 +1006,29 @@ function sortRows(rows, total) {
 function rowState(dim, v) { return (st.inc[dim] || []).includes(v) ? "on-inc" : (st.exc[dim] || []).includes(v) ? "on-exc" : ""; }
 function frow(dim, value, label, r, extra) {
   const row = el("div", "frow " + rowState(dim, value) + (extra && extra.sub ? " sub" : ""));
+  row.style.setProperty("--w", (100 * Math.min(1, r.share || 0)).toFixed(1) + "%");      // barre de part, en fond
   const v = el("button", "fv");
   v.type = "button"; v.dataset.dim = dim; v.dataset.val = value;
   if (extra && extra.prefix) v.append(extra.prefix);
   v.append(label);
+  if (extra && extra.suffix) v.append(extra.suffix);
   v.title = value + " · clic : inclure · Alt+clic ou − : exclure";
   v.addEventListener("click", (ev) => addFilter(dim, value, ev.altKey));
   const x = ratioOf(r);
   const minus = btn("fx", "−", () => addFilter(dim, value, true), "Exclure (−)");
   minus.tabIndex = -1;
-  row.append(v, el("span", "n", nf(r.n)), el("span", "p", pct(r.share || 0)), el("span", "x" + (x !== null && x >= 3 ? " up" : ""), fx(x)), minus);
+  row.append(v, minus, el("span", "n", nf(r.n)), el("span", "p", pct(r.share || 0)), el("span", "x" + (x !== null && x >= 3 ? " up" : ""), fx(x)));
+  row.addEventListener("click", (ev) => { if (!ev.target.closest("button")) addFilter(dim, value, ev.altKey); });      // toute la ligne filtre
   return row;
 }
 function facetCard(f) {
   const data = (R.facets || {})[f.id] || {rows: [], total: 0};
   if (!(data.rows || []).length) return null;                    // zéro bloc vide
+  if (f.id === "vhost" && data.rows.length === 1 && data.rows[0].v === NO_VHOST) return null;       // log sans vhost : rien à comparer
   const card = el("section", "card facet");
   card.dataset.facet = f.id;
   const head = el("div", "fhead", el("h2", null, f.title));
+  if (f.tip) { const t = el("span", "sub", "· " + f.sub); t.title = head.firstChild.title = f.tip; head.append(t); }
   if (data.note) head.append(el("span", "truth-b", "◆ " + data.note));
   if (f.id === "bot") { const t = el("span", "truth-b", "◆ " + unverShort()); t.title = R.unverified || UI.unverified; head.append(t); }
   if (f.id === "ip" && !R.local) {
@@ -997,6 +1037,8 @@ function facetCard(f) {
       t.setAttribute("aria-pressed", String(st.net === k)); head.append(t);
     }
   }
+  if ((data.rows || []).some((r) => ratioOf(r) !== null)) { const t = el("span", "colh", "vs avant"); t.title = "Débit comparé à la période de référence (" + R.baseline.label + ")"; head.append(t); }
+  else card.classList.add("nox");                                          // pas de référence : pas de colonne vide
   card.append(head);
   const body = el("div", "rows");
   const limit = open.facets[f.id] ? 50 : 5;
@@ -1010,8 +1052,9 @@ function facetCard(f) {
         const sw = el("i", "sw"); sw.style.background = HCOL[k]; prefix = sw;
       }
       if (f.id === "ip" && st.net !== "ip" && r.v !== "non-IP") value = r.v;
-      const row = frow(f.dim, value, r.v, r, {prefix});
+      const row = frow(f.dim, value, f.id === "vhost" && r.v === NO_VHOST ? "sans vhost" : r.v, r, {prefix});
       if (f.id === "uri" && r.variants) row.firstChild.title = r.v + " · " + nf(r.variants) + " variantes · clic : inclure · − : exclure";
+      if (f.id === "ip") addWhois(row, r.v);
       body.append(row);
     }
     if (rows.length > 5) body.append(btn("more", open.facets[f.id] ? "− réduire" : "+ " + (rows.length - 5) + " autres", () => { open.facets[f.id] = !open.facets[f.id]; renderFacets(); }));
@@ -1031,14 +1074,14 @@ function renderBot(body, data, limit) {
   const groups = sortRows([...fams.values()].map((g) => ({...g, v: g.fam, b: g.hasB ? g.b : null})), data.total || 0);
   for (const g of groups.slice(0, limit)) {
     const key = g.cls + "|" + g.fam, opened = !!open.fams[key];
-    const tog = g.agents.length > 1 || (g.agents.length === 1 && g.agents[0].v !== g.fam) ? btn("unfold", opened ? "▾" : "▸", (ev) => { ev.stopPropagation(); open.fams[key] = !opened; renderFacets(); }, "Déplier les agents") : null;
-    const row = frow("fam", g.fam, g.fam, g, {prefix: el("span", "tag", g.cls)});
+    const tog = g.agents.length > 1 || (g.agents.length === 1 && g.agents[0].v !== g.fam) ? btn("unfold", opened ? "▾" : "▸", (ev) => { ev.stopPropagation(); open.fams[key] = !opened; renderFacets(); }, "Déplier les agents") : el("span", "unfold");
+    const row = frow("fam", g.fam, g.fam, g, {suffix: el("span", "tag", g.cls)});
     const label = row.firstChild, cell = el("span", "fcell");
     label.replaceWith(cell);
-    if (tog) { tog.setAttribute("aria-expanded", String(opened)); cell.append(tog); }
-    cell.append(label);
+    if (tog.tagName === "BUTTON") tog.setAttribute("aria-expanded", String(opened));
+    cell.append(tog, label);
     body.append(row);
-    if (opened) for (const a of g.agents) body.append(frow("agent", a.v, a.v, a, {sub: true, prefix: el("span", "tag", "›")}));
+    if (opened) for (const a of g.agents) body.append(frow("agent", a.v, a.v, a, {sub: true}));
   }
   if (groups.length > 5) body.append(btn("more", open.facets.bot ? "− réduire" : "+ " + (groups.length - 5) + " autres", () => { open.facets.bot = !open.facets.bot; renderFacets(); }));
 }
@@ -1049,8 +1092,75 @@ function renderFacets() {
   const first = cards.length === 4 ? 2 : Math.min(3, cards.length);   // 3 + 2, 2 + 2, ou une seule rangée : jamais de trou
   cards.forEach((c, k) => { const per = k < first ? first : cards.length - first; c.classList.add("s" + 6 / per); });
   box.replaceChildren(...cards);
+  if (who) { const b = whoisBtn(who); if (b) b.setAttribute("aria-expanded", "true"); else closeWhois(); }
   if (focus) { const t = [...box.querySelectorAll(".fv")].find((b) => b.dataset.dim === focus[0] && b.dataset.val === focus[1]); if (t) t.focus({preventScroll: true}); }
 }
+
+// ------------------------------------------------------------------ « Qui possède cette IP ? » (RDAP, une requête par clic)
+const WHO = new Map();          // réponses déjà obtenues (mémoire de la page seulement, jamais exportées)
+let who = null;                 // IP du popover ouvert
+const whoisBtn = (ip) => [...document.querySelectorAll("#facets .who")].find((b) => b.dataset.ip === ip) || null;
+function whoLabel(ip) {
+  const w = WHO.get(ip);
+  if (!w) return "whois";
+  return w.state === "private" ? "réseau privé" : w.state === "doc" ? "documentation" : w.org + (w.country ? " · " + w.country : "");
+}
+function addWhois(row, value) {
+  if (!UI.whois || MODE === "export" || st.net === "16" || value === "non-IP") return;      // /16 : plusieurs titulaires
+  const ip = value.split("/")[0], label = row.firstChild, cell = el("span", "fcell");
+  const b = btn("who" + (WHO.has(ip) ? " known" : ""), whoLabel(ip), (ev) => { ev.stopPropagation(); askWhois(ip); },
+    "Qui possède cette IP ? (w) · interroge le registre officiel, pour cette adresse seulement");
+  b.dataset.ip = ip; b.setAttribute("aria-expanded", "false"); b.setAttribute("aria-controls", "whois");
+  label.replaceWith(cell); cell.append(label, b);
+}
+function closeWhois() {
+  const b = who && whoisBtn(who); if (b) b.setAttribute("aria-expanded", "false");
+  who = null; $("whois").hidden = true;
+}
+async function askWhois(ip) {
+  if (who === ip) { closeWhois(); return; }
+  closeWhois(); who = ip;
+  const b = whoisBtn(ip); if (b) b.setAttribute("aria-expanded", "true");
+  let data = WHO.get(ip);
+  if (!data) {
+    showWhois(ip, {org: "Recherche…"});
+    try {
+      const res = await fetch("/api/whois?ip=" + encodeURIComponent(ip), {headers: {"X-Logpeek": "1"}, credentials: "same-origin", cache: "no-store"});
+      data = await res.json();
+      if (!res.ok) data = {state: "unavailable", org: "Indisponible", detail: data.error};
+    } catch (e) { data = {state: "unavailable", org: "Indisponible", detail: "UI locale injoignable"}; }
+    if (data.state !== "unavailable") {
+      WHO.set(ip, data);
+      const now = whoisBtn(ip); if (now) { now.textContent = whoLabel(ip); now.classList.add("known"); }
+    }
+  }
+  if (who === ip) showWhois(ip, data);
+}
+function countryName(c) {
+  if (!/^[A-Z]{2}$/.test(c)) return c;
+  try { return new Intl.DisplayNames(["fr"], {type: "region"}).of(c) + " (" + c + ")"; } catch (e) { return c; }
+}
+function showWhois(ip, w) {
+  const p = $("whois"), b = whoisBtn(ip);
+  p.replaceChildren(el("div", "org", w.org), el("div", "ip", ip));
+  const dl = el("dl");
+  for (const [k, v] of [["Pays", w.country && countryName(w.country)], ["Plage", w.range], ["ASN", w.asn], ["Réseau", w.net]]) if (v) dl.append(el("dt", null, k), el("dd", null, v));
+  if (dl.childNodes.length) p.append(dl);
+  const src = [w.detail, w.source && "source : " + w.source, (w.state === "private" || w.state === "doc" || w.state === "demo") && "aucune requête envoyée"].filter(Boolean).join(" · ");
+  if (src) p.append(el("div", "src", src));
+  p.hidden = false;
+  if (b) placeWhois();
+}
+function placeWhois() {                                                    // suit sa ligne au défilement
+  const p = $("whois"), b = whoisBtn(who);
+  if (!b) { closeWhois(); return; }
+  const r = b.getBoundingClientRect(), h = p.offsetHeight, wd = p.offsetWidth, floor = $("actionbar").getBoundingClientRect().top - 8;
+  if (r.bottom < $("bar").getBoundingClientRect().bottom || r.top > floor) { closeWhois(); return; }
+  p.style.left = Math.max(14, Math.min(r.right - wd, document.documentElement.clientWidth - wd - 14)) + "px";
+  p.style.top = (r.bottom + 6 + h <= floor ? r.bottom + 6 : Math.max(8, r.top - 6 - h)) + "px";
+}
+document.addEventListener("pointerdown", (ev) => { if (who && !ev.target.closest(".whois, .who")) closeWhois(); });
+for (const ev of ["scroll", "resize"]) window.addEventListener(ev, () => { if (who) placeWhois(); }, {passive: true});
 
 // ------------------------------------------------------------------ actions (mitigation)
 function primary() { return (R && R.actions || [])[0] || null; }
@@ -1063,7 +1173,8 @@ function renderActionBar() {
   else {
     const cp = btn("btn primary", "Copier la règle ", () => copyPrimary(), "Copier (c)");
     cp.append(el("kbd", null, "c"));
-    box.append(cp, el("span", "t", a.title), el("span", "lvl", a.level));
+    box.append(cp, el("span", "t", a.title));
+    if (!a.title.toLowerCase().startsWith(a.level.toLowerCase())) box.append(el("span", "lvl", a.level));
     box.append(btn("btn ghost", "▾ détails", () => togglePanel(a), "Onglets, test, retour arrière"));
   }
   box.append(el("span", "grow"));
@@ -1211,6 +1322,7 @@ const KEYMAP = [
   {keys: "↵", label: "Inclure la ligne focalisée · sinon isoler le verdict", run: isolate},
   {keys: "- · Alt+↵", label: "Exclure la ligne focalisée", run: () => excludeFocused()},
   {keys: "↑ ↓ · ← →", label: "Se déplacer dans une facette · entre facettes"},
+  {keys: "w", label: "Qui possède l'IP focalisée ? (registre officiel)", run: () => whoisFocused()},
   {keys: "i", label: "Inverser le chip focalisé (+ ⇄ −)", run: () => invertFocused()},
   {keys: "Esc", label: "Reculer d'une couche (panneau, recherche, dernier chip)", run: () => escLayer()},
   {keys: IS_MAC ? "⌘Esc" : "⇧Esc", label: "Tout effacer", run: clearAll},
@@ -1255,6 +1367,10 @@ function runPal(k) { const it = palItems[k]; $("palette").hidden = true; if (it 
 // ------------------------------------------------------------------ clavier (AZERTY sans Vim, Item 32)
 function focusedRow() { const a = document.activeElement; return a && a.classList && a.classList.contains("fv") ? a : null; }
 function excludeFocused() { const f = focusedRow(); if (f) addFilter(f.dataset.dim, f.dataset.val, true); }
+function whoisFocused() {
+  const f = focusedRow(), b = f && f.dataset.dim === "ip" ? f.parentNode.querySelector(".who") : document.querySelector("#facets .who");
+  if (b) { if (!f) b.focus(); askWhois(b.dataset.ip); } else toast("◆ Pas d'IP dans cette vue");
+}
 function invertFocused() {
   const a = document.activeElement, chip = a && a.closest ? a.closest(".fchip") : null;
   if (chip && chip.dataset.dim) { invertDim(chip.dataset.side, chip.dataset.dim); return; }
@@ -1263,6 +1379,7 @@ function invertFocused() {
 }
 function escLayer() {
   if (!$("palette").hidden) { $("palette").hidden = true; return; }
+  if (who) { closeWhois(); return; }
   if (panelState) { togglePanel(); return; }
   if (document.activeElement === input) {
     if (input.value) { input.value = ""; showSugg([]); return; }
@@ -1315,12 +1432,14 @@ document.addEventListener("keydown", (ev) => {
   if (key === "/") { ev.preventDefault(); input.focus(); input.select(); return; }
   if (key === "-") { ev.preventDefault(); excludeFocused(); return; }
   if (key === "c") { ev.preventDefault(); copyPrimary(); return; }
+  if (key === "w") { ev.preventDefault(); whoisFocused(); return; }
   if (key === "i") { ev.preventDefault(); invertFocused(); return; }
   if (key === "r") { ev.preventDefault(); reloadLogs(); return; }
   if (key === "l") { ev.preventDefault(); openSample(); }
 });
 
 // ------------------------------------------------------------------ démarrage
+if (IS_MAC && $("modk")) $("modk").textContent = "⌘K";
 const legend = $("legend");
 HCLS.slice(0, 4).forEach((c, k) => { const i = el("i"); i.style.background = HCOL[k]; legend.append(el("span", null, i, c)); });
 { const i = el("i"); i.style.background = "rgb(185 153 199 / 0.28)"; legend.append(el("span", null, i, "trafic total")); }
@@ -1342,10 +1461,11 @@ new ResizeObserver(() => { cancelAnimationFrame(rz); rz = requestAnimationFrame(
 
 # --------------------------------------------------------------------------- écran d'accueil (logpeek sans argument)
 
-def render_home(*, nonce: str, csrf: str, error: str | None = None, current: bool = False) -> str:
+def render_home(*, nonce: str, csrf: str, error: str | None = None, current: bool = False, cwd: str = "") -> str:
     """Accueil « 3 cartes » : démo en 1 clic, fichier / dossier local, serveur SSH (lecture seule).
 
     Aucun flag à connaître : chaque carte poste vers l'UI locale (cookie ``SameSite=Strict`` + jeton CSRF).
+    ``cwd`` sert seulement à mémoriser un chemin relatif en absolu dans les sources récentes (``localStorage``).
     """
     from . import __version__
     token = _e(csrf)
@@ -1355,7 +1475,7 @@ def render_home(*, nonce: str, csrf: str, error: str | None = None, current: boo
 <header class="htop"><span class="brand">logpeek</span><span class="grow"></span>{back}</header>
 <main class="home">
   <h1>Qu'est-ce qui brûle sur ton serveur&nbsp;?</h1>
-  <p class="lede">Choisis une source. Lecture seule&nbsp;: rien n'est modifié, rien ne quitte ta machine.</p>
+  <p class="lede">Choisis une source. Lecture seule&nbsp;: rien n'est modifié, tes logs ne quittent pas ta machine.</p>
   {flash}
   <div class="cards">
     <section class="hcard demo" id="card-1" aria-labelledby="t1">
@@ -1367,39 +1487,48 @@ def render_home(*, nonce: str, csrf: str, error: str | None = None, current: boo
         <input type="hidden" name="csrf" value="{token}"><input type="hidden" name="kind" value="demo">
         <button type="submit" class="btn primary big" id="demo-btn" autofocus>Lancer la démo <kbd>↵</kbd></button>
       </form>
-      <p class="path"><span class="dim">Parcours</span> vhost → Meta → 5xx → copier la règle</p>
+      <p class="path"><span class="dim">Parcours</span> vhost → Meta → 5xx → règle</p>
       <p class="cmd">logpeek --demo</p>
     </section>
     <section class="hcard" id="card-2" aria-labelledby="t2">
       <p class="eyebrow"><span class="num">2</span>Fichier local</p>
       <h2 id="t2">Fichier ou dossier</h2>
-      <label class="drop" id="drop" tabindex="-1">
-        <input type="file" id="file" multiple accept=".log,.gz,.txt,.1,.2,.3" hidden>
-        <span class="dz-main">Glisse un <b>.log</b> ou <b>.gz</b> ici</span>
-        <span class="dz-sub">ou <u>parcourir</u> · 256&nbsp;Mo max</span>
-      </label>
       <form method="post" action="/load" class="go row" data-busy="Lecture…">
         <input type="hidden" name="csrf" value="{token}"><input type="hidden" name="kind" value="path">
-        <input name="value" type="text" required maxlength="1024" placeholder="/var/log/nginx/" autocomplete="off"
-          spellcheck="false" aria-label="Chemin d'un fichier ou d'un dossier de logs">
+        <div class="field">
+          <input name="value" id="path" type="text" required maxlength="1024" placeholder="/var/log/nginx/"
+            autocomplete="off" autocapitalize="off" spellcheck="false" role="combobox" aria-expanded="false"
+            aria-controls="comp-list" aria-autocomplete="list" data-cwd="{_e(cwd)}"
+            aria-label="Chemin d'un fichier ou d'un dossier de logs, Tab pour compléter">
+          <div class="comp" id="comp" hidden><div id="comp-list" role="listbox" aria-label="Suggestions"></div>
+            <p class="comp-foot" id="comp-foot"></p></div>
+        </div>
         <button type="submit" class="btn">Analyser</button>
       </form>
+      <label class="drop" id="drop" tabindex="-1">
+        <input type="file" id="file" multiple accept=".log,.gz,.txt,.1,.2,.3" hidden>
+        <span class="dz-main">ou glisse un <b>.log</b> / <b>.gz</b> ici</span>
+        <span class="dz-sub"><u>parcourir</u> · 256&nbsp;Mo max</span>
+      </label>
       <p class="cmd">logpeek /var/log/nginx/</p>
     </section>
     <section class="hcard" id="card-3" aria-labelledby="t3">
       <p class="eyebrow"><span class="num">3</span>À distance</p>
       <h2 id="t3">Serveur SSH <span class="ro">lecture seule</span></h2>
-      <form method="post" action="/load" class="go col" data-busy="Lecture SSH (bridée 5 Mo/s)…">
+      <form method="post" action="/load" class="go row" data-busy="Lecture SSH (bridée 5 Mo/s)…">
         <input type="hidden" name="csrf" value="{token}"><input type="hidden" name="kind" value="ssh">
-        <input name="value" type="text" required maxlength="1024" placeholder="user@serveur:/var/log/nginx/access.log*"
-          autocomplete="off" spellcheck="false" aria-label="Source SSH : user@serveur:/chemin">
+        <div class="field"><input name="value" id="ssh" type="text" required maxlength="1024"
+          placeholder="web1:/var/log/nginx/" autocomplete="off" autocapitalize="off" spellcheck="false"
+          title="user@serveur:/var/log/nginx/access.log*" aria-label="Source SSH : user@serveur:/chemin"></div>
         <button type="submit" class="btn">Analyser</button>
       </form>
+      <p class="guard">Alias <code>~/.ssh/config</code> ou <code>user@serveur:/chemin</code>.</p>
       <p class="guard">Prod protégée&nbsp;: <code>nice</code>/<code>ionice</code>, bridé 5&nbsp;Mo/s, zéro
         décompression distante, rien d'installé.</p>
       <p class="cmd">logpeek web1:/var/log/nginx/</p>
     </section>
   </div>
+  <nav class="recents" id="recents" aria-label="Sources récentes" hidden></nav>
   <p class="status" id="status" role="status" aria-live="polite"></p>
 </main>
 <footer class="hfoot">logpeek {_e(__version__)} · 127.0.0.1 uniquement · <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> choisir une carte
@@ -1435,7 +1564,7 @@ _HOME_CSS = """
 .flash{margin:18px 0 0;padding:9px 14px;border:1px solid var(--crit);border-left-width:3px;border-radius:10px;
 color:var(--text);background:var(--ink-raised);font-size:14px}
 .flash b{color:var(--crit)}
-.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:30px}
+.cards{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr) minmax(0,1fr);gap:16px;margin-top:30px}
 @media (max-width:900px){.cards{grid-template-columns:minmax(0,1fr)}}
 .hcard{display:flex;flex-direction:column;gap:12px;min-width:0;background:var(--ink-raised);border:1px solid var(--line);
 border-radius:var(--radius);padding:20px 20px 16px;transition:border-color .15s var(--ease)}
@@ -1447,24 +1576,45 @@ border-radius:var(--radius);padding:20px 20px 16px;transition:border-color .15s 
 text-transform:uppercase;color:var(--muted)}
 .num{display:inline-grid;place-items:center;width:20px;height:20px;border:1px solid var(--line-strong);border-radius:6px;
 font:700 11px var(--font-mono);color:var(--text-soft);letter-spacing:0}
-.demo .num{border-color:var(--orange);color:var(--orange)}
+.demo .num{border-color:var(--orange);color:var(--orange-hover)}
 .hcard h2{font:700 21px/1.2 var(--font-display);letter-spacing:-.01em;margin:0;text-transform:none;color:var(--text)}
 .ro{font:600 11px var(--font-sans);color:var(--mauve-light);border:1px solid var(--line-strong);border-radius:999px;
 padding:1px 8px;vertical-align:3px;letter-spacing:.02em;white-space:nowrap}
 .desc{margin:0;color:var(--text-soft);font-size:14.5px;line-height:1.5}
 .go{margin:0}
-.go.row{display:flex;gap:8px}
-.go.col{display:flex;flex-direction:column;gap:8px}
-.go input[type=text]{flex:1;min-width:0;font:13px var(--font-mono);color:var(--text);background:var(--ink);
+.go.row{position:relative;display:flex;gap:8px}
+.field{flex:1;min-width:0}
+.go input[type=text]{width:100%;font:13px var(--font-mono);color:var(--text);background:var(--ink);
 border:1px solid var(--line-strong);border-radius:8px;padding:8px 10px}
-.go input[type=text]::placeholder{color:var(--muted);opacity:.8}
+.go input[type=text]::placeholder{color:var(--muted);opacity:1}
 .go input[type=text]:focus{outline:2px solid var(--mauve-light);outline-offset:1px}
-.go.col .btn{align-self:flex-start}
-.go.col input[type=text]{font-size:12px;padding:8px 9px}
+.comp{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:10;background:var(--ink-high);
+border:1px solid var(--line-strong);border-radius:10px;overflow:hidden}
+#comp-list{max-height:224px;overflow:auto;padding:4px;overscroll-behavior:contain}
+.opt{display:flex;align-items:center;padding:0 9px;height:27px;border-radius:6px;cursor:pointer;font:12.5px var(--font-mono);
+color:var(--text-soft);white-space:nowrap;scroll-margin:4px}
+.opt span{overflow:hidden;text-overflow:ellipsis}
+.opt.dir{color:var(--text)}
+.opt.dir::after{content:"dossier";margin-left:auto;padding-left:12px;font:11px var(--font-sans);color:var(--muted)}
+.opt:hover{background:var(--ink-raised)}
+.opt[aria-selected=true]{background:var(--mauve);color:var(--text)}
+.opt[aria-selected=true]::after{color:var(--text)}
+.comp-foot{margin:0;padding:6px 12px;border-top:1px solid var(--line);font-size:11.5px;color:var(--muted)}
+.comp-foot kbd{margin-left:0}
+.recents{display:flex;align-items:center;gap:8px;margin-top:18px;min-width:0}
+.recents[hidden]{display:none}
+.recents .lab{font:600 11px var(--font-sans);letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+.recents .re{all:unset;box-sizing:border-box;min-width:0;max-width:300px;cursor:pointer;padding:4px 10px;border:1px solid var(--line-strong);
+border-radius:8px;font:12.5px var(--font-mono);color:var(--text-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recents .re:hover{border-color:var(--mauve-light);color:var(--text)}
+.recents button:focus-visible{outline:2px solid var(--mauve-light);outline-offset:2px}
+.recents .forget{all:unset;flex:none;cursor:pointer;font-size:12px;color:var(--muted);padding:4px;border-radius:4px}
+.recents .forget:hover{color:var(--text)}
+@media (max-width:900px){.recents{flex-wrap:wrap}}
 .btn.big{font-size:15px;padding:10px 18px;border-radius:10px}
 .go .btn{padding:7px 14px;font-size:13.5px}
 .go .btn.big{padding:10px 18px;font-size:15px}
-.drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:88px;padding:10px;
+.drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;flex:1;min-height:76px;padding:10px;
 border:1px dashed var(--line-strong);border-radius:10px;cursor:pointer;text-align:center;background:var(--ink);
 transition:border-color .15s var(--ease),background .15s var(--ease)}
 .drop:hover,.drop.over{border-color:var(--mauve-light);background:var(--ink-high)}
@@ -1492,8 +1642,106 @@ function busy(card, text) {
   if (card) card.classList.add("busy");
   say(text);
 }
+window.addEventListener("pageshow", (ev) => { if (ev.persisted) location.reload(); });      // retour arrière : champs réactivés
+
+// ------------------------------------------------------------------ sources récentes (ce navigateur seulement)
+const RECENT = "logpeek.recents", PENDING = "logpeek.pending", field = $("path"), ssh = $("ssh");
+function stored(key) { try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; } }
+function store(key, value) { try { if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* stockage refusé : pas de récents */ } }
+const valid = (r) => !!r && (r.kind === "path" || r.kind === "ssh") && typeof r.value === "string" && r.value.length > 0 && r.value.length <= 1024;
+const recents = () => { const l = stored(RECENT); return Array.isArray(l) ? l.filter(valid).slice(0, 5) : []; };
+function remember(form) {
+  const kind = form.elements.kind.value;
+  if (kind === "demo") return;
+  let value = form.elements.value.value.trim();
+  if (kind === "path" && !/^[/~]/.test(value) && field.dataset.cwd) value = field.dataset.cwd.replace(/\/$/, "") + "/" + value.replace(/^\.\//, "");
+  store(PENDING, {kind, value});           // confirmé au prochain accueil, si la lecture a réussi
+}
+{
+  const last = stored(PENDING);
+  if (valid(last) && !document.querySelector(".flash")) store(RECENT, [last, ...recents().filter((r) => r.kind !== last.kind || r.value !== last.value)].slice(0, 5));
+  store(PENDING, null);
+}
+function renderRecents() {
+  const box = $("recents"), list = recents();
+  box.replaceChildren(); box.hidden = !list.length;
+  if (!list.length) return;
+  const lab = document.createElement("span"); lab.className = "lab"; lab.textContent = "Récents"; box.append(lab);
+  for (const r of list) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "re"; b.textContent = r.value.length > 38 ? r.value.slice(0, 13) + "…" + r.value.slice(-24) : r.value; b.title = "Relancer " + r.value;
+    b.addEventListener("click", () => { const input = r.kind === "ssh" ? ssh : field; input.value = r.value; input.form.requestSubmit(); });
+    box.append(b);
+  }
+  const f = document.createElement("button"); f.type = "button"; f.className = "forget"; f.textContent = "Oublier";
+  f.title = "Effacer cette liste (elle n'existe que dans ce navigateur)";
+  f.addEventListener("click", () => { store(RECENT, null); renderRecents(); }); box.append(f);
+}
+renderRecents();
+
+// ------------------------------------------------------------------ autocomplétion façon shell (Tab)
+const comp = $("comp"), compList = $("comp-list");
+let found = null, sel = -1, compSeq = 0, compTimer = 0, dismissed = false;     // dismissed : fermé par Esc, Tab redevient natif
+function closeComp() { comp.hidden = true; sel = -1; field.setAttribute("aria-expanded", "false"); field.removeAttribute("aria-activedescendant"); }
+function paintSel() {
+  [...compList.children].forEach((o, k) => { o.setAttribute("aria-selected", String(k === sel)); if (k === sel) o.scrollIntoView({block: "nearest"}); });
+  if (sel >= 0) field.setAttribute("aria-activedescendant", "opt-" + sel); else field.removeAttribute("aria-activedescendant");
+}
+function renderComp() {
+  const items = found.items, only = items.length === 1 && items[0].path === found.prefix;
+  if (dismissed || document.activeElement !== field || only || (!items.length && !found.prefix)) { closeComp(); return; }
+  compList.replaceChildren(...items.map((it, k) => {
+    const o = document.createElement("div"), t = document.createElement("span");
+    o.className = "opt" + (it.dir ? " dir" : ""); o.id = "opt-" + k; o.setAttribute("role", "option"); t.textContent = it.name; o.title = it.path; o.append(t);
+    o.addEventListener("click", () => accept(k));
+    return o;
+  }));
+  const foot = $("comp-foot"), key = (k, t) => { const e = document.createElement("kbd"); e.textContent = k; foot.append(e, " " + t + "  "); };
+  foot.replaceChildren();
+  if (!items.length) foot.textContent = "Aucun dossier ni log lisible à cet endroit";
+  else { key("Tab", "compléter"); key("↑↓", "choisir"); key("Esc", "fermer"); if (found.more) foot.append("+ " + found.more + " autres"); }
+  comp.hidden = false; field.setAttribute("aria-expanded", "true"); paintSel();
+}
+async function fetchComp() {
+  clearTimeout(compTimer);
+  const value = field.value, my = ++compSeq;
+  let data = null;
+  try {
+    const res = await fetch("/api/complete?prefix=" + encodeURIComponent(value), {headers: {"X-Logpeek": "1"}, credentials: "same-origin", cache: "no-store"});
+    if (res.ok) data = await res.json();
+  } catch (e) { data = null; }
+  if (my !== compSeq || field.value !== value) return false;
+  if (!data) { found = null; closeComp(); return false; }
+  found = data; sel = -1; renderComp();
+  return true;
+}
+function setPath(value) { sel = -1; field.value = value; field.setSelectionRange(value.length, value.length); field.scrollLeft = field.scrollWidth; dismissed = false; return fetchComp(); }
+function accept(k) { const it = found && found.items[k]; if (it) { field.focus(); setPath(it.path); } }
+const canAdvance = () => found.common !== field.value || found.items.length > 1;
+function advance() { if (found.common !== field.value) setPath(found.common); else { sel = 0; paintSel(); } }
+function moveSel(d) { const n = found.items.length; sel = sel < 0 ? (d > 0 ? 0 : n - 1) : (sel + d + n) % n; paintSel(); }
+comp.addEventListener("pointerdown", (ev) => ev.preventDefault());          // le champ garde le focus
+field.addEventListener("input", () => { dismissed = false; sel = -1; clearTimeout(compTimer); compTimer = setTimeout(fetchComp, 50); });
+field.addEventListener("focus", () => { if (!dismissed) fetchComp(); });
+field.addEventListener("blur", () => { clearTimeout(compTimer); closeComp(); dismissed = false; });
+field.addEventListener("keydown", (ev) => {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey || ev.isComposing) return;
+  if (ev.key === "Tab") {
+    if (sel >= 0) { ev.preventDefault(); accept(sel); return; }
+    if (!field.value || dismissed) return;                                   // rien à compléter : Tab change de champ
+    if (found && found.prefix === field.value) { if (canAdvance()) { ev.preventDefault(); advance(); } return; }
+    ev.preventDefault();                                                    // frappe plus rapide que la réponse
+    fetchComp().then((ok) => { if (ok && canAdvance()) advance(); });
+  } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const d = ev.key === "ArrowDown" ? 1 : -1;
+    if (!comp.hidden && found && found.items.length) moveSel(d);
+    else { dismissed = false; fetchComp(); }
+  } else if (ev.key === "Enter" && sel >= 0) { ev.preventDefault(); accept(sel); }
+  else if (ev.key === "Escape" && !comp.hidden) { ev.preventDefault(); dismissed = true; closeComp(); }
+});
+
 for (const f of document.querySelectorAll("form.go")) {
-  f.addEventListener("submit", () => { setTimeout(() => busy(f.closest(".hcard"), f.dataset.busy || "Lecture…"), 0); });
+  f.addEventListener("submit", () => { remember(f); setTimeout(() => busy(f.closest(".hcard"), f.dataset.busy || "Lecture…"), 0); });
 }
 const OK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/, EXT = /(\.log|\.txt|\.gz|\.log\.\d{1,3})$/i;
 async function upload(files) {
@@ -1501,7 +1749,7 @@ async function upload(files) {
   if (!files.length) return;
   for (const f of files) if (!OK.test(f.name) || !EXT.test(f.name)) { say("✕ " + f.name + " : .log, .gz ou .txt seulement (nom sans espace)", true); return; }
   const total = files.reduce((s, f) => s + f.size, 0);
-  if (total > 256 * 1024 * 1024) { say("✕ Plus de 256 Mo : indique plutôt le chemin dans le champ ci-dessous", true); return; }
+  if (total > 256 * 1024 * 1024) { say("✕ Plus de 256 Mo : indique plutôt le chemin dans le champ", true); return; }
   busy($("card-2"), "Envoi local de " + files.length + " fichier" + (files.length > 1 ? "s" : "") + "…");
   for (let k = 0; k < files.length; k++) {
     let res, data;

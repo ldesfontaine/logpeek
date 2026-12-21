@@ -15,7 +15,7 @@ from .classify import NON_HUMAN, UNVERIFIED
 
 GLYPH = {"ok": "●", "info": "◆", "warn": "▲", "crit": "✕"}
 LEVEL_ORDER = {"crit": 0, "warn": 1, "info": 2, "ok": 3}
-NOT_LOGGED = "non loggé → ajoutez $body_bytes_sent / $request_time"
+NOT_LOGGED = "non loggé → ajoute $body_bytes_sent / $request_time"
 
 
 def ratio(w_n: float, w_min: float, b_n: float | None, b_min: float | None) -> float | None:

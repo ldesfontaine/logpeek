@@ -11,6 +11,8 @@ Défenses :
   session ``SameSite=Strict`` exigé, ``Sec-Fetch-Site`` ∈ {same-origin, none} et en-tête ``X-Logpeek: 1``
   obligatoire (impossible à poser depuis une page tierce sans préflight CORS, et aucun en-tête CORS n'est servi) ;
   query string ≤ 4 Ko (413), paramètres validés (400), base en construction (503 + progression).
+- ``GET /api/complete`` (chemins locaux, seulement avec l'accueil) et ``GET /api/whois`` (RDAP, à la demande) :
+  mêmes contrôles que ``/api/query``, un seul paramètre accepté ; voir ``complete.py`` et ``whois.py``.
 - écran d'accueil (``logpeek`` sans argument) : ``POST /load`` (démo, chemin local, SSH) = mêmes défenses que
   ``/refresh`` ; ``POST /upload`` (fichier glissé-déposé) = cookie ``SameSite=Strict`` + jeton CSRF en en-tête +
   ``X-Logpeek: 1`` + ``Sec-Fetch-Site`` + ``Origin`` ; ``application/octet-stream`` seulement, nom en liste
@@ -34,8 +36,10 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote
 
+from .complete import complete
 from .facets import MAX_QS, QueryError, cube_from_report, parse_query
 from .render_html import csp, render, render_home
+from .whois import InvalidIP, Whois
 
 MAX_FORM_BYTES = 2048
 MAX_SESSIONS = 64
@@ -43,6 +47,13 @@ MAX_UPLOAD = 256 * 1024 * 1024  # octets par envoi (tous fichiers d'un même dé
 MAX_UPLOAD_FILES = 32
 _UPLOAD_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 _UPLOAD_EXT = re.compile(r"(?:\.log|\.txt|\.gz|\.log\.\d{1,3})$", re.I)
+
+
+def _cwd() -> str:
+    try:
+        return os.getcwd()
+    except OSError:  # dossier courant supprimé depuis le lancement
+        return ""
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -75,7 +86,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._home(with_body)
         elif path == "/export" and self.server.report is not None:
             self._export(with_body, qs)
-        elif path in ("/api/query", "/api/values"):
+        elif path in ("/api/query", "/api/values") or (path == "/api/complete" and self.server.workspace is not None) \
+                or (path == "/api/whois" and self.server.report is not None):
             self._api(path, qs, with_body)
         else:
             self._plain(404, "Introuvable", with_body)
@@ -153,12 +165,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.upload = {"dir": self.server.workspace.upload_dir(), "bytes": 0, "next": 1}
             up = self.server.upload
             if not up or up["next"] != index:
-                self._json(409, {"error": "envoi interrompu : recommencez"}, True)
+                self._json(409, {"error": "envoi interrompu : recommence"}, True)
                 return
             if not 0 < length <= MAX_UPLOAD - up["bytes"]:
                 self.server.upload = None
                 self._json(413, {"error": f"trop volumineux : {MAX_UPLOAD // (1024 * 1024)} Mo au plus par envoi "
-                                          "(pour plus, utilisez le champ chemin ou la ligne de commande)"}, True)
+                                          "(pour plus, utilise le champ chemin ou la ligne de commande)"}, True)
                 self.close_connection = True
                 return
             try:
@@ -222,7 +234,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         if new_cookie:
             self.send_header("Set-Cookie", f"{self.server.cookie_name}={session}; Path=/; HttpOnly; SameSite=Strict")
-        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=live))
+        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=True))
 
     def _home(self, with_body: bool) -> None:
         session = self._session()
@@ -232,7 +244,7 @@ class _Handler(BaseHTTPRequestHandler):
         nonce = secrets.token_urlsafe(18)
         flash, self.server.flash = self.server.flash, None
         body = render_home(nonce=nonce, csrf=self.server.csrf_token(session), error=flash,
-                           current=self.server.report is not None).encode()
+                           current=self.server.report is not None, cwd=_cwd()).encode()
         self.send_response(200)
         if new_cookie:
             self.send_header("Set-Cookie", f"{self.server.cookie_name}={session}; Path=/; HttpOnly; SameSite=Strict")
@@ -256,6 +268,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if len(qs) > MAX_QS:
             self._json(413, {"error": "requête trop longue"}, with_body)
+            return
+        if path in ("/api/complete", "/api/whois"):
+            self._tool(path, qs, with_body)
             return
         store = self.server.store
         if store is None:
@@ -281,6 +296,24 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._json(400, {"error": "requête invalide"}, with_body)
         except Exception:  # noqa: BLE001 (jamais de trace ni de chemin local dans la réponse)
+            self._json(500, {"error": "erreur interne"}, with_body)
+
+    def _tool(self, path: str, qs: str, with_body: bool) -> None:
+        name = "prefix" if path == "/api/complete" else "ip"
+        try:
+            fields = parse_qs(qs, keep_blank_values=True, max_num_fields=2, errors="strict")
+            if set(fields) != {name} or len(fields[name]) != 1:
+                raise ValueError
+            value = fields[name][0]
+            if name == "prefix":
+                self._json(200, complete(value), with_body)
+            else:
+                self._json(200, self.server.whois_lookup(value), with_body)
+        except InvalidIP as exc:
+            self._json(400, {"error": str(exc)}, with_body)
+        except ValueError:
+            self._json(400, {"error": f"paramètre attendu : {name}"}, with_body)
+        except Exception:  # noqa: BLE001 (jamais de trace dans la réponse)
             self._json(500, {"error": "erreur interne"}, with_body)
 
     def _json(self, status: int, data: dict, with_body: bool) -> None:
@@ -344,6 +377,7 @@ class ReportServer(ThreadingHTTPServer):
         self.upload_lock = threading.Lock()
         self.store = store
         self.mask_ip = mask_ip
+        self.whois = Whois()  # aucune requête tant que personne ne clique
         self._reload = reload
         self._secret = secrets.token_bytes(32)
         self._sessions: OrderedDict[str, None] = OrderedDict()
@@ -383,6 +417,10 @@ class ReportServer(ThreadingHTTPServer):
 
     def csrf_token(self, session: str) -> str:
         return hmac.new(self._secret, session.encode(), hashlib.sha256).hexdigest()
+
+    def whois_lookup(self, ip: str) -> dict:
+        from . import demo
+        return self.whois.lookup(ip, demo=demo.whois if (self.report or {}).get("demo") else None)
 
     @property
     def can_reload(self) -> bool:

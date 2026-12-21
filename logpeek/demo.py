@@ -15,6 +15,7 @@ Scénario (19/12/2026, 08:00–17:00, UTC+01:00, 3 vhosts) :
 from __future__ import annotations
 
 import calendar
+import ipaddress
 import os
 import random
 import shutil
@@ -149,6 +150,31 @@ def generate(seed: int = 1219) -> list[str]:
                                  404, 162, SCANNER))
     out.sort(key=lambda item: item[0])
     return [text for _, text in out]
+
+
+_PROVIDER = ("Fournisseur d'accès (exemple)", "FR", "AS64496")
+_WHOIS = (  # plage d'IP de documentation → titulaire fictif cohérent avec le rôle joué dans l'incident
+    ("192.0.2.10", "192.0.2.19", "Google LLC", "US", "AS64500"),
+    ("192.0.2.30", "192.0.2.34", "Microsoft Corporation", "US", "AS64501"),
+    ("192.0.2.50", "192.0.2.50", "UptimeRobot", "US", "AS64502"),
+    ("192.0.2.60", "192.0.2.69", "Meta Platforms, Inc.", "US", "AS64503"),
+    ("203.0.113.0", "203.0.113.199", "Meta Platforms, Inc.", "US", "AS64503"),
+    ("203.0.113.200", "203.0.113.206", "Hébergeur VPS (exemple)", "NL", "AS64510"),
+    ("2001:db8:fb::", "2001:db8:fb::ffff", "Meta Platforms, Inc.", "US", "AS64503"),
+    ("198.51.100.0", "198.51.100.255", *_PROVIDER),
+    ("2001:db8:1::", "2001:db8:28::ffff", *_PROVIDER),
+)
+
+
+def whois(ip) -> dict | None:
+    """Réponse « Qui possède cette IP ? » du jeu démo, sans réseau (ASN de documentation, RFC 5398)."""
+    for first, last, org, country, asn in _WHOIS:
+        a, b = ipaddress.ip_address(first), ipaddress.ip_address(last)
+        if a.version == ip.version and int(a) <= int(ip) <= int(b):
+            net = ipaddress.ip_network(f"{ip}/{24 if ip.version == 4 else 48}", strict=False)
+            return {"state": "demo", "org": org, "country": country, "range": str(net), "asn": asn,
+                    "detail": "démo : réponse fictive"}
+    return None
 
 
 def write(directory: str | None = None) -> str:

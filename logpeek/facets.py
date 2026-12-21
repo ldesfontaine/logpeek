@@ -872,7 +872,7 @@ class FacetStore:
                 if "interrupt" not in str(exc).lower():
                     raise
                 partial = True
-                out = {"message": "affinez (vhost, bot ou plage)"}
+                out = {"message": "affine (vhost, bot ou plage)"}
             finally:
                 self._deadline = 0.0
             out["partial"] = partial

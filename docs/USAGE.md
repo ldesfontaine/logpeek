@@ -10,7 +10,7 @@ logpeek --demo     # même UI, directement sur l'incident démo (aussi : --demo 
 | Carte | Ce qu'elle fait |
 | --- | --- |
 | **1 · Tester avec une démo** | génère sur le poste ~9 500 lignes fictives (3 vhosts `*.example.com`, IP de documentation) : trafic humain, Googlebot, aperçus `facebookexternalhit`, sondes `/.env`, puis de 14:05 à 14:25 un orage `meta-externalagent` qui fait tomber `boutique.example.com` en 502/499. Parcours : vhost → Meta → 5xx → `c` (règle copiée). Aucun log réel lu. |
-| **2 · Fichier ou dossier** | glisser-déposer (ou parcourir) des `.log` / `.gz` / `.txt`, 256 Mo au plus par dépôt, copiés en 0600 dans un dossier privé supprimé à la sortie ; ou un chemin local (fichier ou dossier, `--glob` par défaut). |
+| **2 · Fichier ou dossier** | glisser-déposer (ou parcourir) des `.log` / `.gz` / `.txt`, 256 Mo au plus par dépôt, copiés en 0600 dans un dossier privé supprimé à la sortie ; ou un chemin local (fichier ou dossier, `--glob` par défaut), **complété avec `Tab` comme dans un shell**. |
 | **3 · Serveur SSH (lecture seule)** | `user@serveur:/var/log/nginx/access.log*` (dernier segment avec `*` = motif) ; 1 à 8 sources séparées par des espaces. Mêmes protections qu'en CLI : `nice`/`ionice`, 5 Mo/s, décompression locale, rien d'installé. |
 
 Clavier : `1` `2` `3` (touches physiques, sans `⇧` en AZERTY) choisissent la carte, `↵` lance la démo. Une erreur
@@ -18,6 +18,16 @@ de lecture revient sur l'accueil avec une phrase en français. Depuis l'analyse,
 ramène aux 3 cartes. Les options de la ligne de commande (`--last`, `--max-bytes`, `--rate-limit`…) s'appliquent
 aussi aux chargements depuis l'accueil ; au-delà de `--max-bytes` estimés, la lecture est refusée (jamais de
 question bloquante sur le terminal).
+
+**Chemin local, façon shell** : la liste suit la frappe (dossiers d'abord, puis `.log`, rotations, `.gz`, `.txt` et
+`*access*`, 30 au plus). `Tab` écrit le préfixe commun ; s'il n'ajoute rien, il sélectionne la première ligne, et le
+`Tab` suivant la valide. `↑` `↓` puis `↵` choisissent, `Esc` ferme la liste (`Tab` passe alors au bouton). `~`, chemins
+relatifs et casse approximative (`nginx` pour `Nginx`) sont acceptés ; les fichiers cachés n'apparaissent qu'après un
+`.`. Champ vide : `/var/log/nginx/` et consorts, s'ils existent.
+
+**Récents** : les 5 dernières sources ouvertes (chemins et hôtes) se relancent en un clic. La liste vit dans le
+`localStorage` du navigateur, jamais dans un export ; « Oublier » l'efface. Pour la retrouver d'un lancement à
+l'autre, l'UI écoute sur un port fixe (`7464`, ou un port aléatoire s'il est pris).
 
 ## Sources
 
@@ -72,7 +82,7 @@ Sans vhost dans la ligne, il est déduit du nom de fichier (`boutique.example.co
 
 ## Dans la page : 2 secondes, 3 clics
 
-Écran d'analyse (tient en 1280×800 sans scroll jusqu'aux facettes) :
+Écran d'analyse (les 5 facettes tiennent en 1280×800, sans scroll) :
 
 ```
 logpeek  DÉMO · données fictives  3 sites · toute la période · 9 488 requêtes      Quitter la démo  ↻ Relire  Exporter
@@ -82,7 +92,7 @@ Filtrer… (/)  [14:05–14:25 ×] [+ vhost: boutique.example.com ×] [− class
 VOLUME · valeur · % du total · ×baseline   DÉBIT   ERREURS   ORIGINES
 TIMELINE [● Pic 1][Tout]   silhouette fantôme = trafic total, devant = trafic filtré (2xx 3xx 4xx 5xx)
 VHOSTS · BOTS & UA (classe › famille › agent) · CODES HTTP          (3 cartes)
-URI NORMALISÉES · IP [IP | /24·/64 | /16·/48]                       (2 cartes, jamais de trou)
+PAGES LES PLUS APPELÉES · paramètres regroupés   IP [IP | /24·/64 | /16·/48]  whois   (2 cartes, jamais de trou)
 ACTION : [Copier la règle c] Bloquer meta-externalagent (Nginx 444) · ▾ détails   zgrep Ctrl+⇧L   Actions Ctrl+K
 ```
 
@@ -103,8 +113,10 @@ Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison im
   sont pas dans le format de log actuel : « non loggé » au survol, jamais 0.
 - **Timeline** : glisser = plage, clic sur un pic = pic entier, double-clic = tout. Ligne de lecture fixe dessous.
 - **Facettes** : chaque facette est calculée avec tous les filtres **sauf le sien**. Tri par ×baseline (ce qui a
-  changé d'abord), 5 lignes puis `+ N autres`. Clic = inclure ; bouton `−` (au survol ou au focus) ou `Alt+clic` =
+  changé d'abord), 5 lignes puis `+ N autres` ; le fond de la ligne montre sa part. Clic sur la ligne = inclure ; bouton `−` (au survol ou au focus) ou `Alt+clic` =
   exclure. Codes : 3xx en gris (`--muted`), 4xx orange, 5xx rouge `--crit`, forme en plus de la couleur.
+- **Qui possède cette IP ?** Le bouton `whois` d'une ligne IP (ou `w`) affiche l'organisation, le pays, la plage et
+  l'ASN s'il est publié, sans toucher aux filtres. Voir [Whois](#whois-à-la-demande).
 - **Action** : la mitigation suit le filtre actif ; `▾ détails` ouvre les onglets, la commande de test et le
   retour arrière.
 
@@ -116,8 +128,9 @@ Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison im
 | Inclure la ligne focalisée · sinon isoler le verdict | `↵` | clic |
 | Exclure | `-` ou `Alt+↵` | bouton `−`, `Alt+clic` |
 | Se déplacer | `↑↓` dans une facette, `←→` entre facettes, `Tab` | — |
+| Qui possède l'IP focalisée ? | `w` | `whois` |
 | Inverser le chip focalisé | `i` | clic sur `+`/`−` |
-| Reculer d'une couche | `Esc` : panneau → vider la recherche → quitter la recherche → dernier chip | `×` |
+| Reculer d'une couche | `Esc` : bulle whois → panneau → vider la recherche → quitter la recherche → dernier chip | `×` |
 | Tout effacer · annuler | `⇧Esc` (`⌘Esc` macOS) · `Ctrl+Z` (`⌘Z`) | Effacer |
 | Pic N · tout | `1`–`9` · `0` (touches physiques : pas de `⇧` en AZERTY) | pilules `Pic N` |
 | Copier la mitigation · `zgrep` · résumé Markdown | `c` · `Ctrl+⇧L` · `Ctrl+⇧M` | Copier |
@@ -168,7 +181,22 @@ Classification par **User-Agent déclaré** (`logpeek/data/ua-taxonomy.json`, ve
   Googlebot, bingbot, Applebot et la supervision ne reçoivent jamais de blocage par UA : l'action proposée est un
   contrôle rDNS, puis un blocage des IP observées si le spoof est confirmé.
 
-## URI normalisées
+## Whois à la demande
+
+**Aucune requête ne part tant que personne ne clique.** Un clic envoie une seule IP, en HTTPS, au registre officiel
+(RDAP d'ARIN, qui redirige vers RIPE, APNIC, LACNIC ou AFRINIC) : ni service tiers, ni nom de site, ni ligne de log.
+
+- IP privées, loopback, CGNAT, lien local, réservées et documentation : « Réseau privé / local » ou « Adresse de
+  documentation », immédiatement et sans réseau.
+- 2,5 s au total (DNS et redirections compris), 128 Ko au plus, redirections limitées aux registres connus. Hors ligne
+  ou sans réponse : « Indisponible », réessai possible après 30 s.
+- Une IP déjà vue n'est pas redemandée (cache en mémoire, 512 entrées, jamais écrit ni exporté).
+- L'ASN n'apparaît que si le registre le publie (rare hors ARIN). Le titulaire d'une plage n'est pas une preuve
+  d'identité : pour un bot, l'action « Vérifier » (rDNS) reste la référence.
+- Grain `/24·/64` : la première adresse du réseau est interrogée ; pas de bouton en `/16·/48` (plusieurs titulaires).
+- `--demo` : réponses fictives, sans réseau. Export HTML : pas de bouton (`connect-src 'none'`).
+
+## Pages : paramètres regroupés
 
 Au parsing : paramètres de tracking retirés (`fbclid`, `gclid`, `utm_*`, `msclkid`, `_ga`, `igshid`, `srsltid`…),
 clés de query conservées et triées, valeurs masquées (`/shop/?filter_color=red&fbclid=…` → `/shop/?filter_color=*`),
@@ -248,6 +276,9 @@ logpeek ne doit jamais charger un serveur de production, ni en CPU, ni en I/O di
   CORS n'est servi) ; query string ≤ 4 Ko (413), paramètres validés par liste blanche (400). Côté SQLite : valeurs
   toujours en paramètres `?`, noms de colonnes codés en dur, connexion de lecture `mode=ro` + `query_only` +
   `set_authorizer` (lecture et fonctions d'agrégat seulement : ni écriture, ni `ATTACH`, ni `load_extension`).
+- `GET /api/complete` et `/api/whois` : mêmes contrôles que `/api/query`, un seul paramètre accepté. Le premier liste
+  un seul dossier par appel (noms seulement, sans shell ni lecture de contenu) ; le second n'accepte qu'une adresse IP
+  stricte et ne contacte que les registres listés dans `whois.py`.
 - Export : aucun chemin local ni utilisateur SSH, aucune ressource externe.
 
 ## Installation, désinstallation
@@ -267,7 +298,9 @@ python3 tests/fixtures/gen_demo.py /tmp/demo && ./bin/logpeek /tmp/demo/web1 /tm
 La suite comprend un test d'intégration avec un vrai OpenSSH (`sshd` éphémère sur 127.0.0.1, ignoré s'il est absent),
 un test de charge mémoire (250 000 lignes sous `tracemalloc`), les filtres croisés comparés à une évaluation de
 référence en Python pur (avec et sans rollups), la sécurité de l'API (Host, cookie, `Sec-Fetch-Site`, `X-Logpeek`,
-fuzz sans erreur 500), le cycle de vie de la base (`~/.cache`, `SIGTERM`, `kill -9`), le verrou `set_authorizer`, la
+fuzz sans erreur 500), l'autocomplétion et le whois (registre simulé : aucun test ne sort du poste), un parcours
+complet dans un vrai Chromium (ignoré s'il est absent ; `LOGPEEK_CHROME` choisit le binaire, `LOGPEEK_SHOTS=dossier`
+écrit les captures), le cycle de vie de la base (`~/.cache`, `SIGTERM`, `kill -9`), le verrou `set_authorizer`, la
 taxonomie (60 UA), les mitigations (UA hostiles, moteurs de recherche jamais bloqués) et l'UI (zéro vert, zéro Vim).
 `python3 tests/fixtures/bench_facets.py [lignes]` mesure le moteur de filtres. La fixture simule 3 nœuds, 8 vhosts et trois
 incidents (scan, crawler, brute-force `wp-login` + panne d'amont en 502/504), avec uniquement des adresses et

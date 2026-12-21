@@ -94,7 +94,7 @@ class KeyboardTests(unittest.TestCase):
 
     def test_escape_layers_in_order(self):
         body = self.js[self.js.index("function escLayer()"):self.js.index("function moveFocus")]
-        steps = [body.index(s) for s in ('$("palette").hidden', "panelState", "input.value", "input.blur()",
+        steps = [body.index(s) for s in ('$("palette").hidden', "closeWhois()", "panelState", "input.value", "input.blur()",
                                          "removeLast()")]
         self.assertEqual(steps, sorted(steps))
 
@@ -134,8 +134,8 @@ class LayoutTests(unittest.TestCase):
         self.assertLess(page.index('id="tl-svg"'), page.index('id="facets"'))
         self.assertIn(".fbar{position:sticky;top:0", render_html._CSS)
         self.assertIn("@media (min-width:1100px){.grid{grid-template-columns:repeat(6,minmax(0,1fr))}", render_html._CSS)
-        self.assertIn("#tl-svg{display:block;width:100%;height:150px", render_html._CSS)
-        for title in ('"Vhosts"', '"Bots & UA"', '"Codes HTTP"', '"URI normalisées"', '"IP / réseaux"'):
+        self.assertIn("#tl-svg{display:block;width:100%;height:98px", render_html._CSS)
+        for title in ('"Vhosts"', '"Bots & UA"', '"Codes HTTP"', '"Pages les plus appelées"', '"IP / réseaux"'):
             self.assertIn(title, render_html._JS)
         self.assertIn('[["ip", "IP"], ["24", "/24·/64"], ["16", "/16·/48"]]', render_html._JS)
 

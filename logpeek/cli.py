@@ -32,6 +32,7 @@ MB = 1024 * 1024
 WARN_MB = 200  # au-delà (sur disque), ou au-delà de WARN_MB × 7,5 estimés décompressés : avertissement
 MAX_BYTES = 10 * 1024 * MB  # plafond dur (estimé décompressé) en non interactif sans --yes
 EXIT_USAGE = 64
+DEFAULT_PORT = 7464  # hors plage éphémère
 
 EXAMPLES = """exemples :
   logpeek                                          UI locale : démo, fichier ou serveur SSH en 1 clic
@@ -192,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     safe.add_argument("--rate-limit", type=parse_size, default=SSH_RATE, metavar="DÉBIT",
                       help="débit max par lecture SSH, octets/s (défaut : 5M ; 0 = illimité)")
     safe.add_argument("-y", "--yes", action="store_true", help="ne pas demander confirmation au pre-flight")
-    p.add_argument("--port", type=int, default=0, help="port de l'UI locale (défaut : aléatoire)")
+    p.add_argument("--port", type=int, default=0, help=f"port de l'UI locale (défaut : {DEFAULT_PORT}, ou aléatoire s'il est pris)")
     p.add_argument("--version", action="version", version=f"logpeek {__version__}")
     return p
 
@@ -351,13 +352,13 @@ class Workspace:
         elif kind == "path":
             path = os.path.abspath(os.path.expanduser(value.strip()))
             if not value.strip() or "\0" in value:
-                raise SourceError("indiquez un fichier ou un dossier")
+                raise SourceError("indique un fichier ou un dossier")
             if not (os.path.isfile(path) or os.path.isdir(path)):
                 raise SourceError("fichier ou dossier introuvable (ou ni fichier ni dossier)")
             args = self._args([path])
         elif kind == "upload":
             if not os.path.isdir(value):
-                raise SourceError("envoi introuvable : recommencez")
+                raise SourceError("envoi introuvable : recommence")
             args = self._args([value])
             args.all, args.since, args.glob = True, None, "*"
         elif kind == "ssh":
@@ -370,7 +371,7 @@ class Workspace:
                     raise SourceError(f"format attendu : user@serveur:/var/log/nginx/ (reçu : {spec[:80]})")
                 specs.append(spec)
             if not 1 <= len(specs) <= 8:
-                raise SourceError("indiquez 1 à 8 sources SSH, ex. web1:/var/log/nginx/")
+                raise SourceError("indique 1 à 8 sources SSH, ex. web1:/var/log/nginx/")
             args = self._args(specs)
             if glob:
                 args.glob = glob
@@ -387,8 +388,8 @@ class Workspace:
         try:
             report, store = run_with_facets(args, facets=not args.no_facets, interactive=False)
         except VolumeRefused:
-            raise SourceError(f"volume trop important (> {_human(args.max_bytes)} estimés) : choisissez moins de "
-                              "fichiers, ou lancez logpeek en ligne de commande avec --last / --yes") from None
+            raise SourceError(f"volume trop important (> {_human(args.max_bytes)} estimés) : choisis moins de "
+                              "fichiers, ou lance logpeek en ligne de commande avec --last / --yes") from None
         except FormatError as exc:
             raise SourceError(str(exc)) from None
         if report.get("empty"):
@@ -417,6 +418,17 @@ class Workspace:
 
 def _exit_on_signal(signum, _frame):
     raise SystemExit(128 + signum)
+
+
+def _listen(report, reload=None, *, port: int, **kwargs) -> ReportServer:
+    """UI locale sur ``--port``, sinon ``DEFAULT_PORT`` : l'origine reste la même d'un lancement à l'autre, donc le
+    navigateur retrouve les chemins récents (``localStorage``). Port occupé : port aléatoire."""
+    if not port:
+        try:
+            return ReportServer(report, reload, port=DEFAULT_PORT, **kwargs)
+        except OSError:
+            pass
+    return ReportServer(report, reload, port=port, **kwargs)
 
 
 def _serve(server: ReportServer, args) -> None:
@@ -451,11 +463,11 @@ def main(argv: list[str] | None = None) -> int:
     serve = not (args.cli or args.json or args.export)
     if not args.sources and not args.demo:
         if not serve:
-            print("logpeek : rien à analyser : donnez un fichier, un dossier ou hôte:/chemin, "
-                  "ou essayez logpeek --demo", file=sys.stderr)
+            print("logpeek : rien à analyser : donne un fichier, un dossier ou hôte:/chemin, "
+                  "ou essaie logpeek --demo", file=sys.stderr)
             return EXIT_USAGE
         workspace = Workspace(args)
-        server = ReportServer(None, port=args.port, mask_ip=args.export_mask_ip, workspace=workspace)
+        server = _listen(None, port=args.port, mask_ip=args.export_mask_ip, workspace=workspace)
         try:
             _serve(server, args)
         finally:
@@ -514,8 +526,8 @@ def _analyse(args, serve: bool, *, demo: bool = False) -> int:
             return (_mark_demo(fresh) if demo else fresh), fresh_store
     if store is not None:
         store.build_async()
-    server = ReportServer(report, reload, port=args.port, store=store, mask_ip=args.export_mask_ip,
-                          workspace=Workspace(args))
+    server = _listen(report, reload, port=args.port, store=store, mask_ip=args.export_mask_ip,
+                     workspace=Workspace(args))
     try:
         _serve(server, args)
     finally:

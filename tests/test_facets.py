@@ -253,7 +253,7 @@ class CrossFilterTests(StoreCase):
         with mock.patch.object(facets, "BUDGET_S", 0.0):
             r = self.store.query(parse_query("q=zz-budget"))
         self.assertTrue(r["partial"])
-        self.assertIn("affinez", r["message"])
+        self.assertIn("affine", r["message"])
 
     def test_lru_cache(self):
         q = parse_query("vhost=blog.example.com")
