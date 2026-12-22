@@ -85,7 +85,7 @@ def build_store(lines, tz=3600, fmt="vhost_combined", keep_rollups=False):
     """(enregistrements, rapport, FacetStore prêt) depuis des lignes vhost_combined."""
     from logpeek.analyzer import Aggregator, analyze
     from logpeek.facets import FacetStore
-    from logpeek.parser import parse_vhost_combined
+    from logpeek.formats import parse_vhost_combined
     from logpeek.sources import Tee
     records = [parse_vhost_combined(line, "web1")[0] for line in lines]
     agg = Aggregator(tz=tz)

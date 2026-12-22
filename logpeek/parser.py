@@ -1,10 +1,6 @@
-"""Détection automatique du format et parsing rapide des access logs.
+"""Briques communes de lecture : dates, requêtes, URI, durées, regex personnalisée (``--format``).
 
-Formats reconnus :
-- ``combined`` (Nginx/Apache, ``common`` accepté aussi) ;
-- ``vhost_combined`` (vhost[:port] en 1er champ : Apache ``%v:%p``, Nginx ``$host``) ;
-- ``json`` (Nginx ``escape=json``, Traefik, Caddy) ;
-- regex personnalisée (``--format``) à groupes nommés.
+Les formats eux-mêmes vivent dans ``logpeek/formats/`` : un fichier par format, et la détection dans son ``__init__``.
 
 Un enregistrement est un tuple ``(ts, node, vhost, ip, method, path, status, ua, var)`` :
 ``ts`` en secondes epoch UTC, chaînes déjà nettoyées des caractères de contrôle
@@ -18,21 +14,25 @@ CRC32 (0 si l'URI était déjà sous forme normale), pour compter les variantes 
 
 Latence (facultative) : si la ligne porte ``request_time`` / ``upstream_response_time``, le tuple a deux champs de plus,
 ``rt`` et ``ut``, en millisecondes entières (``None`` si absent). Les formats standards restent à 9 champs.
+
+Un champ non lu reste vide, jamais deviné : ``NO_VALUE`` pour un texte (site, IP, UA), ``NO_STATUS`` pour un code
+HTTP écrit ``-`` (requête sans réponse : ni succès, ni erreur).
 """
 
 from __future__ import annotations
 
 import calendar
-import json
+import ipaddress
 import re
 import sys
 import zlib
+from functools import lru_cache
 
 from .probes import TRAVERSAL
 
-FORMATS = ("vhost_combined", "combined", "json")
 TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA, VAR, RT, UT = range(11)
-NO_VHOST = "—"
+NO_VALUE = NO_VHOST = "—"
+NO_STATUS = 0
 MAX_FIELD = 300
 MAX_PATH = 160
 MAX_QUERY_KEYS = 12
@@ -41,10 +41,6 @@ TRACKING = frozenset(("fbclid", "gclid", "gbraid", "wbraid", "msclkid", "mc_cid"
 _DIGIT = re.compile(r"\d")
 _KEY = re.compile(r"[^A-Za-z0-9_.\[\]%-]")
 
-_Q = r'"((?:[^"\\]|\\.)*)"'
-_CORE = r"(\S+) \S+ (\S+) \[([^\]]+)\] " + _Q + r" (\d{3}) (\S+)(?: " + _Q + " " + _Q + ")?"
-RE_COMBINED = re.compile("^" + _CORE)
-RE_VHOST = re.compile(r"^(\S+?)(?::\d{1,5})? " + _CORE)
 _ISO = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:[.,]\d+)?(Z|[+-]\d\d:?\d\d)?$")
 _MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
                                        "Sep", "Oct", "Nov", "Dec"), 1)}
@@ -169,6 +165,15 @@ def normalize_path(path: str) -> str:
     return normalize_uri(path)[0]
 
 
+@lru_cache(maxsize=16384)
+def valid_ip(value: str) -> str:
+    """IPv4 ou IPv6 sous sa forme courte ; ``NO_VALUE`` si ce n'en est pas une."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return NO_VALUE
+
+
 def vhost_from_filename(name: str) -> str | None:
     """``boutique.exemple.fr.access.log.2.gz`` → ``boutique.exemple.fr`` (sinon None)."""
     base = name.rsplit("/", 1)[-1]
@@ -187,7 +192,7 @@ _BARE = re.compile(r"(?<![^\s\"])\d{1,5}\.\d{3}(?![^\s\",])")  # Nginx écrit to
 _TRAEFIK_MS = re.compile(r" (\d{1,8})ms$")
 
 
-def _ms(value: object, scale: float = 1000.0) -> int | None:
+def to_ms(value: object, scale: float = 1000.0) -> int | None:
     """Durée → millisecondes ; ``0.004, 0.120`` ou ``0.004 : 0.120`` (plusieurs upstreams) → somme."""
     if isinstance(value, bool) or value is None:
         return None
@@ -203,7 +208,7 @@ def _ms(value: object, scale: float = 1000.0) -> int | None:
     return int(ms + 0.5) if 0 <= ms < 1e8 else None  # au-delà d'un jour (ou NaN) : ce n'est pas une durée
 
 
-def _timed(record: tuple, rt: int | None, ut: int | None) -> tuple:
+def timed(record: tuple, rt: int | None, ut: int | None) -> tuple:
     """Ajoute la latence si elle est loggée ; upstream seul : il vaut aussi pour la requête."""
     return record if rt is None and ut is None else (*record, ut if rt is None else rt, ut)
 
@@ -212,101 +217,16 @@ def tail_times(tail: str) -> tuple[int | None, int | None]:
     """Champs ajoutés après l'User-Agent : ``rt=0.120 urt="0.110"``, ``0.120 0.110`` ou Traefik ``… 12ms``."""
     rt, ut = _RT.findall(tail), _UT.findall(tail)
     if rt or ut:  # dernière occurrence : un en-tête client loggé avant (X-Forwarded-For) ne peut pas la remplacer
-        return _ms(rt[-1] if rt else None), _ms(ut[-1] if ut else None)
+        return to_ms(rt[-1] if rt else None), to_ms(ut[-1] if ut else None)
     bare = _BARE.findall(tail)
     if bare:  # deux valeurs : la requête dure au moins autant que l'upstream ; trois et plus : ordre inconnu
-        times = [_ms(x) for x in bare]
+        times = [to_ms(x) for x in bare]
         return (max(times), min(times)) if len(times) == 2 else (times[0], None)
     traefik = _TRAEFIK_MS.search(tail)
     return (int(traefik.group(1)) if traefik else None), None
 
 
-# --------------------------------------------------------------------------- parseurs de ligne
-
-def _from_clf(match, line: str, offset_g: int, node: str, vhost: str):
-    groups = match.groups()
-    ip, _user, when, request, status, _size, _ref, ua = groups[offset_g:offset_g + 8]
-    ts, tz = parse_clf_time(when)
-    method, path, var = split_request(request)
-    record = (ts, node, vhost, clean(ip, 64), method, path, int(status), clean(ua or "-"), var)
-    if ua is not None and match.end() < len(line):  # format étendu ; une ligne standard s'arrête à l'User-Agent
-        record = _timed(record, *tail_times(line[match.end():]))
-    return record, tz
-
-
-def parse_combined(line: str, node: str, vhost: str = NO_VHOST):
-    match = RE_COMBINED.match(line)
-    if not match:
-        return None
-    return _from_clf(match, line, 0, node, vhost)
-
-
-def parse_vhost_combined(line: str, node: str, vhost: str = NO_VHOST):
-    match = RE_VHOST.match(line)
-    if not match:
-        return None
-    return _from_clf(match, line, 1, node, clean(match.group(1).lower(), 120))
-
-
-def _jget(data: dict, *keys: str):
-    for key in keys:
-        value = data.get(key)
-        if value not in (None, "", "-"):
-            return value
-    return None
-
-
-def parse_json(line: str, node: str, vhost: str = NO_VHOST):
-    if not line.startswith("{"):
-        return None
-    try:
-        data = json.loads(line)
-    except ValueError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    req = data.get("request") if isinstance(data.get("request"), dict) else {}  # Caddy
-    headers = req.get("headers") if isinstance(req.get("headers"), dict) else {}
-    ip = _jget(req, "client_ip", "remote_ip") or _jget(
-        data, "remote_addr", "client_ip", "ClientHost", "ClientAddr", "remote_ip", "ip", "clientip")
-    when = _jget(data, "time_iso8601", "time_local", "StartUTC", "StartLocal", "@timestamp", "timestamp",
-                 "time", "ts", "msec")
-    status = _jget(data, "status", "DownstreamStatus", "OriginStatus", "response_status")
-    if ip is None or when is None or status is None:
-        return None
-    method = _jget(req, "method") or _jget(data, "request_method", "RequestMethod", "method")
-    path = _jget(req, "uri") or _jget(data, "request_uri", "RequestPath", "uri", "path")
-    request = data.get("request")
-    if (method is None or path is None) and isinstance(request, str):
-        method, path, var = split_request(request)
-    else:
-        method = clean(str(method or "-"), 10)
-        path, var = normalize_uri(str(path or "-"))
-    ua = _jget(data, "http_user_agent", "request_User-Agent", "user_agent", "useragent", "agent")
-    if ua is None and headers:
-        raw = headers.get("User-Agent") or headers.get("user-agent")
-        ua = raw[0] if isinstance(raw, list) and raw else raw
-    host = _jget(req, "host") or _jget(data, "host", "http_host", "server_name", "RequestHost", "vhost")
-    try:
-        ts, tz = parse_any_time(when)
-        code = int(status)
-    except (TypeError, ValueError):
-        return None
-    if not 100 <= code <= 999:
-        return None
-    if host:
-        vhost = clean(str(host).lower().rsplit(":", 1)[0] if str(host).count(":") == 1 else str(host).lower(), 120)
-    if "Duration" in data:  # Traefik : nanosecondes
-        rt, ut = _ms(data["Duration"], 1e-6), _ms(data.get("OriginDuration"), 1e-6)
-    else:
-        rt = _ms(_jget(data, "request_time") if not req else data.get("duration"))  # Caddy : secondes
-        ut = _ms(_jget(data, "upstream_response_time"))
-    record = (ts, node, vhost, clean(str(ip), 64), method, path, code, clean(str(ua or "-")), var)
-    return _timed(record, rt, ut), tz
-
-
-PARSERS = {"combined": parse_combined, "vhost_combined": parse_vhost_combined, "json": parse_json}
-
+# --------------------------------------------------------------------------- regex personnalisée (--format)
 
 def compile_custom(pattern: str):
     """Regex à groupes nommés : ``ip``, ``time``, ``status`` et ``request`` (ou ``method`` + ``path``).
@@ -340,27 +260,9 @@ def compile_custom(pattern: str):
         host = fields.get("vhost")
         record = (ts, node, clean(host.lower(), 120) if host else vhost, clean(fields["ip"], 64), method, path,
                   code, clean(fields.get("ua") or "-"), var)
-        return _timed(record, _ms(fields.get("rt")), _ms(fields.get("urt"))), tz
+        return timed(record, to_ms(fields.get("rt")), to_ms(fields.get("urt"))), tz
 
     return parse_custom
-
-
-def detect(lines: list[str]) -> str | None:
-    """Format majoritaire sur un échantillon (None si rien ne correspond)."""
-    best, best_hits = None, 0
-    sample = [line for line in lines if line.strip()][:64]
-    for name in FORMATS:  # ordre = priorité en cas d'égalité
-        parse = PARSERS[name]
-        hits = 0
-        for line in sample:
-            try:
-                if parse(line, "") is not None:
-                    hits += 1
-            except (ValueError, KeyError, IndexError):
-                pass
-        if hits > best_hits:
-            best, best_hits = name, hits
-    return best
 
 
 def intern_record(record: tuple) -> tuple:

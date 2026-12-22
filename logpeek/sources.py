@@ -38,11 +38,14 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from .parser import NO_VHOST, PARSERS, detect, vhost_from_filename
+from . import formats
+from .parser import NO_VHOST, clean, vhost_from_filename
 
 DEFAULT_GLOB = "*access*.log*"
+WIDE_GLOB = "*.log*"  # si le motif par défaut ne trouve rien (node1.log…) ; les journaux d'erreurs sont écartés
 MAX_LINE = 65536
 MAX_FILES = 64
+MAX_NODES = 64  # nœuds distincts retenus par fichier
 BATCH = 4096  # lignes parsées transmises au collecteur par lot
 GZ_RATIO = 8  # estimation taille décompressée / taille .gz (access logs)
 SSH_RATE = 5 * 1024 * 1024  # débit SSH par défaut (octets/s), 0 = illimité
@@ -58,6 +61,14 @@ _SSH_URL = re.compile(r"^ssh://(?:(?P<user>[^@/:\s]+)@)?(?P<host>\[[0-9A-Fa-f:.]
 
 class SourceError(ValueError):
     """Source refusée ou illisible (message affichable)."""
+
+
+class NothingRead(SourceError):
+    """Aucune ligne reconnue ; ``line`` : la première refusée, à montrer sur l'écran local seulement."""
+
+    def __init__(self, tried: str, line: str):
+        super().__init__(f"aucune ligne d'access log reconnue. Formats essayés : {tried}")
+        self.line = line
 
 
 @dataclass
@@ -113,6 +124,7 @@ class SourceReport:
     error: str | None = None
     tz: int | None = None
     truncated: bool = False
+    refused: str | None = None  # 1re ligne refusée : pour l'écran local seulement, retirée du rapport (``cli.py``)
 
 
 # --------------------------------------------------------------------------- validation
@@ -230,7 +242,20 @@ def rotation_key(name: str) -> tuple:
 
 
 def list_files(source: Source, options: LoadOptions) -> list[LogFile]:
-    """Fichiers à lire (plus récent d'abord) avec leur taille sur disque, sans rien lire."""
+    """Fichiers à lire (plus récent d'abord) avec leur taille sur disque, sans rien lire.
+
+    Un dossier sans ``*access*.log*`` (``node1.log`` à ``node4.log``) est relu avec un motif plus large ; un motif
+    choisi avec ``--glob`` est respecté tel quel.
+    """
+    found = _list(source, options, options.glob)
+    if not found and options.glob == DEFAULT_GLOB:
+        found = [f for f in _list(source, options, WIDE_GLOB) if "error" not in f.basename.lower()]
+    if not found:
+        raise SourceError(f"aucun fichier « {options.glob} »")
+    return found[:MAX_FILES]
+
+
+def _list(source: Source, options: LoadOptions, pattern: str) -> list[LogFile]:
     if source.kind == "stdin":
         return [LogFile(source, "-", explicit=True)]
     sizes: dict[str, int | None] = {}
@@ -239,10 +264,10 @@ def list_files(source: Source, options: LoadOptions) -> list[LogFile]:
             return [LogFile(source, source.path, explicit=True, size=_local_size(source.path))]
         import fnmatch
         names = [os.path.join(source.path, n) for n in sorted(os.listdir(source.path))
-                 if fnmatch.fnmatch(n, options.glob) and os.path.isfile(os.path.join(source.path, n))]
+                 if fnmatch.fnmatch(n, pattern) and os.path.isfile(os.path.join(source.path, n))]
         sizes = {n: _local_size(n) for n in names}
     else:
-        output = _run_ssh(source, list_command(source.path, options.glob), options.ssh_binary)
+        output = _run_ssh(source, list_command(source.path, pattern), options.ssh_binary)
         names = []
         for line in output.splitlines():
             size, _, name = line.strip().partition(" ")
@@ -254,10 +279,8 @@ def list_files(source: Source, options: LoadOptions) -> list[LogFile]:
             sizes[name] = int(size) if size.isdigit() else None
         if len(names) == 1 and names[0] == source.path:
             return [LogFile(source, names[0], explicit=True, size=sizes[names[0]])]
-    if not names:
-        raise SourceError(f"aucun fichier « {options.glob} »")
     names.sort(key=rotation_key)
-    return [LogFile(source, n, size=sizes.get(n)) for n in names[:MAX_FILES]]
+    return [LogFile(source, n, size=sizes.get(n)) for n in names]
 
 
 def _local_size(path: str) -> int | None:
@@ -464,7 +487,7 @@ def read_file(logfile: LogFile, options: LoadOptions, sink) -> dict:
     source = logfile.source
     default_vhost = vhost_from_filename(logfile.basename) or NO_VHOST
     stats = {"name": logfile.basename, "format": None, "lines": 0, "parsed": 0, "skipped": 0,
-             "min": None, "max": None, "tz": None}
+             "min": None, "max": None, "tz": None, "blank": 0, "reasons": {}, "nodes": [], "refused": None}
     tzs: Counter = Counter()
     budget = options.budget
     batch: list = []
@@ -484,51 +507,71 @@ def read_file(logfile: LogFile, options: LoadOptions, sink) -> dict:
                 raise BudgetExhausted(stats)
         state["allow"] -= 1
 
+    def refuse(line: str | None) -> None:
+        stats["skipped"] += 1
+        reason = formats.why(line)
+        stats["reasons"][reason] = stats["reasons"].get(reason, 0) + 1
+        if stats["refused"] is None and line:
+            stats["refused"] = clean(line)
+
+    def give_up(lines) -> None:
+        for line in lines:
+            admit()
+            stats["lines"] += 1
+            if line is None or line.strip():
+                refuse(line)
+            else:
+                stats["blank"] += 1
+
     rate = options.ssh_rate if source.kind == "ssh" else 0
     try:
         with _Stream(logfile, options.ssh_binary, rate) as stream:
             lines = iter_lines(stream)
-            head: list = []
-            for line in lines:
-                head.append(line)
-                if len(head) >= 64:
-                    break
+            head = _sample(lines)
             if options.custom is not None:
                 parse, stats["format"] = options.custom, "custom"
             else:
-                name = options.fmt or detect([h for h in head if h])
+                name = options.fmt
+                while name is None and head:
+                    name = formats.detect([h for h in head if h])
+                    if name is None:  # début illisible : comptées, puis on cherche plus loin
+                        give_up(head)
+                        head = _sample(lines)
                 if name is None:
-                    stats["format"] = "inconnu"
-                    for _ in head:
-                        admit()
-                        stats["lines"] += 1
-                        stats["skipped"] += 1
-                    for _ in lines:
-                        admit()
-                        stats["lines"] += 1
-                        stats["skipped"] += 1
+                    stats["format"] = formats.UNKNOWN
                     return stats
-                parse, stats["format"] = PARSERS[name], name
+                parse, stats["format"] = formats.get(name).parse, name
             node = source.node
+            seen: set = set()  # nœuds : celui de la source, ou ceux écrits dans les lignes
+            last_node = None
             lo = hi = None
 
             def consume(it):
-                nonlocal lo, hi
+                nonlocal lo, hi, last_node
                 for line in it:
                     admit()
                     stats["lines"] += 1
                     if not line:
                         if line is None:
-                            stats["skipped"] += 1
+                            refuse(None)
+                        else:
+                            stats["blank"] += 1
                         continue
                     try:
                         parsed = parse(line, node, default_vhost)
                     except (ValueError, KeyError, IndexError):
                         parsed = None
                     if parsed is None:
-                        stats["skipped"] += 1
+                        if line.isspace():
+                            stats["blank"] += 1
+                        else:
+                            refuse(line)
                         continue
                     record, tz = parsed
+                    if record[1] != last_node:
+                        last_node = record[1]
+                        if len(seen) < MAX_NODES:
+                            seen.add(last_node)
                     tzs[tz] += 1
                     if state["tz"] is None:
                         state["tz"] = tz
@@ -547,7 +590,7 @@ def read_file(logfile: LogFile, options: LoadOptions, sink) -> dict:
                 consume(lines)
             finally:
                 flush()
-                stats["min"], stats["max"] = lo, hi
+                stats["min"], stats["max"], stats["nodes"] = lo, hi, sorted(seen)
                 if tzs:
                     stats["tz"] = tzs.most_common(1)[0][0]
     finally:
@@ -556,13 +599,26 @@ def read_file(logfile: LogFile, options: LoadOptions, sink) -> dict:
     return stats
 
 
+def _sample(lines) -> list:
+    """Lignes suivantes jusqu'à ``formats.SAMPLE`` non vides (les vides sont bornées aussi) ; ``[]`` à la fin."""
+    head: list = []
+    seen = 0
+    for line in lines:
+        head.append(line)
+        seen += line is None or bool(line.strip())
+        if seen >= formats.SAMPLE or len(head) >= 10 * formats.SAMPLE:
+            break
+    return head
+
+
 def _unread(files) -> list[dict]:
     return [{"name": f.basename, "format": None, "lines": 0, "parsed": 0, "skipped": 0,
              "min": None, "max": None, "tz": None, "unread": True} for f in files]
 
 
 def load_source(source: Source, options: LoadOptions, sink=None, files: list | None = None):
-    """Lit les fichiers du plus récent au plus ancien, un à la fois, et s'arrête dès qu'un fichier sort de la fenêtre.
+    """Lit les fichiers du plus récent au plus ancien, un à la fois. Dès qu'un fichier commence avant la fenêtre, les
+    plus anciens **de la même rotation** sont sautés ; ``node2.log`` ne dépend jamais de ``node1.log``.
 
     Retourne ``(sink, SourceReport)`` ; sans ``sink``, une ``RecordList`` (tous les enregistrements).
     """
@@ -571,16 +627,23 @@ def load_source(source: Source, options: LoadOptions, sink=None, files: list | N
     try:
         files = list_files(source, options) if files is None else files
         newest = None
+        done: set = set()  # rotations dont le reste est plus ancien que la fenêtre
         for index, logfile in enumerate(files):
+            family = rotation_key(logfile.name)[3]
+            if family in done:
+                report.files.extend(_unread([logfile]))
+                continue
             try:
                 stats = read_file(logfile, options, sink)
             except BudgetExhausted as exc:
                 stats = exc.args[0]
+                _note_refused(report, stats)
                 stats["truncated"] = True
                 report.truncated = True
                 report.files.append(stats)
                 report.files.extend(_unread(files[index + 1:]))
                 break
+            _note_refused(report, stats)
             if stats["max"] is not None:
                 newest = stats["max"] if newest is None else max(newest, stats["max"])
                 if report.tz is None:
@@ -590,11 +653,16 @@ def load_source(source: Source, options: LoadOptions, sink=None, files: list | N
             report.files.append(stats)
             # fichiers plus anciens : inutiles dès que celui-ci commence avant la fenêtre
             if since is not None and stats["min"] is not None and stats["min"] < since and not logfile.explicit:
-                report.files.extend(_unread(files[index + 1:]))
-                break
+                done.add(family)
     except (SourceError, OSError, EOFError, gzip.BadGzipFile) as exc:
         report.error = str(exc) if isinstance(exc, SourceError) else f"lecture impossible : {exc.__class__.__name__}"
     return sink, report
+
+
+def _note_refused(report: SourceReport, stats: dict) -> None:
+    line = stats.pop("refused", None)
+    if report.refused is None:
+        report.refused = line
 
 
 def host_key(source: Source) -> tuple:

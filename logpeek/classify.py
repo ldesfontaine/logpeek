@@ -18,6 +18,8 @@ import os
 import re
 from functools import lru_cache
 
+from .parser import NO_VALUE
+
 CLASSES = ("empty", "scanner", "bot-ai", "bot-social", "bot-search", "bot-seo", "bot-monitor", "bot-feed",
            "script", "script-headless", "bot-unknown", "human", "human-suspicious", "unknown")
 CLASS_INDEX = {c: i for i, c in enumerate(CLASSES)}
@@ -69,6 +71,8 @@ class Taxonomy:
         text = (ua or "").strip()
         if not text or text in ("-", '"-"'):
             return "empty", "UA vide", "(vide)"
+        if text == NO_VALUE:  # format inconnu : l'UA n'a pas été lu, ce n'est ni un bot ni un UA vide
+            return "unknown", "UA non lu", "(non lu)"
         for regex, cls, fam, agent in self.rules:
             if regex.search(text):
                 return cls, fam, agent

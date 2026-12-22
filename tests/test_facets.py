@@ -90,7 +90,7 @@ class CloseWhileBusyTests(unittest.TestCase):
             "import sys, time, threading; sys.path[:0] = sys.argv[1:3]\n"
             "import helpers\n"
             "from logpeek.facets import FacetStore, parse_query, QueryError\n"
-            "from logpeek.parser import parse_vhost_combined as parse\n"
+            "from logpeek.formats import parse_vhost_combined as parse\n"
             "records = [parse(x, 'n')[0] for x in helpers.meta_incident_lines()] * 6\n"
             "for k in range(24):\n"
             "    s = FacetStore(); s.add_many(records); s.view = {'t0': records[0][0] // 60 * 60, 'step': 60, 'n': 120}\n"
@@ -183,7 +183,7 @@ class LifecycleTests(StoreCase):
 class AuthorizerTests(StoreCase):
     def test_reader_refuses_every_write(self):
         conn = self.store.reader
-        for sql in ("INSERT INTO f VALUES (1,1,1,1,1,1,1,200,1,1,1)", "UPDATE f SET n = 0", "DELETE FROM f",
+        for sql in ("INSERT INTO f VALUES (1,1,1,1,1,1,1,200,1,1,1,1,1,1)", "UPDATE f SET n = 0", "DELETE FROM f",
                     "DROP TABLE f", "CREATE TABLE x(a)", "CREATE TEMP TABLE x(a)", "ATTACH DATABASE ':memory:' AS x",
                     "PRAGMA query_only=0", "PRAGMA journal_mode=WAL", "ALTER TABLE f ADD COLUMN z",
                     "SELECT load_extension('x')", "SELECT random()", "SELECT sqlite_version()",

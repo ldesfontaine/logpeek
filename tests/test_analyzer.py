@@ -5,7 +5,7 @@ from dataclasses import asdict
 
 import helpers
 from logpeek.analyzer import analyze, command_templates, commands_for, detect_peaks, diff
-from logpeek.parser import parse_combined, parse_vhost_combined
+from logpeek.formats import parse_combined, parse_vhost_combined
 from logpeek.sources import LoadOptions, load_all, parse_source
 
 

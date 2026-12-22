@@ -4,12 +4,14 @@ Ignoré si Chromium est absent ou ne démarre pas. ``LOGPEEK_CHROME`` : binaire 
 où écrire les captures 1280×800 de l'accueil et de l'analyse.
 """
 
+import itertools
 import os
 import tempfile
 import threading
 import unittest
 
-import helpers
+import helpers  # chemins de tests/fixtures compris
+import gen_vhost_node as gen
 from cdp import Browser, BrowserError
 from logpeek import cli
 from logpeek.server import ReportServer
@@ -241,7 +243,7 @@ class BrowserJourney(unittest.TestCase):
         self.assertIsNone(self.server.load("path", helpers.write(os.path.join(self.root, "access.log"), lines)))
         b = self.browser
         b.goto(self.server.url)
-        b.wait(READY, 40)
+        b.wait(READY.replace("5", "6", 1), 40)  # durées loggées : la carte « Les plus lents » s'ajoute
         self.assertEqual(b.js("document.querySelectorAll('.kpi').length"), 5)  # latence loggée : 5e carte
         b.js("navigator.clipboard.writeText = (t) => { window.copied = t; return Promise.resolve(); }; 0")
         self.check_page()
@@ -271,6 +273,51 @@ class BrowserJourney(unittest.TestCase):
             self.assertNotIn(bit, "\n".join(outside))
         b.click("document.querySelector('button.probe')")  # 2e clic : filtre retiré
         b.wait(f"!{CHIPS}.includes('sondes: toutes')")
+
+    def test_5_vhost_node_folder_slowest_nodes_and_refused_line(self):
+        folder = os.path.join(self.root, "vhost_node")
+        os.mkdir(folder)
+        evil = "<img/src=x/onerror=document.title='pirate'>"  # Apache échapperait un guillemet double
+        for k in range(1, 5):
+            rows = list(itertools.islice(gen.lines(f"front-{k}", per_s=0.5, sites=4), 1500))
+            rows += [gen.line(node=f"front-{k}", site="site1.example.com", ts=gen.T0 + i, micros="90000000", ua=evil,
+                              request=f"GET /{evil} HTTP/1.1") for i in range(30)]
+            helpers.write(os.path.join(folder, f"node{k}.log"), rows + ["bruit"])
+        self.assertIsNone(self.server.load("path", folder))
+        b = self.browser
+        b.goto(self.server.url)
+        b.wait(READY.replace("5", "7", 1), 40)
+        self.assertEqual(b.js("document.querySelector('.read').textContent"), "format vhost_node, 4 lignes ignorées")
+        self.assertIn("approchés (±12 %)", b.js("document.querySelector('.slow').textContent"))
+        self.check_page()
+        b.click("[...document.querySelectorAll('.slow .tog')].find((t) => t.textContent === 'Pages')")
+        first = "document.querySelector('.slow .fv')"
+        b.wait(f"{first}.textContent.startsWith('site1.example.com/')")
+        self.assertIn(evil, b.js(f"{first}.textContent"))  # affiché tel quel, jamais interprété
+        self.assertEqual(b.js("document.querySelectorAll('img').length"), 0)
+        self.assertNotEqual(b.js("document.title"), "pirate")
+        b.click(first)  # une page lente = son site et son adresse
+        b.wait(f"{CHIPS}.length === 2 && {CHIPS}.includes('vhost: site1.example.com')")
+        b.wait("document.querySelector('.kpi[data-kpi=volume] .v').textContent === '120 req'")
+        b.click(row("node", "front-2"))
+        b.wait(f"{CHIPS}.includes('nœud: front-2')")
+        b.wait("document.querySelector('.kpi[data-kpi=volume] .v').textContent === '30 req'")
+        self.check_page()
+        b.resize(390, 844)
+        self.assertEqual(b.js(OVERFLOW), [])
+        b.resize(1280, 800)
+        # rien de reconnu : formats essayés et première ligne refusée, en texte
+        nothing = helpers.write(os.path.join(self.root, "nginx", "app.access.log"), [evil + " bruit"] * 3)
+        b.goto(self.server.url + "accueil")
+        b.wait(f"{ACTIVE} === 'path'")
+        b.text(nothing)
+        b.wait(f"!({OPEN})")
+        b.key("Enter")
+        b.wait("document.querySelector('.refused .code')")
+        self.assertEqual(b.js("document.querySelector('.refused .code').textContent"), evil + " bruit")
+        self.assertIn("Formats essayés : vhost_node", b.js("document.getElementById('status').textContent"))
+        self.assertEqual(b.js("document.querySelectorAll('img').length"), 0)
+        self.check_page()
 
 
 if __name__ == "__main__":

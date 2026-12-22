@@ -99,6 +99,7 @@ def json_for_html(data: object) -> str:
 def redact_for_export(report: dict) -> dict:
     """Copie partageable : pas de chemin local, pas d'utilisateur SSH, pas de message système."""
     out = copy.deepcopy(report)
+    out.pop("unread", None)  # 1re ligne refusée : écran local seulement
     for src in out.get("sources", []):
         if src.get("error") and src.get("kind") != "ssh":
             src["error"] = "source illisible"
@@ -185,9 +186,6 @@ def _tz_label(tz: int) -> str:
     return f"UTC{sign}{abs(tz) // 3600:02d}:{abs(tz) % 3600 // 60:02d}"
 
 
-FORMAT_LABEL = {"combined": "format combined", "vhost_combined": "format vhost_combined", "json": "format JSON"}
-
-
 MONTHS = ("janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.")
 
 
@@ -216,13 +214,35 @@ def _context_line(report: dict) -> str:
     return ", ".join([p for p in (*parts, _period(report)) if p])
 
 
+def _count(n: int, one: str, many: str) -> str:
+    return f"{n:,}".replace(",", "\u202f") + " " + (one if n < 2 else many)
+
+
+def _reading(report: dict) -> str:
+    """Format détecté et lignes ignorées ; les motifs des rejets sont au survol (constantes, jamais un extrait)."""
+    info = report.get("reading")
+    if not info or not info["formats"]:
+        return ""
+    skipped = _count(info["skipped"], "ligne ignorée", "lignes ignorées")
+    tip = [f"{_count(info['parsed'], 'ligne lue', 'lignes lues')}, {skipped}"]
+    tip += [f"{reason} : {n:,}".replace(",", "\u202f") for reason, n in info["reasons"]]
+    if info["unknown_files"]:
+        tip.append(_count(info["unknown_files"], "fichier non reconnu", "fichiers non reconnus"))
+    if info["approx"]:
+        tip.insert(0, "Format inconnu : date, requête et code repérés par leur forme. Ce qui est incertain reste vide")
+        name = _icon("warn") + "détection approximative"
+    else:
+        name = "format " + _e(" et ".join(info["formats"]))
+    return f'<span class="read" title="{_e(chr(10).join(tip))}">{name}, {_e(skipped)}</span>'
+
+
 def _header(report: dict, toolbar: dict | None) -> str:
     nodes = report.get("nodes", [])
-    fmt = FORMAT_LABEL.get(report.get("format"), str(report.get("format") or ""))
-    tip = ", ".join([*nodes, fmt, "heure des logs " + _tz_label(report.get("tz", 0)),
+    tip = ", ".join([*nodes, "heure des logs " + _tz_label(report.get("tz", 0)),
                      f"pic à partir de {format(report.get('factor') or 0, 'g')} fois la médiane"])
     info = ["<span>Démo, données fictives</span>"] if report.get("demo") else []
     info.append(f'<span class="ctx" title="{_e(tip)}">{_e(_context_line(report))}</span>')
+    info.append(_reading(report))
     for src in report.get("sources", []):
         if src.get("error"):
             info.append(f'<span class="src-err" title="{_e(src["error"])}">{_icon("crit")} {_e(src["node"])} illisible</span>')
@@ -251,6 +271,18 @@ def _verdict(report: dict) -> str:
             '</section>')
 
 
+def _refused(line: str | None) -> str:
+    """Première ligne refusée, échappée : du texte, jamais du HTML."""
+    return f'<div class="refused"><h2>Première ligne refusée</h2><pre class="code">{_e(line)}</pre></div>' if line else ""
+
+
+def _unread(report: dict) -> str:
+    info = report.get("unread")
+    if not info:
+        return ""
+    return f'<p class="banner">Formats essayés : {_e(info["tried"])}.</p>{_refused(info["line"])}'
+
+
 def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | None = None, cube: dict | None = None,
            view: dict | None = None, mask_ip: bool = False) -> str:
     """Page complète. ``export=True`` : fichier autonome expurgé (cube figé, sans formulaire ni requête)."""
@@ -269,7 +301,7 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
                    "bots": list(NON_HUMAN), "mask_ip": bool(mask_ip or (toolbar or {}).get("mask_ip")),
                    "whois": bool(toolbar)}
     title = f"{' + '.join(report['verdict'].get('badges', []))}, logpeek"
-    body = _header(report, toolbar) + '<div id="banner" class="banner" role="status"></div>' + _verdict(report)
+    body = _header(report, toolbar) + '<div id="banner" class="banner" role="status"></div>' + _verdict(report) + _unread(report)
     if export:
         body += (f'<p class="banner q">Rapport figé par logpeek {_e(report.get("version"))}. Sites, bots, codes et période se '
                  'filtrent ici ; pages et IP : instantané de la vue exportée. Aucune ligne brute.</p>')
@@ -362,7 +394,10 @@ color:var(--mauve-light);text-decoration:none}
 .top .tools{display:flex;margin:0}
 .ctx{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .acts{display:flex;margin-right:calc(-1*var(--s3))}
+.read{color:var(--muted);white-space:nowrap}
+.read .ic{margin-right:var(--s2)}
 .src-err{color:var(--crit)}
+.refused{max-width:100%}
 .banner{color:var(--text-soft);padding-bottom:var(--s2)}
 .banner:empty{display:none}
 .verdict{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:var(--s4);align-items:start;padding:var(--s2) 0 var(--s4)}
@@ -428,6 +463,8 @@ font:400 var(--t-xs)/18px var(--font-mono);white-space:nowrap;overflow:hidden;te
 .fhead,.frow{display:grid;grid-template-columns:minmax(0,1fr) 20px 52px 56px 76px;height:24px;align-items:center;column-gap:0}
 .nox :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 52px 56px}
 .nox .frow .x,.nox .fhead .cx{display:none}
+.slow :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 72px 72px 60px}
+.fv .host{color:var(--muted)}
 .fhead .h{display:flex;gap:var(--s2);min-width:0;grid-column:1/3;white-space:nowrap}
 .fhead .c{font:400 var(--t-xs)/20px var(--font-mono);color:var(--muted);text-align:right}
 .fhead .sub{color:var(--muted);overflow:hidden;text-overflow:ellipsis}
@@ -501,6 +538,8 @@ background:var(--ink-high);border-radius:var(--r-ctl);pointer-events:none}
 .search{flex-grow:1}.chips{order:3;flex-basis:100%}.chips:empty{display:none}
 .kpis,.k5{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:var(--s3)}.kpis .kpi,.k5 .kpi{grid-column:span 1}.kpis .kpi:first-child{grid-column:1/-1}
 .grid{grid-template-columns:minmax(0,1fr);padding-bottom:68px}.grid>*{grid-column:1/-1}
+.slow :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 60px 56px 48px;height:auto;align-items:start}
+.slow .fhead .h{grid-column:1/-1;flex-wrap:wrap}.slow .fhead .h+.c{grid-column:3}.slow .fv{white-space:normal;overflow-wrap:anywhere}
 .actionbar .lvl{display:none}.actionbar .t{flex:1 1 auto}.actionbar .grow{flex:0}}
 """
 
@@ -523,10 +562,11 @@ function icon(level) {                                                      // �
   const d = (UI.icons || {})[level]; if (!d) return null;
   const g = sv("svg", {class: "ic g-" + level, viewBox: "0 0 10 10", "aria-hidden": "true"}); g.append(sv("path", {d})); return g;
 }
-const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "page", status: "code", method: "méthode", probe: "sondes", q: "texte"};
+const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "page", status: "code", method: "méthode", probe: "sondes", node: "nœud", q: "texte"};
 const PROBE_LABEL = {"*": "toutes", secret: "fichiers secrets", exploit: "failles connues", auth: "admin refusée"};
-const valLabel = (dim, v) => (dim === "probe" && PROBE_LABEL[v]) || v;
 const NO_VHOST = "—";
+const EMPTY_LABEL = {status: {"-": "sans code"}, ip: {"—": "IP non lue"}, vhost: {"—": "sans vhost"}};       // champ absent de la ligne
+const valLabel = (dim, v) => (dim === "probe" && PROBE_LABEL[v]) || (EMPTY_LABEL[dim] || {})[v] || v;
 const BOTS = new Set(UI.bots || []);
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
 const MODK = IS_MAC ? "⌘" : "Ctrl";
@@ -552,6 +592,11 @@ function sv(tag, attrs) {
 }
 const nf = (v) => Math.round(v).toLocaleString("fr-FR").replace(/\s/g, "\u202f");
 function pct(s) { const p = s * 100; return (p >= 10 || p === 0 ? p.toFixed(0) : p.toFixed(1).replace(".", ",")) + "\u00a0%"; }
+function dur(ms) {                                                          // comme latency.fmt_ms
+  if (ms < 1) return "< 1\u00a0ms";
+  if (ms >= 995) return (ms / 1000).toFixed(ms >= 9950 ? 0 : 1).replace(".", ",") + "\u00a0s";
+  return (ms < 100 ? ms.toFixed(0) : String(Math.round(ms / 10) * 10)) + "\u00a0ms";
+}
 function fx(x) { if (x === null || x === undefined) return ""; if (x === Infinity) return "absent"; if (x >= 1000) return "≈ absent"; return "×" + (x >= 10 ? x.toFixed(0) : x.toFixed(1).replace(".", ",")); }
 const pad = (x) => String(x).padStart(2, "0");
 const dt = (ts) => new Date((ts + TZ) * 1000);
@@ -585,7 +630,7 @@ let st = {inc: {}, exc: {}, from: null, to: null, q: "", net: "ip"};
 let order = [];                 // LIFO des chips : "inc|dim|val", "exc|dim|val", "time", "q"
 const undoStack = [];
 let R = null, seq = 0, pollTimer = 0, sortBy = "base";
-const open = {facets: {}, fams: {}};
+const open = {facets: {}, fams: {}, slow: null};
 let panelState = null;          // {action, tab}
 
 function qsOf(s) {
@@ -868,7 +913,7 @@ function probeTag() {                                                      // ab
   const p = probesSeen(), on = (st.inc.probe || []).includes("*");
   if (!p || !p.n) return null;
   const leak = topProbes().find((h) => h.secret && h.ok), s = p.n > 1 ? "s" : "";
-  const text = nf(p.n) + " sonde" + s + " depuis " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP" + (p.ok ? ", " + nf(p.ok) + " en 2xx" : "");
+  const text = nf(p.n) + " sonde" + s + (p.ips ? " depuis " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP" : "") + (p.ok ? ", " + nf(p.ok) + " en 2xx" : "");
   const tip = "Chemins sensibles visés : " + topProbes().slice(0, 5).map((h) => h.v + " ×" + nf(h.n)).join(", ");
   if (R.local) { const t = el("span", "probe" + (leak ? " leak" : ""), text); t.title = tip; return t; }     // vue figée : pas de filtre
   const b = btn("link probe" + (leak ? " leak" : ""), text, () => addFilter("probe", "*", false), tip + ". Clic : " + (on ? "retirer le filtre" : "voir seulement les sondes"));
@@ -1053,6 +1098,7 @@ const FACETS = [                                                          // ran
   {id: "uri", title: "Pages", dim: "uri", none: "toutes absentes avant",
     tip: "Les adresses qui ne diffèrent que par un numéro ou un paramètre comptent pour une seule page : /produit/12?page=2 et /produit/98?page=7 donnent /produit/{n}?page=*"},
   {id: "ip", title: "IP", dim: "ip", none: "toutes absentes avant"},
+  {id: "node", title: "Nœuds", dim: "node", none: "tous absents avant"},
 ];
 function ratioOf(r) {
   if (!R.window || !R.window.selected || !R.baseline || R.baseline.a === null || R.baseline.a === undefined) return null;
@@ -1075,18 +1121,19 @@ function frow(dim, value, label, r, extra) {
   v.append(label);
   if (extra && extra.suffix) v.append(extra.suffix);
   v.title = value + ". Clic : inclure, Alt+clic ou − : exclure";
-  v.addEventListener("click", (ev) => addFilter(dim, value, ev.altKey));
+  const pick = (ev) => { if (extra && extra.pick) extra.pick(ev.altKey); else addFilter(dim, value, ev.altKey); };
+  v.addEventListener("click", pick);
   const x = ratioOf(r);
   const minus = btn("fx", "−", () => addFilter(dim, value, true), "Exclure (−)");
   minus.tabIndex = -1;
-  row.append(v, minus, el("span", "n", nf(r.n)), el("span", "p", pct(r.share || 0)), el("span", "x" + (x !== null && x >= 10 ? " up" : ""), fx(x)));
-  row.addEventListener("click", (ev) => { if (!ev.target.closest("button")) addFilter(dim, value, ev.altKey); });      // toute la ligne filtre
+  row.append(v, minus, ...(extra && extra.cells || [el("span", "n", nf(r.n)), el("span", "p", pct(r.share || 0)), el("span", "x" + (x !== null && x >= 10 ? " up" : ""), fx(x))]));
+  row.addEventListener("click", (ev) => { if (!ev.target.closest("button")) pick(ev); });      // toute la ligne filtre
   return row;
 }
 function facetCard(f) {
   const data = (R.facets || {})[f.id] || {rows: [], total: 0};
   if (!(data.rows || []).length) return null;                    // zéro bloc vide
-  if (f.id === "vhost" && data.rows.length === 1 && data.rows[0].v === NO_VHOST) return null;       // log sans vhost : rien à comparer
+  if ((f.id === "vhost" || f.id === "ip") && data.rows.length === 1 && data.rows[0].v === NO_VHOST) return null;       // log sans vhost : rien à comparer
   const card = el("section", "facet");
   card.dataset.facet = f.id;
   const limit = open.facets[f.id] ? 50 : 5;
@@ -1114,12 +1161,12 @@ function facetCard(f) {
   else for (const r of shown) {
     let prefix = null;
     if (f.id === "status") {
-      const k = /^\dxx$/.test(r.v) ? HCLS.indexOf(r.v) : Math.max(0, Math.min(4, Math.floor(+r.v / 100) - 2));
+      const k = r.v === "-" ? 4 : /^\dxx$/.test(r.v) ? HCLS.indexOf(r.v) : Math.max(0, Math.min(4, Math.floor(+r.v / 100) - 2));
       prefix = el("i", "sw"); prefix.style.background = HCOL[k];
     }
-    const row = frow(f.dim, r.v, f.id === "vhost" && r.v === NO_VHOST ? "sans vhost" : r.v, r, {prefix, suffix: r.probe ? el("span", "tag", "sonde") : null});
+    const row = frow(f.dim, r.v, valLabel(f.dim, r.v), r, {prefix, suffix: r.probe ? el("span", "tag", "sonde") : null});
     if (f.id === "uri" && r.variants) row.firstChild.title = r.v + ", " + nf(r.variants) + " variantes. Clic : inclure, − : exclure";
-    if (f.id === "ip") addWhois(row, r.v);
+    if (f.id === "ip" && r.v !== NO_VHOST) addWhois(row, r.v);
     body.append(row);
   }
   if (rows.length > 5) body.append(btn("more", open.facets[f.id] ? "Réduire" : (rows.length - 5) + (rows.length > 6 ? " autres" : " autre"), () => { open.facets[f.id] = !open.facets[f.id]; renderFacets(); }));
@@ -1149,19 +1196,56 @@ function renderBot(body, groups) {
     if (opened) for (const a of g.agents) body.append(frow("agent", a.v, a.v, a, {sub: true}));
   }
 }
+function slowCard() {                                                      // seulement si les logs portent une durée
+  const s = R.slow, card = el("section", "facet slow"), h = el("h2", null, "Les plus lents"), title = el("div", "h", h);
+  if (!s) return null;
+  card.dataset.facet = "slow";
+  if (s.partial) { card.append(title, el("p", "q", "Trop de lignes pour classer cette vue : choisis un site ou une période.")); return card; }
+  const kinds = [["vhost", "Sites"], ["uri", "Pages"]].filter(([k]) => (s[k] || []).length);
+  if (!kinds.length) return null;
+  const kind = (kinds.find(([k]) => k === open.slow) || (s.vhost.length > 1 ? kinds[0] : kinds[kinds.length - 1]))[0], rows = s[kind], max = Math.max(1, ...rows.map((r) => r.p95));
+  for (const [k, lab] of kinds) {
+    const t = btn("tog", lab, () => { open.slow = k; renderFacets(); }, k === "uri" ? "Pages, comptées par site" : "Sites");
+    t.setAttribute("aria-pressed", String(k === kind)); title.append(t);
+  }
+  title.append(el("span", "sub", "médiane et p95 approchés (±12 %), " + s.min + " requêtes au moins"));
+  h.title = "Triés par p95. Médiane et p95 sont lus dans un histogramme : à ±12 % de la vraie mesure";
+  card.append(el("div", "fhead", title, el("span", "c", "médiane"), el("span", "c", "p95"), el("span", "c", "req")));
+  const limit = open.facets.slow ? 50 : 5, many = new Set((s.uri || []).map((r) => r.vhost)).size > 1, body = el("div", "rows");
+  for (const r of rows.slice(0, limit)) {
+    const site = kind === "uri" && r.vhost !== NO_VHOST ? r.vhost : null;
+    const cells = [el("span", "p", dur(r.p50)), el("span", "n", dur(r.p95)), el("span", "p", nf(r.n))];
+    const row = frow(kind, r.v, valLabel(kind, r.v), {n: r.n, share: r.p95 / max}, {cells, prefix: many && site ? el("span", "host", site) : null, pick: (neg) => {
+      if (neg || !site || (st.inc.vhost || []).includes(site)) { addFilter(kind, r.v, neg); return; }
+      commit(() => { for (const [d, x] of [["vhost", site], ["uri", r.v]]) { const l = st.inc[d] = st.inc[d] || []; if (!l.includes(x)) { l.push(x); order.push("inc|" + d + "|" + x); } } });
+    }});
+    if (site) row.firstChild.title = site + r.v + ". Clic : ce site et cette page, Alt+clic ou − : exclure la page";
+    body.append(row);
+  }
+  if (rows.length > 5) body.append(btn("more", open.facets.slow ? "Réduire" : (rows.length - 5) + (rows.length > 6 ? " autres" : " autre"), () => { open.facets.slow = !open.facets.slow; renderFacets(); }));
+  card.append(body);
+  return card;
+}
 function facetSpans(ids) {                                                 // largeurs selon le contenu, rangs toujours pleins (12 colonnes)
+  const slow = ids.includes("slow"), node = ids.includes("node"), third = slow ? (node ? [8, 4] : [12]) : [];
+  if (slow || node) {
+    const rest = facetSpans(ids.filter((d) => d !== "slow" && d !== "node"));
+    if (slow) return [...rest, ...third];
+    return ids.includes("uri") && ids.includes("ip") ? [...rest.slice(0, -2), 5, 4, 3] : [...rest, 12];
+  }
   const up = ids.filter((d) => d !== "uri" && d !== "ip"), low = ids.length - up.length;
   const first = up.length === 3 ? [5, 3, 4] : up.length === 2 ? (up[0] === "status" ? [4, 8] : [8, 4]) : up.map(() => 12);
   return [...first, ...(low === 2 ? [8, 4] : low === 1 ? [12] : [])];
 }
 function renderFacets() {
   const box = $("facets");
-  const focus = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("fv") ? [document.activeElement.dataset.dim, document.activeElement.dataset.val] : null;
-  const cards = FACETS.map(facetCard).filter(Boolean);
+  const focus = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("fv") ? [document.activeElement.dataset.dim, document.activeElement.dataset.val, document.activeElement.closest(".facet").dataset.facet] : null;
+  const cards = FACETS.map(facetCard).filter(Boolean), slow = slowCard();
+  if (slow) cards.splice(cards.length && cards[cards.length - 1].dataset.facet === "node" ? -1 : cards.length, 0, slow);
   for (const [i, span] of facetSpans(cards.map((c) => c.dataset.facet)).entries()) cards[i].classList.add("s" + span);
   box.replaceChildren(...cards);
   if (who) { if (whoisBtn(who) && WHO.has(who)) showWhois(who, WHO.get(who)); else if (!whoisBtn(who)) closeWhois(); }
-  if (focus) { const t = [...box.querySelectorAll(".fv")].find((b) => b.dataset.dim === focus[0] && b.dataset.val === focus[1]); if (t) t.focus({preventScroll: true}); }
+  if (focus) { const t = [...box.querySelectorAll(".fv")].find((b) => b.dataset.dim === focus[0] && b.dataset.val === focus[1] && b.closest(".facet").dataset.facet === focus[2]); if (t) t.focus({preventScroll: true}); }
 }
 
 // ------------------------------------------------------------------ « Qui possède cette IP ? » (RDAP, une requête par clic)
@@ -1320,6 +1404,9 @@ function postmortem() {
   top("Codes HTTP", (F.status || {}).rows || [], (r) => mdCode(r.v) + part(r), 6);
   top("Pages les plus appelées" + note("uri"), (F.uri || {}).rows || [], (r) => mdCode(r.v) + part(r));
   top("IP / réseaux" + note("ip"), (F.ip || {}).rows || [], (r) => mdCode(r.v) + part(r) + (WHO.has(r.v) ? " · " + mdCode(whoLabel(r.v)) : ""));
+  const slow = R.slow || {}, times = (r) => " : médiane " + dur(r.p50) + ", p95 " + dur(r.p95) + ", " + nf(r.n) + " req";
+  if ((slow.vhost || []).length > 1) top("Sites les plus lents (durées à ±12 %)", slow.vhost, (r) => mdCode(r.v) + times(r));
+  top("Pages les plus lentes (durées à ±12 %)", slow.uri || [], (r) => mdCode((r.vhost === NO_VHOST ? "" : r.vhost) + r.v) + times(r));
   const p = probesSeen();
   if (p && p.n) {
     top("Sondes de chemins sensibles : " + nf(p.n) + " req, " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP, " + nf(p.ok) + " en 2xx" + (R.sensitive ? "" : " (toute la période)"), topProbes(),
@@ -1353,6 +1440,7 @@ function localCandidates(text) {
   for (const s of ["2xx", "3xx", "4xx", "5xx", "404", "429", "444", "499", "502", "503", "504"]) add("status", s);
   const F = R && R.facets || {};
   for (const r of (F.vhost || {}).rows || []) add("vhost", r.v);
+  for (const r of (F.node || {}).rows || []) add("node", r.v);
   for (const r of (F.bot || {}).rows || []) { add("fam", r.fam); if (!r.famOnly) add("agent", r.v); }
   for (const r of (F.uri || {}).rows || []) add("uri", r.v);
   for (const r of (F.ip || {}).rows || []) add("ip", r.v);
@@ -1389,7 +1477,7 @@ input.addEventListener("input", () => {
   if (MODE === "live" && !UI.disabled && text.length >= 2) {
     suggTimer = setTimeout(async () => {
       const more = [];
-      for (const facet of ["vhost", "agent", "uri", "ip"]) {
+      for (const facet of ["vhost", "node", "agent", "uri", "ip"]) {
         try {
           const r = await fetch("/api/values?facet=" + facet + "&prefix=" + encodeURIComponent(text), {headers: {"X-Logpeek": "1"}, credentials: "same-origin"});
           if (r.ok) for (const v of (await r.json()).values) more.push({dim: facet, v});
@@ -1561,7 +1649,7 @@ new ResizeObserver(() => { cancelAnimationFrame(rz); rz = requestAnimationFrame(
 # --------------------------------------------------------------------------- écran d'accueil (logpeek sans argument)
 
 def render_home(*, nonce: str, csrf: str, error: str | None = None, value: str = "", current: bool = False,
-                cwd: str = "") -> str:
+                cwd: str = "", refused: str | None = None) -> str:
     """Accueil : un seul champ (chemin local ou ``serveur:/chemin``), les sources récentes, la démo.
 
     Le serveur reconnaît la forme saisie (``kind=source``). ``value`` : saisie refusée, laissée en place sous
@@ -1584,6 +1672,7 @@ def render_home(*, nonce: str, csrf: str, error: str | None = None, value: str =
         <button type="submit" class="btn primary">Analyser</button></div>
     </form>
     <p class="say{' err' if error else ''}" id="status" role="status" aria-live="polite">{flash}</p>
+    {_refused(refused)}
     <div id="list" role="listbox" aria-label="Sources"></div>
     <noscript><form method="post" action="/load"><input type="hidden" name="csrf" value="{token}"><input type="hidden"
       name="kind" value="demo"><button type="submit" class="btn">Incident de démonstration</button></form></noscript>
@@ -1629,6 +1718,8 @@ _HOME_CSS = """
 .say{display:flex;align-items:baseline;gap:var(--s2);padding:var(--s2) 14px 0;overflow-wrap:anywhere}
 .say:empty{display:none}
 .say.err{color:var(--text)}
+.home .refused{padding:var(--s4) 14px 0}
+.home .refused .code{margin-bottom:0;background:var(--ink-raised)}
 .g{display:flex;justify-content:space-between;padding:var(--s4) 14px var(--s1);color:var(--muted)}
 .row{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:var(--s4);align-items:center;height:32px;padding:0 14px;
 border-radius:var(--r-ctl);cursor:pointer;color:var(--text-soft);scroll-margin:var(--s2)}
@@ -1781,6 +1872,7 @@ async function upload(files) {
         "X-Logpeek-Name": encodeURIComponent(files[k].name), "X-Logpeek-Batch": (k + 1) + "/" + files.length}});
       data = await res.json();
     } catch (e) { data = {error: "UI locale injoignable"}; res = {ok: false}; }
+    if (!res.ok && data.next) { location.href = data.next; return; }      // lu mais rien de reconnu : l'accueil montre pourquoi
     if (!res.ok) { tell(data.error || "envoi refusé", true); setTimeout(() => location.reload(), 2600); return; }
     if (data.next) { location.href = data.next; return; }
   }

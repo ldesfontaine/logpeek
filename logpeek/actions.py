@@ -19,7 +19,7 @@ import ipaddress
 import re
 import shlex
 
-from . import probes
+from . import formats, probes
 from .classify import taxonomy
 
 RELOAD = "nginx -t && systemctl reload nginx"
@@ -68,10 +68,18 @@ def _zgrep(needles: list[str], logs: str, tail: str = "wc -l") -> str:
 
 
 def _status_awk(fmt: str, status: str) -> str:
-    col = 10 if fmt == "vhost_combined" else 9
+    cols = formats.columns(fmt)
+    col, prefix = cols.status, cols.status_prefix
     if status.endswith("xx"):
-        return f"awk '${col} ~ /^{int(status[0])}/'"
-    return f"awk '${col} == {int(status)}'"
+        return f"awk '${col} ~ /^{prefix}{int(status[0])}/'"
+    code = "-" if status == "-" else str(int(status))
+    return f"awk '${col} == \"{prefix}{code}\"'" if prefix or code == "-" else f"awk '${col} == {code}'"
+
+
+def _ip_awk(fmt: str) -> str:
+    """Classement des IP d'un flux de lignes ; sans colonnes connues, un simple compte."""
+    cols = formats.columns(fmt)
+    return f"awk '{{print ${cols.ip}}}' | sort | uniq -c | sort -rn | head" if cols else "wc -l"
 
 
 def verify_command(query: dict, logs: str, fmt: str, tail: str = "wc -l") -> str:
@@ -88,8 +96,11 @@ def verify_command(query: dict, logs: str, fmt: str, tail: str = "wc -l") -> str
     cmd = _zgrep(needles, logs, tail="")
     cmd = cmd.rstrip(" |")
     for v in inc.get("status", [])[:1]:
-        if fmt in ("combined", "vhost_combined"):
+        if formats.columns(fmt):
             cmd += " | " + _status_awk(fmt, v)
+        elif fmt != "json":  # format inconnu : le code entouré d'autre chose que des chiffres
+            code = r"[1-5][0-9][0-9]" if v == "-" else v[0] + "[0-9][0-9]" if v.endswith("xx") else v
+            cmd += (" | grep -vE -- " if v == "-" else " | grep -E -- ") + shlex.quote(f"[ :=]{code}([^0-9]|$)")
         else:
             cmd += " | grep -E -- " + shlex.quote(f'"status": ?"?{v[0]}' + ("" if v.endswith("xx") else v[1:]))
     if inc.get("probe"):
@@ -125,8 +136,9 @@ def _ua_block(agents: list[str], vhost: str | None, logs: str, fmt: str, robots:
                         f"      rule: \"HeaderRegexp(`User-Agent`, `(?i)({alt})`) && !PathPrefix(`{ACME}`)\"\n"
                         "      priority: 10000\n      service: noop@internal",
              "router prioritaire sans backend (configuration dynamique)"),
-        _tab("fail2ban", _fail2ban(key, alt, logs, fmt), "bannit les IP qui insistent (pare-feu)"),
     ]
+    if not formats.get(fmt).approx:  # format inconnu : aucune règle fail2ban ne peut être sûre
+        tabs.append(_tab("fail2ban", _fail2ban(key, alt, logs, fmt), "bannit les IP qui insistent (pare-feu)"))
     return {"id": f"block-ua-{key}", "level": "bloquer", "title": f"Bloquer {agents[0]} (Nginx 444)",
             "tabs": tabs,
             "test": f"curl -s -o /dev/null -w '%{{http_code}}\\n' -A {shlex.quote(agents[0])} "
@@ -136,10 +148,10 @@ def _ua_block(agents: list[str], vhost: str | None, logs: str, fmt: str, robots:
 
 
 def _fail2ban(key: str, alt: str, logs: str, fmt: str) -> str:
-    prefix = r"^\S+ " if fmt == "vhost_combined" else "^"
+    shape = formats.get(fmt)
     logpath = logs.split("*")[0].rstrip(".") or "/var/log/nginx/access.log"
     return (f"# /etc/fail2ban/filter.d/logpeek-{key}.conf\n[Definition]\n"
-            f'failregex = {prefix}<HOST> \\S+ \\S+ \\[[^]]+\\] "[^"]*" \\d{{3}} \\S+ "[^"]*" "[^"]*(?i:{alt})\n\n'
+            f'failregex = {shape.head}[^"]*"{shape.tail}[^"]*(?i:{alt})\n\n'
             f"# /etc/fail2ban/jail.d/logpeek-{key}.local\n[logpeek-{key}]\nenabled = true\nport = http,https\n"
             f"filter = logpeek-{key}\nlogpath = {logpath}\nmaxretry = 60\nfindtime = 60\nbantime = 3600\n"
             f"# fail2ban-client reload && fail2ban-client status logpeek-{key}")
@@ -179,7 +191,7 @@ def _ua_limit(agents: list[str], fam: str, vhost: str | None, logs: str) -> dict
                        "Facebook / Instagram / WhatsApp. Blocage 444 seulement après confirmation explicite."}
 
 
-def _ip_block(nets: list, logs: str) -> dict:
+def _ip_block(nets: list, logs: str, fmt: str) -> dict:
     cidrs = [str(n.network_address) if n.num_addresses == 1 else str(n) for n in nets][:20]
     v4 = [c for c in cidrs if ":" not in c]
     v6 = [c for c in cidrs if ":" in c]
@@ -197,7 +209,7 @@ def _ip_block(nets: list, logs: str) -> dict:
     tabs = [
         _tab("Vérifier", _zgrep([str(nets[0].network_address) + " "] if nets[0].num_addresses == 1 else [], logs,
                                 "wc -l") if nets[0].num_addresses == 1 else
-             f"zcat -f {logs} | awk '{{print $1}}' | sort | uniq -c | sort -rn | head -20",
+             f"zcat -f {logs} | {_ip_awk(fmt)}",
              "IP observées dans les logs filtrés"),
         _tab("Nginx", "\n".join(f"deny {c};" for c in cidrs), "bloc server {} ou http {}"),
         _tab("Apache", "<RequireAll>\n    Require all granted\n" + "".join(f"    Require not ip {c}\n" for c in cidrs)
@@ -221,14 +233,12 @@ def _probe_block(paths: list[str], vhost: str | None, logs: str, fmt: str) -> di
     if not rules:
         return None
     alt = "|".join(rules)
-    ip_col = "$2" if fmt == "vhost_combined" else "$1"
-    tail = f"awk '{{print {ip_col}}}' | sort | uniq -c | sort -rn | head" if fmt != "json" else "wc -l"
+    tail = _ip_awk(fmt)
     sample = next((p.partition("?")[0] for p in paths if probes.rules_for([p]) and _SAFE_PATH.match(p.partition("?")[0])),
                   "/.env")
-    prefix = r"^\S+ " if fmt == "vhost_combined" else "^"
     logpath = logs.split("*")[0].rstrip(".") or "/var/log/nginx/access.log"
     jail = ("# /etc/fail2ban/filter.d/logpeek-sondes.conf\n[Definition]\n"
-            f'failregex = {prefix}<HOST> \\S+ \\S+ \\[[^]]+\\] "[A-Z]+ [^" ]*(?i:{alt.replace("$", "(?=[ ?])")})\n\n'
+            f'failregex = {formats.get(fmt).head}[A-Z]+ [^" ]*(?i:{alt.replace("$", "(?=[ ?])")})\n\n'
             "# /etc/fail2ban/jail.d/logpeek-sondes.local\n[logpeek-sondes]\nenabled = true\nport = http,https\n"
             f"filter = logpeek-sondes\nlogpath = {logpath}\nmaxretry = 3\nfindtime = 600\nbantime = 86400\n"
             "# fail2ban-client reload && fail2ban-client status logpeek-sondes")
@@ -240,8 +250,9 @@ def _probe_block(paths: list[str], vhost: str | None, logs: str, fmt: str) -> di
         _tab("Caddy", f"@logpeek_sondes path_regexp (?i){alt}\nabort @logpeek_sondes"),
         _tab("Traefik", "http:\n  routers:\n    logpeek-sondes:\n"
                         f"      rule: 'PathRegexp(`(?i){alt}`)'\n      priority: 10000\n      service: noop@internal"),
-        _tab("fail2ban", jail, "bannit 24 h dès la 3e sonde en 10 min"),
     ]
+    if not formats.get(fmt).approx:
+        tabs.append(_tab("fail2ban", jail, "bannit 24 h dès la 3e sonde en 10 min"))
     warning = "/actuator : garder l'accès de la supervision (allow IP) avant de fermer" if "/actuator(/|$)" in rules else ""
     return {"id": "block-probes", "level": "bloquer", "title": "Fermer les chemins sondés (Nginx 444)", "tabs": tabs,
             "test": f"curl -s -o /dev/null -w '%{{http_code}}\\n' "
@@ -249,11 +260,11 @@ def _probe_block(paths: list[str], vhost: str | None, logs: str, fmt: str) -> di
             "rollback": f"retirer la location ajoutée, puis : {RELOAD}", "reload": RELOAD, "warning": warning}
 
 
-def _uri_limit(uri: str, logs: str) -> dict | None:
+def _uri_limit(uri: str, logs: str, fmt: str = "combined") -> dict | None:
     path = uri.split("?", 1)[0].split("{", 1)[0]
     if path.startswith(ACME) or not _SAFE_PATH.match(path):
         return None
-    tabs = [_tab("Vérifier", _zgrep([path], logs, "awk '{print $1}' | sort | uniq -c | sort -rn | head"),
+    tabs = [_tab("Vérifier", _zgrep([path], logs, _ip_awk(fmt)),
                  "qui appelle cette URI")]
     if re.search(r"xmlrpc\.php$", path):
         nginx = "location = /xmlrpc.php { return 403; }"
@@ -334,7 +345,7 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
                               "pas, agir sur les IP observées.")
             out.append(act)
             if top_ips:
-                spoof = _ip_block([_net(ip) for ip in top_ips], logs)
+                spoof = _ip_block([_net(ip) for ip in top_ips], logs, fmt)
                 spoof["title"] = "Si spoof confirmé : " + spoof["title"]
                 out.append(spoof)
 
@@ -342,7 +353,7 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
     targets = inc.get("ip") or ([isolate["ip"]] if isolate.get("ip") and not inc else [])
     nets = [n for n in map(_net, targets) if n is not None]
     if nets:
-        out.insert(0, _ip_block(nets, logs))
+        out.insert(0, _ip_block(nets, logs, fmt))
 
     uris = inc.get("uri") or ([isolate["uri"]] if isolate.get("uri") and not inc else [])
     hits = [h["v"] for h in (sensitive or {}).get("hits") or []]
@@ -351,7 +362,7 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
     if closing and probing:
         out.insert(0, closing)
     for uri in uris[:1] or [h for h in hits if inc.get("probe") and not closing][:1]:
-        act = _uri_limit(uri, logs) if not (closing and probing) else None
+        act = _uri_limit(uri, logs, fmt) if not (closing and probing) else None
         if act:
             out.append(act)
 
@@ -365,7 +376,7 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
             top = [_net(r["v"]) for r in ip_rows[:5]]
             top = [n for n in top if n is not None]
             if top:
-                out.append(_ip_block(top, logs))
+                out.append(_ip_block(top, logs, fmt))
     out.append(_observe(query, logs, fmt, "Vérifier le filtre actif"))
     if closing and not probing:  # sondes en bruit de fond : proposé, jamais en premier
         out.append(closing)

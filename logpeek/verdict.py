@@ -15,7 +15,7 @@ affiché à 0 (D15).
 from __future__ import annotations
 
 from .analyzer import fmt_factor, fmt_int, fmt_pct
-from .parser import NO_VHOST
+from .parser import NO_VALUE, NO_VHOST
 from .classify import NON_HUMAN, UNVERIFIED
 from .latency import fmt_ms
 
@@ -124,7 +124,7 @@ def scenarios(ctx: dict) -> list[dict]:
         dominant = top_bot["cls"] if top_bot and top_bot["n"] / bot_total >= 0.5 else None
         if share >= 0.40 and x is not None and x >= 10 and dominant not in ("bot-search", "bot-monitor") \
                 and top["n"] >= MIN_STORM and (single or {}).get("uri") != top["v"]:
-            ip_rows = _rows(ctx, "ip")
+            ip_rows = [r for r in _rows(ctx, "ip") if r["v"] != NO_VALUE]
             ip_total = _total(ctx, "ip") or n
             sub = []
             if ip_rows and ip_rows[0]["n"] / ip_total >= 0.20:
@@ -316,7 +316,7 @@ def kpis(ctx: dict) -> list[dict]:
          "sub": (f"499 {fmt_pct(s499)}, autres 4xx {fmt_pct(max(share4 - s499, 0))}" if s499 else f"4xx {fmt_pct(share4)}")
                 + (f", {fmt_int(mitigated)} mitigées (444, 429)" if mitigated else ""),
          "ratio": _json_ratio(x5), "ratio_label": f"{_x(x5)} vs {label}" if x5 is not None else "—"},
-        {"id": "origins", "title": "Origines", "value": f"{fmt_int(w.get('ips', 0))} IP",
+        {"id": "origins", "title": "Origines", "value": f"{fmt_int(w.get('ips', 0))} IP" if w.get("ips") or not n else "IP non lues",
          "level": "info", "click": {"cls": "bot-*"}, "alt_click": {"cls": "human-*"},
          "sub": f"{'≥ ' if w.get('nets_capped') else ''}{fmt_int(w.get('nets', 0))} réseau{'x' if w.get('nets', 0) > 1 else ''}, "
                 f"{fmt_pct(bots)} bots",
@@ -332,5 +332,5 @@ def kpis(ctx: dict) -> list[dict]:
                       "sub": "latence" + (f", backend {fmt_ms(lat['up95'])}"
                                                                if lat["up95"] is not None else ""),
                       "ratio": round(x, 2) if x else None, "ratio_label": f"{_x(x)} vs {label}" if x else "",
-                      "note": f"request_time, percentiles à ±12 %, p50 {fmt_ms(lat['p50'])}, p99 {fmt_ms(lat['p99'])}"})
+                      "note": f"request_time, percentiles approchés (±12 %), p50 {fmt_ms(lat['p50'])}, p99 {fmt_ms(lat['p99'])}"})
     return cards

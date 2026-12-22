@@ -16,7 +16,7 @@ import helpers
 from logpeek import analyzer
 from logpeek.analyzer import Aggregator, Distinct, analyze
 from logpeek.cli import volume_gate
-from logpeek.parser import parse_combined
+from logpeek.formats import parse_combined
 from logpeek.sources import (LoadOptions, RateLimitedReader, cat_command, load_all, parse_source,
                              plan_sources, preflight)
 

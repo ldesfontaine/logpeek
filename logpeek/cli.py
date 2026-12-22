@@ -14,7 +14,7 @@ import time
 import webbrowser
 from dataclasses import asdict
 
-from . import __version__
+from . import __version__, formats
 from .analyzer import Aggregator, analyze
 from .facets import FacetStore, FacetsUnavailable
 from .parser import FormatError, compile_custom, parse_iso_time
@@ -22,7 +22,7 @@ from .render_cli import render as render_cli
 from .render_cli import render_json, use_color
 from .render_html import render as render_html
 from .server import ReportServer
-from .sources import (DEFAULT_GLOB, GZ_RATIO, SSH_RATE, LoadOptions, SourceError, Tee, load_all, parse_source,
+from .sources import (DEFAULT_GLOB, GZ_RATIO, SSH_RATE, LoadOptions, NothingRead, SourceError, Tee, load_all, parse_source,
                       plan_sources, preflight, validate_glob)
 
 EXIT_CODES = {"ok": 0, "info": 0, "warn": 1, "crit": 2}
@@ -42,6 +42,7 @@ EXAMPLES = """exemples :
   logpeek ./logs/ --last 6h --cli                  logs téléchargés, sortie terminal
   zcat access.log.*.gz | logpeek - --all --json    stdin, JSON pour les scripts
   logpeek web1:/var/log/nginx/ --export rapport.html
+  logpeek node1.log --check                        format, lignes lues et ignorées, mémoire : aucun contenu affiché
 
 désinstaller : logpeek uninstall [--yes]   (retire ce que install.sh a installé)
 
@@ -173,7 +174,7 @@ def build_parser() -> argparse.ArgumentParser:
     when.add_argument("--since", type=parse_since, metavar="DATE", help="début absolu (ISO 8601)")
     when.add_argument("--all", action="store_true", help="tout lire, sans fenêtre")
     p.add_argument("--format", metavar="REGEX", help="regex à groupes nommés : ip, time, status, request …")
-    p.add_argument("--format-name", choices=("combined", "vhost_combined", "json"), help="forcer un format connu")
+    p.add_argument("--format-name", choices=tuple(formats.BY_NAME), help="forcer un format connu")
     p.add_argument("--glob", type=_glob, default=DEFAULT_GLOB, help=f"fichiers d'un dossier (défaut : {DEFAULT_GLOB})")
     p.add_argument("--factor", type=_factor, default=3.0, help="seuil de pic en × médiane (défaut : 3)")
     p.add_argument("--export", metavar="FICHIER", help="écrit un rapport HTML autonome (cube figé ≤ 2 Mo)")
@@ -183,6 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
     out = p.add_mutually_exclusive_group()
     out.add_argument("--cli", action="store_true", help="sortie terminal")
     out.add_argument("--json", action="store_true", help="sortie JSON")
+    out.add_argument("--check", action="store_true",
+                     help="contrôle de lecture : lignes lues, ignorées et pourquoi, mémoire, durée ; aucun contenu affiché")
     p.add_argument("--no-open", action="store_true", help="n'ouvre pas le navigateur")
     safe = p.add_argument_group("garde-fous (RAM, serveur distant)")
     safe.add_argument("--warn-mb", type=_positive_float, default=WARN_MB, metavar="MO",
@@ -251,7 +254,8 @@ def run(args, gate: bool = True) -> dict:
     return run_with_facets(args, gate, facets=False)[0]
 
 
-def run_with_facets(args, gate: bool = True, *, facets: bool = True, interactive: bool | None = None):
+def run_with_facets(args, gate: bool = True, *, facets: bool = True, interactive: bool | None = None,
+                    tally=None):
     """Lecture + rapport ; avec ``facets``, alimente aussi un ``FacetStore`` (en T). Retourne ``(report, store)``."""
     sources = [parse_source(s) for s in args.sources]
     if sum(s.kind == "stdin" for s in sources) > 1:
@@ -274,7 +278,7 @@ def run_with_facets(args, gate: bool = True, *, facets: bool = True, interactive
             print(f"logpeek : filtres dynamiques désactivés ({exc if isinstance(exc, FacetsUnavailable) else 'cache illisible'}).",
                   file=sys.stderr)
     try:
-        _, reports = load_all(sources, options, Tee(agg, store), plans=plans)
+        _, reports = load_all(sources, options, Tee(agg, store, tally), plans=plans)
     except BaseException:
         if store is not None:
             store.close()
@@ -284,19 +288,25 @@ def run_with_facets(args, gate: bool = True, *, facets: bool = True, interactive
     if any(r.truncated for r in reports):
         print(f"logpeek : --max-lines {args.max_lines} atteint : analyse partielle.", file=sys.stderr)
     src_dicts = []
-    formats: dict = {}
+    counts: dict = {}
+    refused = None
     for src, rep in zip(sources, reports):
         d = asdict(rep)
         d["kind"] = src.kind
+        first = d.pop("refused")
+        refused = refused or first
         src_dicts.append(d)
         for f in rep.files:
             if f.get("format") and f["parsed"]:
-                formats[f["format"]] = formats.get(f["format"], 0) + f["parsed"]
-    fmt = max(formats, key=formats.get) if formats else (args.format_name or "combined")
+                counts[f["format"]] = counts.get(f["format"], 0) + f["parsed"]
+    fmt = max(counts, key=counts.get) if counts else (args.format_name or "combined")
     tz = next((r.tz for r in reports if r.tz is not None), 0)
     window = {"last": options.last, "since": options.since, "all": bool(args.all)}
     report = analyze(agg, sources=src_dicts, window=window, factor=args.factor, fmt=fmt,
                      logs_hint=_logs_hint(sources), tz=tz)
+    if refused and not counts:  # rien de reconnu : montré sur l'écran local, retiré de l'export et de --json
+        only = "personnalisé" if custom else formats.label(args.format_name) if args.format_name else None
+        report["unread"] = {"tried": only or formats.tried(), "line": refused}
     if store is not None:
         store.set_view(report)
         store.logs_hint, store.fmt = report["logs_hint"], fmt
@@ -400,8 +410,11 @@ class Workspace:
             errors = [s.get("error") for s in report.get("sources", []) if s.get("error")]
             if store is not None:
                 store.close()
-            raise SourceError(errors[0] if errors else "aucune ligne d'access log reconnue (formats : combined, "
-                                                       "vhost_combined, JSON)")
+            if errors:
+                raise SourceError(errors[0])
+            if report.get("unread"):
+                raise NothingRead(report["unread"]["tried"], report["unread"]["line"])
+            raise SourceError(report["verdict"]["line"])
         if demo:
             _mark_demo(report)
         if store is not None:
@@ -464,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.demo and args.sources:
         print("logpeek : --demo s'utilise sans source (données fictives générées)", file=sys.stderr)
         return EXIT_USAGE
-    serve = not (args.cli or args.json or args.export)
+    serve = not (args.cli or args.json or args.export or args.check)
     if not args.sources and not args.demo:
         if not serve:
             print("logpeek : rien à analyser : donne un fichier, un dossier ou hôte:/chemin, "
@@ -485,9 +498,25 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(demo_dir, ignore_errors=True)
 
 
+def _check(report: dict, store, tally, started: float) -> int:
+    from . import check
+    read = time.monotonic() - started
+    if store is not None:
+        store.build()
+        store.close()
+    sys.stdout.write(check.render(report, tally, read, time.monotonic() - started - read))
+    return EXIT_SOURCES if report.get("empty") else 0
+
+
 def _analyse(args, serve: bool, *, demo: bool = False) -> int:
+    tally = None
+    if args.check:
+        from .check import Tally
+        tally, args.all, args.since = Tally(), True, None  # tout le fichier, pas seulement les dernières 24 h
+    started = time.monotonic()
     try:
-        report, store = run_with_facets(args, facets=(serve or bool(args.export)) and not args.no_facets)
+        report, store = run_with_facets(args, facets=(serve or args.check or bool(args.export)) and not args.no_facets,
+                                        tally=tally)
     except (SourceError, FormatError) as exc:
         print(f"logpeek : {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -498,6 +527,8 @@ def _analyse(args, serve: bool, *, demo: bool = False) -> int:
         return 130
     if demo:
         _mark_demo(report)
+    if args.check:
+        return _check(report, store, tally, started)
     if args.export:
         path = os.path.abspath(args.export)
         cube = view = None

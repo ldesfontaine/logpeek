@@ -129,7 +129,7 @@ class _Handler(BaseHTTPRequestHandler):
             value = (fields.get("value") or [""])[0]
             error = self.server.load((fields.get("kind") or [""])[0], value)
             if error:
-                self.server.flash = (error, value)
+                self.server.flash = (error, value, self.server.refused)
                 target = "/accueil"
         self.send_response(303)
         self.send_header("Location", target)
@@ -200,7 +200,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.upload = None
         error = self.server.load("upload", up["dir"])
         if error:
-            self._json(422, {"error": error}, True)
+            self.server.flash = (error, "", self.server.refused)  # l'accueil rechargé montre l'erreur et la ligne refusée
+            self._json(422, {"error": error, "next": "/accueil"}, True)
         else:
             self._json(200, {"ok": True, "next": "/"}, True)
 
@@ -244,8 +245,8 @@ class _Handler(BaseHTTPRequestHandler):
         if new_cookie:
             session = self.server.new_session()
         nonce = secrets.token_urlsafe(18)
-        (error, value), self.server.flash = self.server.flash or (None, ""), None
-        body = render_home(nonce=nonce, csrf=self.server.csrf_token(session), error=error, value=value,
+        (error, value, refused), self.server.flash = self.server.flash or (None, "", None), None
+        body = render_home(nonce=nonce, csrf=self.server.csrf_token(session), error=error, value=value, refused=refused,
                            current=self.server.report is not None, cwd=_cwd()).encode()
         self.send_response(200)
         if new_cookie:
@@ -374,7 +375,8 @@ class ReportServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), _Handler)
         self.report = report  # None : écran d'accueil (rien de chargé)
         self.workspace = workspace  # chargements depuis l'accueil (``cli.Workspace``), ou None
-        self.flash: tuple | None = None  # (erreur, saisie) à montrer au prochain accueil
+        self.flash: tuple | None = None  # (erreur, saisie, 1re ligne refusée) à montrer au prochain accueil
+        self.refused: str | None = None  # 1re ligne refusée du dernier chargement, si rien n'a été reconnu
         self.upload: dict | None = None
         self.upload_lock = threading.Lock()
         self.store = store
@@ -434,9 +436,11 @@ class ReportServer(ThreadingHTTPServer):
         if self.workspace is None:
             return "chargement indisponible"
         with self._reload_lock:
+            self.refused = None
             try:
                 report, store, reload = self.workspace.load(kind, value)
             except SourceError as exc:
+                self.refused = getattr(exc, "line", None)
                 return str(exc)
             except Exception:  # noqa: BLE001 (jamais de trace dans la page)
                 return "lecture impossible"

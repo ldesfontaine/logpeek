@@ -13,6 +13,7 @@ from .latency import fmt_ms
 _RGB = {"ok": (185, 153, 199), "warn": (217, 101, 66), "crit": (242, 85, 90), "info": (170, 161, 174),
         "muted": (170, 161, 174), "text": (245, 241, 244)}
 _ICON = {"ok": "●", "warn": "▲", "crit": "✕", "info": "◆"}
+_NO_FIELD = {("status", "0"): "sans code", ("ip", "—"): "IP non lue", ("vhost", "—"): "sans vhost"}
 _BARS = " ▁▂▃▄▅▆▇█"
 
 
@@ -58,6 +59,15 @@ def render(report: dict, color: bool = False) -> str:
     verdict = report["verdict"]
     out.append(p(f"{_ICON[verdict['level']]} {' + '.join(verdict['badges'])}", verdict["level"], True)
                + "  " + verdict["line"])
+    info = report.get("reading")
+    if info and info["formats"]:
+        skipped = f"{fmt_int(info['skipped'])} ligne{'s' if info['skipped'] > 1 else ''} ignorée{'s' if info['skipped'] > 1 else ''}"
+        why = f" ({', '.join(f'{r} ×{fmt_int(n)}' for r, n in info['reasons'][:3])})" if info["reasons"] else ""
+        out.append(p(("▲ détection approximative" if info["approx"] else "format " + " + ".join(info["formats"]))
+                     + f" · {skipped}{why}", "warn" if info["approx"] else "muted"))
+    if report.get("unread"):
+        out.append(p("Formats essayés : " + report["unread"]["tried"], "muted"))
+        out.append(p("Première ligne refusée : ", "muted") + report["unread"]["line"])
     if report.get("empty"):
         return "\n".join(out) + "\n"
     series = report["series"]
@@ -75,7 +85,7 @@ def render(report: dict, color: bool = False) -> str:
         leak = next((row for row in seen["paths"] if row[2] and row[3]), None)
         level = "crit" if leak else "warn"
         out.append(p(f"{_ICON[level]} {fmt_int(seen['n'])} sonde{'s' if seen['n'] > 1 else ''}", level, True)
-                   + f" de {fmt_int(seen['ips'])} IP · "
+                   + (f" de {fmt_int(seen['ips'])} IP" if seen["ips"] else "") + " · "
                    + (p(f"200 sur {_cut(leak[0], 44)} ({fmt_int(leak[2])}×) : fuite probable", "crit") + " · " if leak
                       else "")
                    + p(" · ".join(f"{_cut(row[0], 32)} ×{fmt_int(row[1])}" for row in seen["paths"][:4]), "muted"))
@@ -95,12 +105,13 @@ def render(report: dict, color: bool = False) -> str:
         if rows:
             out.append(p(title, "ok", True))
             for label, count in rows:
+                label = _NO_FIELD.get((dim, str(label)), label)
                 out.append(f"  {fmt_int(count):>9}  {p(fmt_pct(count / totals['requests']), 'muted'):<8}  {_cut(str(label), 70)}")
     return "\n".join(out) + "\n"
 
 
 def render_json(report: dict) -> str:
-    slim = {k: v for k, v in report.items() if k not in ("dims",)}
+    slim = {k: v for k, v in report.items() if k not in ("dims", "unread")}
     if slim.get("series"):
         slim["series"] = {k: v for k, v in slim["series"].items() if k != "vcls"}
     return json.dumps(slim, ensure_ascii=False, indent=2) + "\n"

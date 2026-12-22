@@ -3,7 +3,7 @@ import re
 import unittest
 
 import helpers
-from logpeek.parser import parse_vhost_combined
+from logpeek.formats import parse_vhost_combined
 from logpeek.analyzer import analyze
 from logpeek.render_cli import render as render_cli
 from logpeek.render_cli import render_json

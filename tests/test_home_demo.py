@@ -18,7 +18,7 @@ from unittest import mock
 
 import helpers
 from logpeek import cli, demo, server as server_mod
-from logpeek.parser import parse_vhost_combined
+from logpeek.formats import parse_vhost_combined
 from logpeek.render_html import render, render_home
 from logpeek.server import ReportServer
 

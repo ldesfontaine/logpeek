@@ -12,7 +12,8 @@ import helpers
 from logpeek import actions, latency, probes
 from logpeek.analyzer import analyze
 from logpeek.facets import QueryError, parse_query
-from logpeek.parser import RT, UT, detect, normalize_uri, parse_combined, parse_json, parse_vhost_combined
+from logpeek.formats import detect, parse_combined, parse_json, parse_vhost_combined
+from logpeek.parser import RT, UT, normalize_uri
 from logpeek.render_cli import render as render_cli
 from logpeek.render_html import FAVICON, LOGO_SVG, mask_view, render, render_home
 

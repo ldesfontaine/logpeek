@@ -1,8 +1,8 @@
 import unittest
 
 import helpers  # noqa: F401
-from logpeek.parser import (FormatError, compile_custom, detect, parse_clf_time, parse_combined, parse_json,
-                            parse_vhost_combined, vhost_from_filename)
+from logpeek.formats import detect, parse_combined, parse_json, parse_vhost_combined
+from logpeek.parser import FormatError, compile_custom, parse_clf_time, vhost_from_filename
 
 
 class ParserTests(unittest.TestCase):

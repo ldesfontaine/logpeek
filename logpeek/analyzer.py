@@ -25,8 +25,8 @@ import time
 from collections import Counter
 from operator import itemgetter
 
-from . import __version__, latency, probes
-from .parser import IP, METHOD, NODE, NO_VHOST, PATH, RT, STATUS, TS, UA, UT, VHOST
+from . import __version__, formats, latency, probes
+from .parser import IP, METHOD, NODE, NO_VALUE, NO_VHOST, PATH, RT, STATUS, TS, UA, UT, VHOST
 
 STEPS_MIN = (1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)
 MAX_BUCKETS = 720
@@ -80,9 +80,11 @@ def is_ip(value: str) -> bool:
 
 def command_templates(fmt: str, logs: str) -> dict:
     """Modèles ``{v}`` (valeur déjà échappée) ; ``logs`` = motif validé (chemin sûr, glob)."""
-    if fmt in ("combined", "vhost_combined", "custom"):
-        s = 1 if fmt == "vhost_combined" else 0
-        i, m, p, c = f"${1 + s}", f"${6 + s}", f"${7 + s}", f"${9 + s}"
+    cols = formats.columns(fmt)
+    if cols:
+        i, m, p, c = f"${cols.ip}", f"${cols.method}", f"${cols.path}", f"${cols.status}"
+        code = f'"{cols.status_prefix}"c' if cols.status_prefix else "c"
+        where = f"${cols.vhost}" if cols.vhost else p
         z = f"zcat -f {logs}"
         top = "sort | uniq -c | sort -rn | head"
         tpl = {
@@ -90,13 +92,13 @@ def command_templates(fmt: str, logs: str) -> dict:
             "ip_urls": ("Voir les URLs visées", f"{z} | awk -v ip={{v}} '{i}==ip {{print {m}, {p}}}' | {top}"),
             "req_who": ("Voir qui appelle cette URL", f"{z} | awk -v u={{v}} 'index({p}, u)==1 {{print {i}}}' | {top}"),
             "status_where": ("Voir où tombe ce code",
-                             f"{z} | awk -v c={{v}} '{c}==c {{print {'$1' if s else p}}}' | {top}"),
+                             f"{z} | awk -v c={{v}} '{c}=={code} {{print {where}}}' | {top}"),
             "ua_who": ("Voir les IPs derrière cet UA", f"{z} | grep -F -- {{v}} | awk '{{print {i}}}' | {top}"),
             "minute": ("Compter les requêtes de la minute", f"zgrep -c -F -- {{v}} {logs}"),
         }
-        if s:
+        if cols.vhost:
             tpl["vhost_codes"] = ("Codes HTTP de ce vhost",
-                                  f"{z} | awk -v h={{v}} '{{split($1, a, \":\")}} a[1]==h {{print {c}}}' | {top}")
+                                  f"{z} | awk -v h={{v}} '{{split(${cols.vhost}, a, \":\")}} a[1]==h {{print {c}}}' | {top}")
     else:
         tpl = {
             "ip_count": ("Compter ses requêtes", f"zgrep -c -F -- {{v}} {logs}"),
@@ -133,7 +135,8 @@ def commands_for(kind: str, value: str, tpl: dict, fmt: str) -> list[dict]:
     elif kind in ("status", "conc"):
         code = value.split("/")[0]
         if code.isdigit():
-            out = [_fill(tpl, "status_where", f'"status": ?{code}' if json_fmt else code)]
+            out = [_fill(tpl, "status_where", f'"status": ?{code}' if json_fmt else code if formats.columns(fmt)
+                         else rf"(^|[^0-9]){code}([^0-9]|$)")]
     elif kind == "ua":
         out = [_fill(tpl, "ua_who", value)]
     elif kind == "vhost" and value != NO_VHOST:
@@ -169,7 +172,7 @@ def diff(peak: dict, before: dict, peak_total: int, before_total: int, peak_min:
             continue
         kept = 0
         for label, count in peak.get(dim, Counter()).most_common(12):
-            if dim == "status" and int(label) < 400:
+            if (dim == "status" and int(label) < 400) or (dim == "ip" and label == NO_VALUE):
                 continue
             share = count / peak_total
             prev = before.get(dim, Counter()).get(label, 0) if before else 0
@@ -548,13 +551,15 @@ class Aggregator:
             counts[value] = counts.get(value, 0) + 1
             if len(counts) > TOP_CAP:
                 _prune(counts, TOP_KEEP)
-        block.ips.add(ip)
+        if ip != NO_VALUE:
+            block.ips.add(ip)
         block.vhosts.add(vhost)
         if probes.counts(probes.kind(r[PATH]), code):
             served = 200 <= code < 300
             block.probe_n[0] += 1
             block.probe_n[1] += served
-            block.probe_ips.add(ip)
+            if ip != NO_VALUE:
+                block.probe_ips.add(ip)
             _bump(block.probe_paths, (r[PATH], served), PROBE_CAP, PROBE_KEEP)
         if len(r) > RT:
             for hist, value in ((block.rt, r[RT]), (block.ut, r[UT])):
@@ -729,6 +734,27 @@ def _probe_summary(block: _Block) -> dict | None:
             "paths": sorted(paths.values(), key=lambda p: (not (p[2] and p[3]), -p[1]))[:10]}
 
 
+def _nodes(source: dict) -> set:
+    """Nœuds d'une source : ceux écrits dans ses lignes (``vhost_node``), sinon le nom de la source."""
+    return {n for f in source.get("files") or [] for n in f.get("nodes") or []} or {source["node"]}
+
+
+def reading(sources: list[dict], fmt: str) -> dict:
+    """Ce qui a été lu : formats détectés (le plus lu d'abord), lignes lues et ignorées, motifs des rejets."""
+    files = [f for s in sources for f in s.get("files") or [] if not f.get("unread")]
+    lines: dict = {}
+    reasons: Counter = Counter()
+    for f in files:
+        if f.get("parsed"):
+            lines[f["format"]] = lines.get(f["format"], 0) + f["parsed"]
+        reasons.update(f.get("reasons") or {})
+    names = sorted(lines, key=lines.get, reverse=True) or ([] if files else [fmt])
+    return {"formats": [formats.label(n) for n in names], "approx": any(formats.get(n).approx for n in names),
+            "parsed": sum(lines.values()), "skipped": sum(f.get("skipped", 0) for f in files),
+            "reasons": [list(r) for r in reasons.most_common()],
+            "unknown_files": sum(f.get("format") == formats.UNKNOWN for f in files)}
+
+
 def _sum(counters: list[Counter], idx) -> Counter:
     total: Counter = Counter()
     for i in idx:
@@ -748,11 +774,11 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
         agg = Aggregator(tz=tz or 0, last=window.get("last"), since=window.get("since"), until=window.get("until"))
         agg.add_many(data)
     tz = agg.tz if agg.tz is not None else (tz or 0)
-    nodes = sorted({s["node"] for s in sources if not s.get("error")}) or sorted({s["node"] for s in sources})
+    nodes = sorted({n for s in sources if not s.get("error") for n in _nodes(s)}) or sorted({s["node"] for s in sources})
     report = {"tool": "logpeek", "version": __version__,
               "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "format": fmt, "logs_hint": logs_hint, "factor": factor, "sources": sources,
-              "nodes": nodes, "tz": tz}
+              "nodes": nodes, "tz": tz, "reading": reading(sources, fmt)}
     tpl = command_templates(fmt, logs_hint)
     report["commands"] = tpl
     seen = agg.seen
@@ -799,7 +825,7 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
                     "requests": r_total,
                     "label": f"{hhmm(t0 + min(ref) * step, tz)}–{hhmm(t0 + (max(ref) + 1) * step, tz)}" if ref else "—"},
             "badges": badges, "level": level, "findings": findings,
-            "verify": [c for c in [_fill(tpl, "minute", minute_key)] if c and fmt != "json"],
+            "verify": [c for c in [_fill(tpl, "minute", minute_key)] if c and formats.columns(fmt)],
         })
 
     # verdict

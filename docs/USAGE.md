@@ -46,19 +46,21 @@ logpeek web1:/var/log/nginx/ --export rapport.html   # rapport HTML autonome, pa
 
 Une source est un fichier, un dossier (filtré par `--glob`), un `.gz` (détecté aux octets magiques), `-` (stdin),
 `hôte:/chemin` ou `ssh://user@hôte:port/chemin`. Les fichiers sont lus du plus récent au plus ancien
-(`access.log`, `.1`, `.2.gz`…), 64 au plus par source, et la lecture s'arrête dès qu'un fichier commence avant la
-fenêtre.
+(`access.log`, `.1`, `.2.gz`…), 64 au plus par source. Dès qu'un fichier commence avant la fenêtre, les plus anciens de
+la même rotation sont sautés ; `node1.log` et `node2.log` sont indépendants, donc lus tous les deux. Un dossier sans
+aucun `*access*.log*` est relu avec `*.log*`, journaux d'erreurs exceptés.
 
 ## Options
 
 | Option | Rôle |
 | --- | --- |
 | `--last 24h` · `--since 2026-12-19T14:00` · `--all` | fenêtre analysée (`--last` part de la dernière ligne lue) |
-| `--format-name combined\|vhost_combined\|json` | forcer un format (sinon détection auto) |
+| `--format-name combined\|vhost_combined\|json\|vhost_node\|secours` | forcer un format (sinon détection auto) |
 | `--format REGEX` | regex à groupes nommés `ip`, `time`, `status`, `request` (ou `method` + `path`), optionnels `vhost`, `ua`, `rt` et `urt` (latence totale et upstream, en secondes) |
 | `--glob '*access*.log*'` | fichiers retenus dans un dossier |
 | `--factor 3` | seuil de pic en × médiane |
 | `--cli` · `--json` · `--export F` · `--no-open` · `--port N` | sorties |
+| `--check` | contrôle de lecture : format, lignes lues et ignorées, motifs des rejets, mémoire, durée ; **aucun contenu des logs** |
 | `--export-mask-ip` | export : IP tronquées en /24 (IPv4) et /48 (IPv6) |
 | `--no-facets` | sans moteur de filtres SQLite : UI sur le rapport seul (vhost et classes de codes) |
 | `--warn-mb 200` | pre-flight : avertit et demande `o/N` au-delà de 200 Mo sur disque ou 1,5 Go décompressés estimés |
@@ -81,15 +83,35 @@ quels (`BatchMode=yes` : clé ou agent requis).
 | `combined` / `common` | `203.0.113.5 - - [19/Dec/2026:14:02:11 +0100] "GET / HTTP/1.1" 200 …` |
 | `vhost_combined` | `blog.example.com:443 203.0.113.5 - - [...]` (Apache `%v:%p`, Nginx `$host`) |
 | `json` | Nginx `escape=json`, Traefik (`ClientHost`, `DownstreamStatus`…), Caddy (`request.remote_ip`…) |
+| `vhost_node` | `node1 www.example.com - 203.0.113.10 - "example.com"- [22/Dec/2026:08:18:06 +0100] "GET / HTTP/1.1" StatusCode:200 7356 "serve_time: 609477" "-" "UA"` |
+
+**Détection**, fichier par fichier : chaque format est essayé sur 200 lignes non vides, celui qui en reconnaît le plus est
+gardé. Si rien n'est reconnu, les 200 suivantes sont essayées, jusqu'à la fin du fichier. Une ligne illisible est comptée,
+jamais bloquante ; le format et le nombre de lignes ignorées sont en haut de la page, les motifs au survol.
+
+**`vhost_node`** : le nœud vient de la ligne (4 fichiers d'un dossier = 4 nœuds, filtrables), le site est le vhost, le host
+demandé n'est pas conservé, `serve_time` passe de microsecondes en millisecondes. Un code `-` est gardé en « sans code »,
+hors erreurs.
+
+**Format inconnu** : quand aucun format ne convient, logpeek repère la date entre crochets, la requête entre guillemets et
+le code qui la suit ; il affiche « détection approximative ». Sans ces trois champs, la ligne est ignorée. Ce qui est
+incertain reste vide : une IP n'est lue que si la ligne n'en porte qu'une, et ni l'User-Agent, ni le site, ni aucune durée
+ne sont devinés. Pas de règle fail2ban dans ce mode.
+
+**Rien de reconnu** : les formats essayés et la première ligne refusée s'affichent, à l'écran et avec `--cli` seulement ;
+jamais dans `--export`, `--json` ni `--check`.
+
+**Ajouter un format** : un fichier dans `logpeek/formats/` (nom, parseur, colonnes), une entrée dans `KNOWN`, ses tests.
 
 Sans vhost dans la ligne, il est déduit du nom de fichier (`boutique.example.com.access.log`).
 
-**Latence, si elle est loggée.** Rien à configurer : logpeek la reconnaît après l'User-Agent d'un `combined` étendu
+**Latence, si elle est loggée** (toujours pour `vhost_node`). Rien à configurer : logpeek la reconnaît après l'User-Agent d'un `combined` étendu
 (`rt=$request_time urt="$upstream_response_time"`, ou les deux valeurs nues), dans le JSON Nginx (`request_time`,
 `upstream_response_time`), Caddy (`duration`) et Traefik (`Duration`, `OriginDuration`, ou `12ms` en fin de ligne CLF).
-Un 5e chiffre affiche alors le p95 et celui du backend (p50 et p99 au survol), recalculés à chaque filtre ; un p95 ≥ 1 s et ×3 devient un
+Un bloc « Les plus lents » classe alors les sites et les pages (comptées par site) par p95, avec médiane et nombre de
+requêtes, à partir de 20 requêtes. Un 5e chiffre affiche le p95 et celui du backend (p50 et p99 au survol), recalculés à chaque filtre ; un p95 ≥ 1 s et ×3 devient un
 verdict (« backend » ou « clients lents / réseau »). Sans ces champs : ni chiffre, ni colonne, ni 0. Les percentiles
-viennent d'un histogramme (±12 %). `%D` d'Apache est un entier sans unité : passer par `--format` après conversion.
+viennent d'un histogramme : approchés à ±12 %. `%D` d'Apache est un entier sans unité : passer par `--format` après conversion.
 
 ```nginx
 log_format timed '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
@@ -114,7 +136,7 @@ Bloquer meta-externalagent  Nginx, réponse 444        Commande zgrep Ctrl ⇧ L
 ```
 
 Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison impossible n'affiche rien (jamais `—`). Le
-format des logs, le fuseau et le seuil de pic sont au survol du contexte. Une seule action principale (orange).
+fuseau et le seuil de pic sont au survol du contexte ; le format et les lignes ignorées sont écrits à côté. Une seule action principale (orange).
 
 - **Verdict** : une phrase, puis les chiffres qui la justifient, contre une baseline explicite (même durée juste avant la
   sélection, hors pics ; à défaut la médiane de la fenêtre). « Met X en erreur » exige au moins 1 % de 5xx dans la vue. Le
@@ -137,6 +159,8 @@ format des logs, le fuseau et le seuil de pic sont au survol du contexte. Une se
   d'abord), 5 lignes puis « N autres » ; le fond montre la part. Colonne `avant` : ×N, `absent`, ou `≈ absent` (×1000 et
   plus), en orange dès ×10 ; si toutes les lignes affichées étaient absentes, le titre le dit une fois. Clic sur la ligne
   = inclure ; `−` (au survol ou au focus) ou `Alt+clic` = exclure. `/produit/12` et `/produit/98` comptent pour une page.
+- **Nœuds** et **Les plus lents** apparaissent en dessous si les logs portent au moins deux nœuds, ou des durées. Un clic
+  sur une page lente filtre son site et son adresse.
 - **Qui possède cette IP ?** « whois » au survol d'une ligne IP (ou `w`) déplie sous la ligne l'organisation, le pays, la
   plage et l'ASN s'il est publié, sans toucher aux filtres. Voir [Whois](#whois-à-la-demande).
 - **Action** : la mitigation suit le filtre actif ; un clic sur son nom ouvre les onglets, la commande de test et le
@@ -357,6 +381,7 @@ complet dans un vrai Chromium (ignoré s'il est absent ; `LOGPEEK_CHROME` choisi
 écrit les captures), le cycle de vie de la base (`~/.cache`, `SIGTERM`, `kill -9`), le verrou `set_authorizer`, la
 taxonomie (60 UA), les sondes, le brute-force et la latence (y compris leur absence totale quand il n'y a rien à
 montrer), le post-mortem copié depuis des logs hostiles, les mitigations (UA hostiles, moteurs de recherche jamais bloqués) et l'UI (zéro vert, zéro Vim).
-`python3 tests/fixtures/bench_facets.py [lignes]` mesure le moteur de filtres. La fixture simule 3 nœuds, 8 vhosts et trois
+`python3 tests/fixtures/bench_facets.py [lignes]` mesure le moteur de filtres ; `python3 tests/fixtures/gen_vhost_node.py
+DOSSIER 90 4` écrit 4 fichiers `vhost_node` fictifs de 90 Mo, à lire avec `logpeek DOSSIER --check`. La fixture `gen_demo.py` simule 3 nœuds, 8 vhosts et trois
 incidents (scan, crawler, brute-force `wp-login` + panne d'amont en 502/504), avec uniquement des adresses et
 domaines réservés à la documentation.

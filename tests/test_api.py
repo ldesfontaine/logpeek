@@ -185,7 +185,7 @@ class NotReadyTests(unittest.TestCase):
 
 def helpers_report():
     from logpeek.analyzer import analyze
-    from logpeek.parser import parse_vhost_combined
+    from logpeek.formats import parse_vhost_combined
     records = [parse_vhost_combined(line, "web1")[0] for line in helpers.spike_lines(vhost=True)]
     return analyze(records, sources=helpers.SOURCES, window={"last": None}, fmt="vhost_combined", tz=3600)
 

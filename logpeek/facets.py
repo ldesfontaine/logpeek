@@ -12,9 +12,10 @@ Cycle de vie :
 
 Schéma : faits ``f`` au grain minute, dictionnaire ``dim`` (id = hash 63 bits), rollups sans IP ni URI ``r`` (grain
 = barre d'affichage) et ``rh`` (heure), ``rip`` / ``ruri`` à l'heure, ``ripw`` (IP sur la fenêtre entière), ``tl``
-(timeline totale = silhouette fantôme), et ``rl`` (barre × histogramme de latence) seulement si les logs portent des
-durées. ``dim.sens`` : genre de sonde du chemin (``probes.KINDS``). Index composites ``(facette, temps)``. Un rollup de plus d'un tiers de ``f``
-(cardinalité de botnet) est abandonné : la requête retombe sur ``f``.
+(timeline totale = silhouette fantôme). ``nd`` : nœud. ``dim.sens`` : genre de sonde du chemin (``probes.KINDS``). Si
+les logs portent des durées : ``rl`` (barre × histogramme de latence), ``rlw`` (le même sur la fenêtre entière) et
+l'index couvrant ``f_slow`` du classement des plus lents. Index composites ``(facette, temps)``. Un rollup de plus d'un
+tiers de ``f`` (cardinalité de botnet) est abandonné : la requête retombe sur ``f``.
 
 Sécurité des requêtes : valeurs toujours en paramètres ``?`` ; noms de colonnes et de tables issus de
 dictionnaires codés en dur ; connexion de lecture séparée en ``mode=ro`` + ``query_only`` + ``set_authorizer``
@@ -43,9 +44,9 @@ from urllib.parse import parse_qsl, quote
 
 from . import analyzer, latency, probes
 from .classify import BOT_CLASSES, CLASS_INDEX, CLASSES, NON_HUMAN, UNVERIFIED, taxonomy
-from .parser import IP, METHOD, PATH, RT, STATUS, TS, UA, UT, VHOST, parse_iso_time
+from .parser import IP, METHOD, NO_STATUS, NO_VALUE, NODE, PATH, RT, STATUS, TS, UA, UT, VHOST, parse_iso_time
 
-K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG = 1, 2, 3, 4, 5, 6
+K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG, K_ND = 1, 2, 3, 4, 5, 6, 7
 _SECOND = itemgetter(1)
 METHODS = ("autre", "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE", "PROPFIND")
 METHOD_INDEX = {m: i for i, m in enumerate(METHODS)}
@@ -58,6 +59,7 @@ PAGE_SIZE = 8192
 HEAP_LIMIT = 256 * 1024 * 1024
 SOFT_HEAP = 48 * 1024 * 1024  # SQLite libère son cache au-delà : RAM plate pendant la construction
 BUDGET_S = 1.5
+WARM_BUDGET_S = 10  # vues d'accueil, calculées une fois à la fin de la construction puis servies depuis le cache
 MAX_IN = 20
 MAX_QS = 4096
 MAX_Q = 128
@@ -68,14 +70,16 @@ ALLOWED_FUNCTIONS = frozenset(("sum", "count", "min", "max", "char", "like"))
 # dimension de filtre → (colonne, type de dim) ; seuls ces noms peuvent atteindre le SQL
 DIMS = {"vhost": ("vh", K_VH), "cls": ("cls", None), "fam": ("fam", K_FAM), "agent": ("ag", K_AG),
         "ua": ("ua", K_UA), "ip": ("ip", K_IP), "uri": ("uri", K_URI), "status": ("st", None),
-        "method": ("me", None), "probe": ("uri", None)}
-FACETS = ("vhost", "bot", "status", "uri", "ip")
+        "method": ("me", None), "probe": ("uri", None), "node": ("nd", K_ND)}
+FACETS = ("vhost", "bot", "status", "uri", "ip", "node")
 FACET_OWN = {"vhost": {"vhost"}, "bot": {"cls", "fam", "agent", "ua"}, "status": {"status"}, "uri": {"uri"},
-             "ip": {"ip"}}
-R_COLS = {"vh", "cls", "fam", "ag", "st"}  # colonnes du rollup r (grain = barre d'affichage)
+             "ip": {"ip"}, "node": {"node"}}
+R_COLS = {"vh", "cls", "fam", "ag", "st", "nd"}  # colonnes du rollup r (grain = barre d'affichage)
 L_COLS = {"rb", "ub"}  # classes de latence (requête, upstream) : colonnes de f, et du rollup rl avec R_COLS
-W_COLS = {"ip", "vh", "cls", "fam"}  # colonnes de ripw (IP × fenêtre entière)
-H_COLS = {"rip": {"ip"}, "ruri": {"vh", "cls", "fam", "ag", "st", "uri", "me"}}  # rollups horaires
+W_COLS = {"ip", "vh", "cls", "fam", "nd"}  # colonnes de ripw (IP × fenêtre entière)
+H_COLS = {"rip": {"ip"}, "ruri": {"vh", "cls", "fam", "ag", "st", "uri", "me", "nd"}}  # rollups horaires
+S_COLS = {"uri", "vh", "nd", "cls", "st"}  # filtres lisibles dans l'index couvrant f_slow (classement des plus lents)
+NO_CODE = "-"  # valeur du filtre ``status`` pour une ligne sans code HTTP
 SINGLE = ("from", "to", "q", "facets", "top", "net", "split")
 
 
@@ -250,7 +254,7 @@ def _ip_value(value: str):
         raise QueryError(400, "IP ou CIDR invalide") from None
 
 
-_STATUS = re.compile(r"^(?:\d{3}|[1-5]xx)$")
+_STATUS = re.compile(r"^(?:\d{3}|[1-5]xx|-)$")
 
 
 def parse_query(qs: str, *, families: set | None = None) -> dict:
@@ -313,7 +317,7 @@ def parse_query(qs: str, *, families: set | None = None) -> dict:
             values = [value]
         elif dim == "status":
             if not _STATUS.match(value):
-                raise QueryError(400, "code : 3 chiffres ou 1xx…5xx")
+                raise QueryError(400, "code : 3 chiffres, 1xx…5xx ou - (sans code)")
             values = [value]
         elif dim == "method":
             if value not in METHOD_INDEX:
@@ -324,7 +328,8 @@ def parse_query(qs: str, *, families: set | None = None) -> dict:
                 raise QueryError(400, "sonde : *, secret, exploit ou auth")
             values = [value]
         elif dim == "ip":
-            _ip_value(value)
+            if value != NO_VALUE:
+                _ip_value(value)
             values = [value]
         else:
             values = [value]
@@ -350,6 +355,8 @@ def canonical(query: dict) -> str:
 # --------------------------------------------------------------------------- SQL : conditions
 
 def _ip_cond(value: str) -> tuple[str, list]:
+    if value == NO_VALUE:
+        return "ip = ?", [hid(K_IP, NO_VALUE)]
     obj = _ip_value(value)
     if isinstance(obj, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
         if obj.num_addresses == 1:
@@ -384,7 +391,7 @@ def _dim_cond(dim: str, values: list) -> tuple[str, list]:
                 params += [int(v[0]) * 100, int(v[0]) * 100 + 99]
             else:
                 parts.append("st = ?")
-                params.append(int(v))
+                params.append(NO_STATUS if v == NO_CODE else int(v))
         return "(" + " OR ".join(parts) + ")", params
     if dim == "ip":
         parts, params = [], []
@@ -468,7 +475,7 @@ def resolve_q(conn_q, text: str) -> dict | None:
     return out
 
 
-_COLUMNS = frozenset(("vh", "ua", "cls", "fam", "ag", "ip", "st", "uri", "me", "rb", "ub"))
+_COLUMNS = frozenset(("vh", "ua", "cls", "fam", "ag", "ip", "st", "uri", "me", "nd", "rb", "ub"))
 
 
 def _cols(exprs) -> set:
@@ -517,6 +524,7 @@ class FacetStore:
         self.view: dict | None = None
         self.peaks_flag: set = set()
         self.families: set = set()
+        self.nodes = 1  # nœuds distincts : la facette n'existe qu'à partir de deux
         self._queue: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
         self._lock = threading.RLock()
         self._build_lock = threading.RLock()  # réentrant : un signal peut fermer depuis le thread qui construit
@@ -542,7 +550,7 @@ class FacetStore:
             conn.execute(f"PRAGMA {pragma}")
         conn.executescript("""
             CREATE TABLE f(m INTEGER, vh INTEGER, ua INTEGER, cls INTEGER, fam INTEGER, ag INTEGER, ip INTEGER,
-                           st INTEGER, uri INTEGER, me INTEGER, rb INTEGER, ub INTEGER, n INTEGER);
+                           st INTEGER, uri INTEGER, me INTEGER, nd INTEGER, rb INTEGER, ub INTEGER, n INTEGER);
             CREATE TABLE dim(id INTEGER, kind INTEGER, val TEXT, ip4 INTEGER, ip6hi INTEGER, sens INTEGER);
             CREATE TABLE uvar(uri INTEGER, h INTEGER);
             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
@@ -558,7 +566,7 @@ class FacetStore:
         agg: dict = {}
         dims: list = []
         uvars: set = set()
-        ids: dict = {k: {} for k in (K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG)}  # valeur → id (objets int partagés)
+        ids: dict = {k: {} for k in (K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG, K_ND)}  # valeur → id (objets int partagés)
         minutes: dict = {}
         size = [0]
         uas: dict = {}
@@ -599,8 +607,8 @@ class FacetStore:
             try:
                 self._w.execute("BEGIN")
                 self._w.executemany("INSERT INTO dim VALUES (?,?,?,?,?,?)", dims)
-                self._w.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                    [(*k, n) if len(k) == 12 else (*k, None, None, n) for k, n in agg.items()])
+                self._w.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                    [(*k, n) if len(k) == 13 else (*k, None, None, n) for k, n in agg.items()])
                 if uvars:
                     self._w.executemany("INSERT INTO uvar VALUES (?,?)", list(uvars))
                 self._w.execute("COMMIT")
@@ -649,6 +657,9 @@ class FacetStore:
                 vh_id = ids[K_VH].get(r[VHOST])
                 if vh_id is None:
                     vh_id = dim(K_VH, r[VHOST])
+                nd_id = ids[K_ND].get(r[NODE])
+                if nd_id is None:
+                    nd_id = dim(K_ND, r[NODE])
                 if len(r) > 8 and r[8]:
                     uvars.add((uri_id, r[8]))
                 minute = ts // 60
@@ -656,7 +667,7 @@ class FacetStore:
                 if len(minutes) > 4096:
                     minutes.clear()
                 key = (minute, vh_id, info[0], info[1], info[2], info[3], ip_id, r[STATUS], uri_id,
-                       METHOD_INDEX.get(r[METHOD], 0))
+                       METHOD_INDEX.get(r[METHOD], 0), nd_id)
                 if len(r) > RT:
                     self.timed = True
                     key = (*key, latency.bin_of(r[RT]), latency.bin_of(r[UT]))
@@ -713,7 +724,7 @@ class FacetStore:
                 self.status = "ready"
             for qs in self.warm:  # vue d'accueil (pire pic) et fenêtre entière : déjà en cache au 1er affichage
                 try:
-                    self.query(parse_query(qs))
+                    self.query(parse_query(qs), budget=WARM_BUDGET_S)
                 except (QueryError, sqlite3.Error):
                     pass
         except Exception as exc:  # noqa: BLE001 (le serveur reste sur le repli Aggregator)
@@ -768,8 +779,10 @@ class FacetStore:
             CREATE INDEX uv_uri ON uv(uri);
         """)
         self._step("faits", 9)
-        for col in ("m", "vh", "cls", "fam", "ag", "ip", "uri", "st"):
+        for col in ("m", "vh", "cls", "fam", "ag", "ip", "uri", "st", "nd"):
             w.execute(f"CREATE INDEX f_{col} ON f({col}, m)" if col != "m" else "CREATE INDEX f_m ON f(m)")
+        if self.timed:  # couvrant et trié par page : le classement se lit en flux, sans tri ni table temporaire
+            w.execute("CREATE INDEX f_slow ON f(uri, vh, rb, m, nd, cls, st, n) WHERE rb IS NOT NULL")
         self._step("rollups", 9)
         frows = max(1, w.execute("SELECT COUNT(*) FROM f").fetchone()[0])
         v = self.view or {"t0": 0, "step": 60, "n": 0}
@@ -777,18 +790,21 @@ class FacetStore:
         m_lo, m_hi = t0 // 60, (t0 + v["n"] * step) // 60 - 1
         specs = {
             # r : grain = barre d'affichage (toute plage de l'UI est alignée sur les barres)
-            "r": (f"(m * 60 - {t0}) / {step} AS b, vh, cls, fam, ag, st", "b, vh, cls, fam, ag, st",
-                  f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("b", "vh", "fam", "cls", "ag"), "b"),
-            "rh": ("m / 60 AS h, vh, cls, fam, ag, st", "h, vh, cls, fam, ag, st", f"WHERE m BETWEEN {m_lo} AND {m_hi}",
-                   ("h", "vh", "fam", "cls", "ag"), "h"),
+            "r": (f"(m * 60 - {t0}) / {step} AS b, vh, cls, fam, ag, st, nd", "b, vh, cls, fam, ag, st, nd",
+                  f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("b", "vh", "fam", "cls", "ag", "nd"), "b"),
+            "rh": ("m / 60 AS h, vh, cls, fam, ag, st, nd", "h, vh, cls, fam, ag, st, nd", f"WHERE m BETWEEN {m_lo} AND {m_hi}",
+                   ("h", "vh", "fam", "cls", "ag", "nd"), "h"),
             "rip": ("m / 60 AS h, ip", "h, ip", "", ("h", "ip"), "h"),
             # ripw : IP sur la fenêtre entière (sans le temps) — vues larges sans plage sélectionnée
-            "ripw": ("vh, cls, fam, ip", "vh, cls, fam, ip", f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("ip",), None),
-            "ruri": ("m / 60 AS h, vh, cls, fam, ag, st, uri, me", "h, vh, cls, fam, ag, st, uri, me", "",
+            "ripw": ("vh, cls, fam, nd, ip", "vh, cls, fam, nd, ip", f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("ip",), None),
+            "ruri": ("m / 60 AS h, vh, cls, fam, ag, st, uri, me, nd", "h, vh, cls, fam, ag, st, uri, me, nd", "",
                      ("h", "vh", "fam", "uri"), "h"),
         }
         if self.timed:
-            specs["rl"] = (f"(m * 60 - {t0}) / {step} AS b, vh, cls, fam, ag, st, rb, ub", "b, vh, cls, fam, ag, st, rb, ub",
+            # rlw : durées de la fenêtre entière (sans le temps), comme ripw pour les IP
+            specs["rlw"] = ("vh, cls, fam, ag, st, nd, rb, ub", "vh, cls, fam, ag, st, nd, rb, ub",
+                            f"WHERE rb IS NOT NULL AND m BETWEEN {m_lo} AND {m_hi}", ("vh",), None)
+            specs["rl"] = (f"(m * 60 - {t0}) / {step} AS b, vh, cls, fam, ag, st, nd, rb, ub", "b, vh, cls, fam, ag, st, nd, rb, ub",
                            f"WHERE rb IS NOT NULL AND m BETWEEN {m_lo} AND {m_hi}", ("b", "vh"), "b")
         for name, (select, group, where, idx, time_col) in specs.items():
             w.execute(f"CREATE TABLE {name} AS SELECT {select}, SUM(n) AS n FROM f {where} GROUP BY {group}")
@@ -805,6 +821,7 @@ class FacetStore:
         w.execute("CREATE INDEX tl_m ON tl(m)")
         fams = [row[0] for row in w.execute("SELECT val FROM dim WHERE kind=?", (K_FAM,))]
         self.families = set(fams)
+        self.nodes = w.execute("SELECT COUNT(*) FROM dim WHERE kind=?", (K_ND,)).fetchone()[0]
         w.execute("ANALYZE")
         self._step("prêt", 9)
         w.close()
@@ -882,7 +899,7 @@ class FacetStore:
         return out
 
     def values(self, facet: str, prefix: str, limit: int = 20) -> list[str]:
-        kinds = {"vhost": K_VH, "ua": K_UA, "uri": K_URI, "ip": K_IP, "fam": K_FAM, "agent": K_AG}
+        kinds = {"vhost": K_VH, "ua": K_UA, "uri": K_URI, "ip": K_IP, "fam": K_FAM, "agent": K_AG, "node": K_ND}
         if facet not in kinds:
             raise QueryError(400, "facette inconnue")
         _printable(prefix)
@@ -899,7 +916,8 @@ class FacetStore:
                 self._deadline = 0.0
         return [r[0] for r in rows]
 
-    def query(self, query: dict) -> dict:
+    def query(self, query: dict, *, budget: float | None = None) -> dict:
+        budget = budget or BUDGET_S
         if self.status != "ready" or self._read is None:
             raise QueryError(503, "base en construction")
         key = canonical(query)
@@ -911,10 +929,14 @@ class FacetStore:
                 self._cache.move_to_end(key)
                 return {**hit, "cached": True}
             started = time.monotonic()
-            self._deadline = started + BUDGET_S
+            self._deadline = started + budget
             partial = False
             try:
-                out = _Engine(self, query).run()
+                engine = _Engine(self, query)
+                out = engine.run()
+                if self.timed:  # à part : un classement trop long ne prive jamais du reste de la vue
+                    self._deadline = time.monotonic() + budget
+                    out["slow"] = engine.slow()
             except sqlite3.OperationalError as exc:
                 if "interrupt" not in str(exc).lower():
                     raise
@@ -925,7 +947,7 @@ class FacetStore:
             out["partial"] = partial
             out["truncated"] = self.truncated
             out["took_ms"] = round((time.monotonic() - started) * 1000, 1)
-            if not partial:
+            if not partial and not (out.get("slow") or {}).get("partial"):
                 self._cache[key] = out
                 while len(self._cache) > LRU_SIZE:
                     self._cache.popitem(last=False)
@@ -1129,6 +1151,9 @@ class _Engine:
                 sql = (f"SELECT {lead}SUM(n) FROM (SELECT {select} FROM rh WHERE {where_h} "
                        f"UNION ALL SELECT {select} FROM r WHERE {where_e}){tail}")
                 return self.s._q(sql, hp + cparams + ep + cparams)
+        if cols & L_COLS and cols <= R_COLS | L_COLS and "rlw" in self.s.rollups and not timeline \
+                and ranges == [(self.m_lo, self.m_hi)]:
+            return self.s._q(f"SELECT {lead}SUM(n) FROM rlw WHERE {conds or '1'}{tail}", cparams)
         if use_r or use_l:
             tsql, tp = _ranges_sql("b", self._bucket_ranges(ranges))
             table = "r" if use_r else "rl"
@@ -1264,6 +1289,41 @@ class _Engine:
                 ut[ub] = ut.get(ub, 0) + cnt
         return latency.summary(rt, ut)
 
+    def slow(self) -> dict | None:
+        """Sites et pages les plus lents de la vue : ``{vhost: [...], uri: [...]}`` ; ``None`` sans durée classable.
+
+        Une page est comptée par site : ``/`` de deux sites, ce sont deux pages. ``{"partial": True}`` : budget dépassé.
+        """
+        a, b, _ = self._snap()
+        win = [self._minutes(a, b)]
+        parts, params, cols = self.where()
+        tsql, tp = _ranges_sql("m", win)
+        cond = " AND ".join([tsql, "rb IS NOT NULL", *parts])
+        # vue large : tout l'index couvrant, en flux ; vue étroite : SQLite part de l'index du temps ou du filtre
+        table = "f INDEXED BY f_slow" if cols <= S_COLS and 4 * (b - a + 1) >= self.n else "f"
+        top = self.qr["top"]
+        try:
+            pages = latency.slowest((((uri, vh), rb, n) for uri, vh, rb, n in self.s._read.execute(
+                f"SELECT uri, vh, rb, SUM(n) FROM {table} WHERE {cond} GROUP BY uri, vh, rb ORDER BY uri, vh, rb",
+                tp + params)), top)
+            if win == [(self.m_lo, self.m_hi)] and "rlw" in self.s.rollups and cols <= R_COLS:
+                rows = sorted(self._sum_group(["vh", "rb"], (parts, params, cols), win))
+            else:
+                rows = self.s._read.execute(f"SELECT vh, rb, SUM(n) FROM {table} WHERE {cond} GROUP BY vh, rb "
+                                            "ORDER BY vh, rb", tp + params)
+            sites = latency.slowest(rows, top)
+        except sqlite3.OperationalError as exc:
+            if "interrupt" not in str(exc).lower():
+                raise
+            return {"partial": True, "vhost": [], "uri": []}
+        lab = self.s.labels([k for k, *_ in sites] + [x for k, *_ in pages for x in k])
+        site_rows = [{"v": lab.get(k, "?"), "n": n, "p50": p50, "p95": p95} for k, n, p50, p95 in sites]
+        page_rows = [{"v": lab.get(uri, "?"), "vhost": lab.get(vh, "?"), "n": n, "p50": p50, "p95": p95}
+                     for (uri, vh), n, p50, p95 in pages]
+        if [r["v"] for r in site_rows] == [NO_VALUE]:  # logs sans site : rien à classer
+            site_rows = []
+        return {"vhost": site_rows, "uri": page_rows, "min": latency.MIN_RANKED} if site_rows or page_rows else None
+
     def _pass(self, col: str, where, ranges) -> dict:
         """Une seule passe en flux groupée par IP (ou URI) : nombre distinct, réseaux /24|/64 distincts (plafonnés),
         top-N (tas borné), grain réseau. Le curseur est itéré : la RAM ne dépend pas du nombre d'IP."""
@@ -1281,9 +1341,10 @@ class _Engine:
         grain = self.qr["net"]
         s4, s6 = (8, 0) if grain == "24" else (16, 16)
         agg: dict = {}
+        unread = hid(K_IP, NO_VALUE)  # IP non lue : une ligne du tableau, pas une adresse de plus
         for k, n, ip4, ip6 in self.s._read.execute(
                 f"SELECT x.k, x.n, d.ip4, d.ip6hi FROM ({inner}) x LEFT JOIN dim d ON d.id = x.k", params):
-            count += 1
+            count += k != unread
             _keep(heap, top, n, k)
             if not capped and (ip4 is not None or ip6 is not None):
                 nets.add((ip4 >> 8, 0) if ip4 is not None else (ip6, 1))
@@ -1314,7 +1375,8 @@ class _Engine:
                     f"SELECT {col}, n FROM f WHERE {we}) GROUP BY {col}", hp + params + ep + params)
         tsql, tp = _ranges_sql("m", ranges)
         wsql = " AND ".join([tsql] + ([conds] if conds else []))
-        return f"SELECT {col} AS k, SUM(n) AS n FROM f WHERE {wsql} GROUP BY {col}", tp + params
+        # « + » : sans lui, SQLite parcourt tout l'index de la colonne groupée au lieu de partir du filtre (100 × plus lent)
+        return f"SELECT {col} AS k, SUM(n) AS n FROM f WHERE {wsql} GROUP BY +{col}", tp + params
 
     def _facet(self, name: str, win, base, top: int) -> dict:
         q = self.qr
@@ -1351,7 +1413,14 @@ class _Engine:
             rows = self._sum_group(["st"], where, win, order_limit=max(top, 20))
             basec = self._base_counts(["st"], where, base, "st", [r[0] for r in rows])
             for st, cnt in rows:
-                rows_out.append({"v": str(st), "n": cnt, "b": basec.get((st,))})
+                rows_out.append({"v": NO_CODE if st == NO_STATUS else str(st), "n": cnt, "b": basec.get((st,))})
+        elif name == "node" and self.s.nodes > 1:
+            rows = self._sum_group(["nd"], where, win, order_limit=top)
+            ids = [r[0] for r in rows]
+            basec = self._base_counts(["nd"], where, base, "nd", ids)
+            lab = self.s.labels(ids)
+            for nd, cnt in rows:
+                rows_out.append({"v": lab.get(nd, "?"), "n": cnt, "b": basec.get((nd,))})
         elif name == "uri":
             pas = self.passes.get("uri") or self._pass("uri", where, win)
             rows = pas["top"][:top]
@@ -1418,7 +1487,8 @@ class _Engine:
         self.probed = set(hits)
         if hits:
             cond, params = _probe_cond(["*"])
-            ips = self._sum_group(["ip"], where, win, extra=(cond, params), order_limit=PROBE_IPS)
+            ips = [r for r in self._sum_group(["ip"], where, win, extra=(cond, params), order_limit=PROBE_IPS)
+                   if r[0] != hid(K_IP, NO_VALUE)]
             total = self._sum_group([], where, win, extra=(cond, params))[0][0] or 0
             seen = {"n": total, "ok": sum(h["ok"] for h in hits.values()), "kinds": kinds,
                     "ips": len(ips), "ips_capped": len(ips) >= PROBE_IPS}
@@ -1433,7 +1503,7 @@ class _Engine:
         cond = (f"me = {METHOD_INDEX['POST']} AND ({_uris_of([probes.AUTH])} OR ({_uris_of([probes.LOGIN])} "
                 "AND st >= 400))")
         rows = self.s._q(f"SELECT ip, uri, SUM(n), COUNT(DISTINCT m) FROM f WHERE {' AND '.join([tsql, cond, *parts])} "
-                         "GROUP BY ip, uri ORDER BY 3 DESC LIMIT 1", tp + params)
+                         "AND ip != ? GROUP BY ip, uri ORDER BY 3 DESC LIMIT 1", [*tp, *params, hid(K_IP, NO_VALUE)])
         if not rows or rows[0][2] < BF_MIN:
             return None
         ip, uri, n, minutes = rows[0]
