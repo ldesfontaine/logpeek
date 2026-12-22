@@ -24,6 +24,11 @@ def read(line):
     return parsed and parsed[0]
 
 
+# utilisateur authentifié, collé au host : les trois formes, avec ou sans espace, puis des noms choisis pour piéger la lecture
+USERS = ("- ", "-", '"" ', '""', "alice ", "alice", "jean dupont ", "jean  dupont", r'al\"ice ', r"al\\ice ", "al[ice ", "[] ",
+         "203.0.113.77 ", r'x [01/Jan/2020:00:00:00 +0000] \"GET /faux HTTP/1.1\" StatusCode:500 ', "é\u00a0ü ")
+
+
 class VhostNodeTests(unittest.TestCase):
     def test_every_field_of_the_example(self):
         rec, tz = parse_vhost_node(EXAMPLE, "dossier")
@@ -46,6 +51,21 @@ class VhostNodeTests(unittest.TestCase):
     def test_dash_after_host(self):
         for glue in ('"- [', '" - [', '" [', '"-['):
             self.assertIsNotNone(read(EXAMPLE.replace('"- [', glue)), glue)
+
+    def test_authenticated_user_in_every_form_is_read_then_forgotten(self):
+        want = read(gen.line())
+        for user in USERS:
+            self.assertEqual(read(gen.line(user=user)), want, user)  # même enregistrement : rien du nom n'y reste
+        self.assertEqual(detect([gen.line(user=u) for u in USERS]), "vhost_node")
+
+    def test_user_field_never_hides_a_broken_line(self):
+        for user in ('"', '"alice', 'alice" ', '"""" '):  # guillemet nu : ligne ambiguë, refusée
+            self.assertIsNone(read(gen.line(user=user)), user)
+        for user in USERS:
+            whole = gen.line(user=user)
+            self.assertIsNone(read(whole.replace(gen.stamp(gen.T0), "")), user)  # sans date
+            self.assertIsNone(read(whole[:-1]), user)  # coupée
+            self.assertIsNone(read(whole.replace("StatusCode:200", "StatusCode:")), user)
 
     def test_missing_values(self):
         rec = read(gen.line(status="-", size="-", referer="-", ua="-"))
@@ -156,6 +176,8 @@ class ReasonTests(unittest.TestCase):
         head = 'n s - 192.0.2.1 - "h"- [21/Dec/2026:08:00:00 +0100] '
         hostile = ['"' + '\\"' * (n // 2), '\\"' * (n // 2), '"' * n, "\\" * n, "[" * n, "[a" * (n // 2), "a " * (n // 2), " " * n,
                    head + '"' + "\\" * n, head + '"GET ' + '\\"' * (n // 2), "status" * (n // 6), "1.1.1.1 " * (n // 8), "::" * (n // 2),
+                   'n s - 192.0.2.1 - "h"' + "[" * n, 'n s - 192.0.2.1 - "h"' + "[a] " * (n // 4), 'n s - 192.0.2.1 - "h"' + "a " * (n // 2),
+                   'n s - 192.0.2.1 - "h"' + '\\"[' * (n // 3), 'n s - 192.0.2.1 - "h"' + '""' * (n // 2),
                    '"GET /' + "a" * n, "200 " * (n // 4), head + '"GET / HTTP/1.1" StatusCode:' + "2" * n]
         for line in hostile:
             for fmt in (*formats.KNOWN, formats.FALLBACK, None):

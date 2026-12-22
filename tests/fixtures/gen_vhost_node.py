@@ -25,8 +25,9 @@ def stamp(ts: int) -> str:
 
 
 def line(node="node1", site="www.example.com", ip="203.0.113.10", ts=T0, request="GET / HTTP/1.1", status="200", size="512",
-         micros="609477", referer="-", ua=AGENTS[0], host=None) -> str:
-    return (f'{node} {site} - {ip} - "{host or site}"- [{stamp(ts)}] "{request}" StatusCode:{status} {size} '
+         micros="609477", referer="-", ua=AGENTS[0], host=None, user="- ") -> str:
+    """``user`` : ce qui suit le host, espace comprise (``- ``, ``"" ``, ``alice ``…)."""
+    return (f'{node} {site} - {ip} - "{host or site}"{user}[{stamp(ts)}] "{request}" StatusCode:{status} {size} '
             f'"serve_time: {micros}" "{referer}" "{ua}"')
 
 

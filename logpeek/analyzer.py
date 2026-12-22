@@ -86,19 +86,20 @@ def command_templates(fmt: str, logs: str) -> dict:
         code = f'"{cols.status_prefix}"c' if cols.status_prefix else "c"
         where = f"${cols.vhost}" if cols.vhost else p
         z = f"zcat -f {logs}"
+        fixed = f"{z} | {formats.get(fmt).normalize}" if formats.get(fmt).normalize else z  # colonnes jamais décalées
         top = "sort | uniq -c | sort -rn | head"
         tpl = {
             "ip_count": ("Compter ses requêtes", f"{z} | awk -v ip={{v}} '{i}==ip' | wc -l"),
-            "ip_urls": ("Voir les URLs visées", f"{z} | awk -v ip={{v}} '{i}==ip {{print {m}, {p}}}' | {top}"),
-            "req_who": ("Voir qui appelle cette URL", f"{z} | awk -v u={{v}} 'index({p}, u)==1 {{print {i}}}' | {top}"),
+            "ip_urls": ("Voir les URLs visées", f"{fixed} | awk -v ip={{v}} '{i}==ip {{print {m}, {p}}}' | {top}"),
+            "req_who": ("Voir qui appelle cette URL", f"{fixed} | awk -v u={{v}} 'index({p}, u)==1 {{print {i}}}' | {top}"),
             "status_where": ("Voir où tombe ce code",
-                             f"{z} | awk -v c={{v}} '{c}=={code} {{print {where}}}' | {top}"),
+                             f"{fixed} | awk -v c={{v}} '{c}=={code} {{print {where}}}' | {top}"),
             "ua_who": ("Voir les IPs derrière cet UA", f"{z} | grep -F -- {{v}} | awk '{{print {i}}}' | {top}"),
             "minute": ("Compter les requêtes de la minute", f"zgrep -c -F -- {{v}} {logs}"),
         }
         if cols.vhost:
             tpl["vhost_codes"] = ("Codes HTTP de ce vhost",
-                                  f"{z} | awk -v h={{v}} '{{split(${cols.vhost}, a, \":\")}} a[1]==h {{print {c}}}' | {top}")
+                                  f"{fixed} | awk -v h={{v}} '{{split(${cols.vhost}, a, \":\")}} a[1]==h {{print {c}}}' | {top}")
     else:
         tpl = {
             "ip_count": ("Compter ses requêtes", f"zgrep -c -F -- {{v}} {logs}"),

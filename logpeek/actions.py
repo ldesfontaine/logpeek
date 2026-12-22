@@ -95,6 +95,9 @@ def verify_command(query: dict, logs: str, fmt: str, tail: str = "wc -l") -> str
             needles.append(str(net.network_address) + " ")
     cmd = _zgrep(needles, logs, tail="")
     cmd = cmd.rstrip(" |")
+    normalize = formats.get(fmt).normalize
+    if normalize and (inc.get("status") or tail != "wc -l"):  # avant awk, et avant de montrer une ligne
+        cmd += " | " + normalize
     for v in inc.get("status", [])[:1]:
         if formats.columns(fmt):
             cmd += " | " + _status_awk(fmt, v)

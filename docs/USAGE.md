@@ -89,9 +89,10 @@ quels (`BatchMode=yes` : clé ou agent requis).
 gardé. Si rien n'est reconnu, les 200 suivantes sont essayées, jusqu'à la fin du fichier. Une ligne illisible est comptée,
 jamais bloquante ; le format et le nombre de lignes ignorées sont en haut de la page, les motifs au survol.
 
-**`vhost_node`** : le nœud vient de la ligne (4 fichiers d'un dossier = 4 nœuds, filtrables), le site est le vhost, le host
-demandé n'est pas conservé, `serve_time` passe de microsecondes en millisecondes. Un code `-` est gardé en « sans code »,
-hors erreurs.
+**`vhost_node`** : le nœud vient de la ligne (4 fichiers d'un dossier = 4 nœuds, filtrables), le site est le vhost,
+`serve_time` passe de microsecondes en millisecondes. Un code `-` est gardé en « sans code », hors erreurs. Le host demandé
+et l'utilisateur authentifié (`-`, `""` ou un nom, collé au host) ne sont ni conservés ni affichés ; les commandes à copier
+les remplacent par `-` avant de compter.
 
 **Format inconnu** : quand aucun format ne convient, logpeek repère la date entre crochets, la requête entre guillemets et
 le code qui la suit ; il affiche « détection approximative ». Sans ces trois champs, la ligne est ignorée. Ce qui est

@@ -6,6 +6,8 @@ import math
 import os
 import random
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,10 +20,12 @@ from logpeek import analyzer, cli, facets, latency
 from logpeek.actions import verify_command
 from logpeek.facets import QueryError, parse_query
 from logpeek.formats import parse_vhost_node
+from logpeek.formats.vhost_node import SED
 from logpeek.parser import NO_VALUE, NODE, PATH, RT, STATUS, VHOST
 from logpeek.render_cli import render as render_cli
 from logpeek.render_cli import render_json
 from logpeek.render_html import render, render_home
+from test_formats import USERS
 
 BIN = os.path.join(helpers.ROOT, "bin", "logpeek")
 HOSTILE = '<img src=x onerror="alert(1)"> 203.0.113.99 /secret-path'
@@ -61,6 +65,18 @@ class CheckTests(unittest.TestCase):
         self.assertIn(f"sans code HTTP {without}", text)
         for leak in ("example.com", "noeud-prive", "203.0.113", "2001:db8", "192.0.2", "Mozilla", "/produit", "secret", "<img"):
             self.assertNotIn(leak, out.stdout)
+
+    def test_user_forms_in_real_proportions(self):
+        """20 000 lignes : 31 utilisateurs vides, 3 nommés, 205 sans IP, 7 qui ne sont pas des requêtes."""
+        good = itertools.islice(gen.lines("node1"), 19_993 - 31 - 3 - 205)
+        lines = [*good, *(gen.line(user='"" ' if i % 2 else '""', ts=gen.T0 + i) for i in range(31)),
+                 *(gen.line(user=u) for u in ("personne-privee ", "personne-privee", r'personne \"privee\" ')),
+                 *(gen.line(ip="-", ts=gen.T0 + i) for i in range(205)), *["redemarrage du service"] * 7]
+        random.Random(5).shuffle(lines)
+        out, text = self.run_check("node1.log", lines)
+        for part in ("format vhost_node", "lignes 20 000", "lues 19 993", "ignorées 7", "7 pas de date entre crochets", "sans IP 205"):
+            self.assertIn(part, text)
+        self.assertNotIn("privee", out.stdout + out.stderr)
 
     def test_nothing_recognised(self):
         out, text = self.run_check("node1.log", [HOSTILE] * 3)
@@ -192,6 +208,53 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(sh(tpl["status_where"].replace("{v}", "502")), ["3", "www.example.com"])
             self.assertEqual(sh(tpl["vhost_codes"].replace("{v}", "www.example.com"))[:2], ["3", "StatusCode:502"])
 
+    def test_user_field_never_shifts_nor_leaks(self):
+        """Une ligne par forme : chaque commande trouve les bonnes colonnes, et le nom ne sort jamais."""
+        lines = [gen.line(ip="203.0.113.9", status="502", request="GET /a HTTP/1.1", user=u, ua="Foo/1.0 BadBot") for u in USERS]
+        name = re.compile(r"alice|jean|dupont|faux|al\\|203\.0\.113\.77|StatusCode:500")
+        with tempfile.TemporaryDirectory() as tmp:
+            path, n = helpers.write(os.path.join(tmp, "node1.log"), lines), str(len(lines))
+
+            def sh(command):
+                out = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True)
+                self.assertEqual(out.stderr, "")
+                self.assertNotRegex(out.stdout, name)
+                return out.stdout.split()
+            tpl = {k: v["cmd"] for k, v in analyzer.command_templates("vhost_node", path).items()}
+            for key, value, want in (("ip_count", "203.0.113.9", [n]), ("ip_urls", "203.0.113.9", [n, '"GET', "/a"]),
+                                     ("req_who", "/a", [n, "203.0.113.9"]), ("status_where", "502", [n, "www.example.com"]),
+                                     ("vhost_codes", "www.example.com", [n, "StatusCode:502"]), ("ua_who", "BadBot", [n, "203.0.113.9"]),
+                                     ("minute", "[21/Dec/2026:00:00", [n])):
+                self.assertEqual(sh(tpl[key].replace("{v}", shlex.quote(value))), want, key)
+            for inc in ({}, {"status": ["502"]}, {"status": ["5xx"], "agent": ["BadBot"]}, {"ip": ["203.0.113.9"], "vhost": ["www.example.com"]}):
+                self.assertEqual(sh(verify_command({"inc": inc}, path, "vhost_node")), [n], inc)
+            self.assertIn("StatusCode:502", sh(verify_command({"inc": {}}, path, "vhost_node", tail="head -n 10")))  # échantillon
+
+            report, store = load(path)  # ni dans le rapport, ni dans la base de filtres
+            self.addCleanup(store.close)
+            values = [v for v, in store.reader.execute("SELECT val FROM dim")]
+            self.assertNotRegex(json.dumps([report, values], ensure_ascii=False), name)
+            self.assertEqual(report["totals"]["requests"], len(lines))
+        self.assertNotIn("sed", analyzer.command_templates("combined", "x")["ip_urls"]["cmd"])  # autres formats inchangés
+
+    def test_sed_filter_is_portable_to_bsd(self):
+        """macOS et BSD : seulement ce que POSIX définit, et le même résultat avec chaque ``sed`` présent."""
+        script = re.fullmatch(r"LC_ALL=C sed -E '(s/.+/.+/)'", SED).group(1)  # -E seul : ni -r, ni -z, ni -i, ni \'
+        pattern = script.split("/")[1]
+        self.assertEqual(script.count("/"), 3)  # aucun drapeau, aucun « / » à échapper
+        brackets = re.findall(r"\[\^?[^\]]+\]", pattern)
+        self.assertEqual(set(brackets), {"[^ ]", '[^"]', r'[^"\\]'})  # antislash doublé : un seul, avant « ] », serait lu autrement en BSD
+        outside = re.sub(r"\[\^?[^\]]+\]", "x", pattern)
+        self.assertEqual(set(re.findall(r"\\.", outside)), {r"\\", r"\["})  # ni \s, \w, \b, \+, \|, \n : propres à GNU
+        self.assertNotRegex(outside, r"\(\||\|\||\|\)|\(\?")  # alternative vide ou groupe (?:…) : refusés en BSD
+        text = "\n".join([gen.line(user=u, host=r'a\"b', request=r'GET /x\"[y] HTTP/1.1') for u in USERS] + ["bruit", ""]) + "\n"
+        want = "\n".join([gen.line(user="- ", host="-", request=r'GET /x\"[y] HTTP/1.1')] * len(USERS) + ["bruit", ""]) + "\n"
+        gnu = subprocess.run(["sed", "--version"], capture_output=True, text=True).returncode == 0
+        for tool in ("sed", *(["sed --posix"] if gnu else []), "gsed", "bsdsed", "busybox sed"):
+            if shutil.which(tool.split()[0]):
+                out = subprocess.run(["sh", "-c", SED.replace(" sed ", f" {tool} ")], input=text.encode(), capture_output=True)
+                self.assertEqual((out.stdout.decode(), out.stderr), (want, b""), tool)
+
     def test_fail2ban_rule_reads_the_client_ip(self):
         from logpeek.actions import _fail2ban, _probe_block
         sample = gen.line(ip="203.0.113.9", request="GET /.env HTTP/1.1", ua="Foo/1.0 BadBot")
@@ -201,6 +264,12 @@ class CommandTests(unittest.TestCase):
             for line in (sample, re.sub(r"\[[^]]*\]", "[]", sample)):  # fail2ban retire la date avant de comparer
                 self.assertEqual(re.search(rule, line).group("host"), "203.0.113.9")
             self.assertIsNone(re.search(rule, gen.line()))
+            for user in USERS:
+                line = gen.line(ip="203.0.113.9", request="GET /.env HTTP/1.1", ua="Foo/1.0 BadBot", user=user)
+                self.assertEqual(re.search(rule, line).group("host"), "203.0.113.9", user)
+                self.assertIsNone(re.search(rule, gen.line(user=user)), user)
+            # un nom d'utilisateur ne peut pas faire bannir quelqu'un
+            self.assertIsNone(re.search(rule, gen.line(user=r'x [01/Jan/2020:00:00:00 +0000] \"GET /.env HTTP/1.1\" ')))
         tabs = [t["name"] for t in _probe_block(["/.env"], None, "/x/node1.log", "secours")["tabs"]]
         self.assertNotIn("fail2ban", tabs)  # format inconnu : aucune règle sûre
 
