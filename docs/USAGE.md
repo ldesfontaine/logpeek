@@ -204,11 +204,16 @@ si rien ne dépasse un seuil, il dit « Rien de critique ». Au-delà de cinq, l
 - **Nom ambigu, orange « à vérifier »** : `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`, et les modèles
   (`.env.example`, `.env.dist`). Une clé privée porte ces noms, une traduction (`fr.key`), une présentation (`demo.key.zip`) ou un
   certificat (`server.pem`) aussi. La ligne donne le nombre de réponses et les deux indices du log :
-  - **visiteurs** : reçu par une IP qui sonde (5 sondes, ou 50 réponses 401, 403, 404), le fichier passe en **rouge** ;
-  - **taille** : une clé fait quelques Ko. Si toutes les réponses dépassent 100 Ko, ou si 20 IP différentes ont reçu le fichier,
-    la ligne passe après les autres orange. Une taille absente du log est écrite, jamais devinée ; un 206 n'en donne qu'un morceau.
+  - **visiteurs** : reçu par une IP qui sonde, le fichier passe en **rouge**. « Qui sonde » : 5 demandes de fichiers secrets
+    ou de failles connues (genres `secret` et `exploit`), ou 50 réponses 401, 403, 404. Un nom ambigu ou une porte
+    d'administration refusés ne comptent pas dans les 5 ;
+  - **taille** : une clé fait quelques Ko. Si toutes les réponses dépassent 100 Ko, ou si 20 IP différentes **qui ne sondent
+    pas** ont reçu le fichier, la ligne passe après les autres orange. Des robots, si nombreux soient-ils, ne rendent pas un
+    fichier public. Une taille absente du log est écrite, jamais devinée ; un 206 n'en donne qu'un morceau. Un format qui ne
+    la lit pas (repérage par la forme, `--format` sans groupe `size`) écrit « taille non lue par ce format ».
 
-  Deux indices contraires s'annulent. Aucun ne supprime l'alerte. Le chemin cité est le plus suspect du site.
+  Deux indices contraires s'annulent : un fichier trop gros pour une clé, reçu par une IP qui sonde, reste orange. Aucun
+  indice ne supprime l'alerte. Le chemin cité est le plus suspect du site ; la ligne donne le total des IP et combien sondent.
 - **Jamais une clé privée** : un nom qui se dit public (`*.pub`, `*-pub.pem`, `public.key`, `gpg.key`) ou certificat (`cert.pem`,
   `fullchain.pem`, `ca.pem`). Les listes d'exclusion (`.gitignore`…) non plus.
 - **Adresses encodées** : point, lettres, chiffres et barre oblique sont décodés en une seule passe, comme par un serveur :

@@ -16,7 +16,8 @@ Latence (facultative) : si la ligne porte ``request_time`` / ``upstream_response
 ``rt`` et ``ut``, en millisecondes entières (``None`` si absent). Les formats standards restent à 9 champs.
 
 Taille de réponse : gardée (12e champ, ``SIZE``, en octets) seulement pour un fichier au nom ambigu servi, où elle sert
-d'indice (``sized``) ; partout ailleurs elle est oubliée, et l'enregistrement ne grossit pas.
+d'indice (``sized``) ; partout ailleurs elle est oubliée, et l'enregistrement ne grossit pas. Ce champ vaut ``None`` si
+le format ne lit pas la taille (``unsized``).
 
 Un champ non lu reste vide, jamais deviné : ``NO_VALUE`` pour un texte (site, IP, UA), ``NO_STATUS`` pour un code
 HTTP écrit ``-`` (requête sans réponse : ni succès, ni erreur).
@@ -227,16 +228,37 @@ def timed(record: tuple, rt: int | None, ut: int | None) -> tuple:
     return record if rt is None and ut is None else (*record, ut if rt is None else rt, ut)
 
 
+def _sizable(record: tuple) -> bool:
+    """Fichier au nom ambigu dont le contenu a été envoyé : le seul cas où la taille de la réponse sert."""
+    return _sort(record[PATH])[1] == MAYBE and probes.served(record[STATUS], record[METHOD])
+
+
+def _with_size(record: tuple, size: int | None) -> tuple:
+    return (*record, size) if len(record) > RT else (*record, None, None, size)
+
+
 def sized(record: tuple, size: object) -> tuple:
     """Ajoute la taille de la réponse à un fichier au nom ambigu servi (``fr.key``), si le format la porte. Un 206 n'envoie qu'un
     morceau : trop gros pour une clé, il le prouve ; petit, il ne dit rien du fichier, et la taille reste inconnue."""
-    if _sort(record[PATH])[1] != MAYBE or not probes.served(record[STATUS], record[METHOD]):
+    if not _sizable(record):
         return record
     if isinstance(size, str) and size.isascii() and size.isdigit():
         size = int(size[:16])
     if type(size) is not int or not 0 <= size < 10 ** 15 or (record[STATUS] == 206 and size <= KEY_MAX_BYTES):
         return record
-    return (*record, size) if len(record) > RT else (*record, None, None, size)
+    return _with_size(record, size)
+
+
+def unsized(parse):
+    """Parseur d'un format qui ne lit pas la taille (repérage par la forme, ``--format`` sans groupe ``size``) : un fichier au
+    nom ambigu servi le note, pour ne pas écrire qu'elle manque dans le log."""
+    def read(line: str, node: str, vhost: str = NO_VHOST):
+        parsed = parse(line, node, vhost)
+        if parsed is None or not _sizable(parsed[0]):
+            return parsed
+        return _with_size(parsed[0], None), parsed[1]
+
+    return read
 
 
 def tail_times(tail: str) -> tuple[int | None, int | None]:
@@ -288,6 +310,7 @@ def compile_custom(pattern: str):
                   code, clean(fields.get("ua") or "-"), var)
         return sized(timed(record, to_ms(fields.get("rt")), to_ms(fields.get("urt"))), fields.get("size")), tz
 
+    parse_custom.sizes = "size" in names
     return parse_custom
 
 

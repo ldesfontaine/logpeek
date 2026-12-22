@@ -67,4 +67,4 @@ def parse_secours(line: str, node: str, vhost: str = NO_VHOST):
     return (when[0], node, vhost, _ip(before + " " + after), method, path, status, NO_VALUE, var), when[1]
 
 
-FORMAT = Format("secours", "inconnu", parse_secours, approx=True)
+FORMAT = Format("secours", "inconnu", parse_secours, approx=True, sizes=False)

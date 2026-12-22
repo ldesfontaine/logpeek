@@ -581,6 +581,7 @@ class FacetStore:
         dims: list = []
         uvars: set = set()
         sizes: dict = {}  # (minute, site, page) → [taille minimale, maximale, réponses] : fichiers au nom ambigu servis
+        unread: set = set()  # (minute, site, page) : les mêmes, lus par un format qui ignore la taille
         ids: dict = {k: {} for k in (K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG, K_ND)}  # valeur → id (objets int partagés)
         minutes: dict = {}
         size = [0]
@@ -626,6 +627,8 @@ class FacetStore:
                                     [(*k, n) if len(k) == 13 else (*k, None, None, n) for k, n in agg.items()])
                 if sizes:
                     self._w.executemany("INSERT INTO sz VALUES (?,?,?,?,?,?)", [(*k, *v) for k, v in sizes.items()])
+                if unread:
+                    self._w.executemany("INSERT INTO sz VALUES (?,?,?,NULL,NULL,0)", list(unread))
                 if uvars:
                     self._w.executemany("INSERT INTO uvar VALUES (?,?)", list(uvars))
                 self._w.execute("COMMIT")
@@ -636,6 +639,7 @@ class FacetStore:
             dims.clear()
             uvars.clear()
             sizes.clear()
+            unread.clear()
 
         while True:
             batch = self._queue.get()
@@ -689,8 +693,11 @@ class FacetStore:
                 if len(r) > RT:
                     self.timed = self.timed or r[RT] is not None
                     if len(r) > SIZE:
-                        seen = sizes.setdefault((minute, vh_id, uri_id), [r[SIZE], r[SIZE], 0])
-                        seen[:] = min(seen[0], r[SIZE]), max(seen[1], r[SIZE]), seen[2] + 1
+                        if r[SIZE] is None:
+                            unread.add((minute, vh_id, uri_id))
+                        else:
+                            seen = sizes.setdefault((minute, vh_id, uri_id), [r[SIZE], r[SIZE], 0])
+                            seen[:] = min(seen[0], r[SIZE]), max(seen[1], r[SIZE]), seen[2] + 1
                     key = (*key, latency.bin_of(r[RT]), latency.bin_of(r[UT]))
                 agg[key] = agg.get(key, 0) + 1
             self.progress["done"] = self.lines
@@ -1476,10 +1483,10 @@ class _Engine:
         if not files:
             return []
         tsql, tp = _ranges_sql("m", full)
-        for vh, uri, *size in read(f"SELECT vh, uri, MIN(lo), MAX(hi), SUM(n) FROM sz WHERE {tsql} GROUP BY vh, uri", tp):
+        for vh, uri, lo, hi, known, unread_size in read(f"SELECT vh, uri, MIN(lo), MAX(hi), SUM(n), MAX(lo IS NULL) FROM sz WHERE {tsql} GROUP BY vh, uri", tp):
             if (vh, uri) in files:
-                files[vh, uri]["size"] = tuple(size)
-        cond, params = _probe_cond(["*"])
+                files[vh, uri].update(size=(lo, hi, known) if known else None, unread=bool(unread_size))
+        cond, params = _probe_cond(["secret", "exploit"])  # ni nom ambigu ni porte d'administration refusés : un visiteur ordinaire en fait
         probing = set(scans) | {ip for ip, _ in read(f"SELECT ip, SUM(n) FROM f WHERE {tsql} AND {cond} GROUP BY ip HAVING SUM(n) >= ?",
                                                      [*tp, *params, thresholds.KEY_PROBES])}
         codes, unread = ", ".join(str(int(c)) for c in thresholds.LEAK_CODES), hid(K_IP, NO_VALUE)

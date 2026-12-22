@@ -14,8 +14,8 @@ P95_MIN = 20  # … et nombre de requêtes avec une durée, au moins
 
 # --- Nom ambigu servi (*.key, *.pem, *.p12…) : orange, sauf si le visiteur sonde ; rien n'est jamais tu
 KEY_MAX_BYTES = 100_000  # taille de réponse au-delà de laquelle ce n'est plus une clé (quelques Ko) : passe après les autres orange
-KEY_PUBLIC_IPS = 20  # IP différentes qui ont reçu le fichier, au moins : un fichier public ; même effet
-KEY_PROBES = 5  # sondes (/.env, /.git/, /vendor/phpunit…) d'une IP, au moins : « elle sonde », comme avec SCAN_MIN refus ; passe en rouge
+KEY_PUBLIC_IPS = 20  # IP différentes, qui ne sondent pas, ont reçu le fichier, au moins : un fichier public ; même effet
+KEY_PROBES = 5  # demandes de fichiers secrets ou de failles (/.env, /.git/, /vendor/phpunit…) d'une IP, au moins : « elle sonde », comme avec SCAN_MIN refus ; passe en rouge
 
 # --- À surveiller (orange)
 ERR_WARN_SHARE = 0.01  # part de 5xx dans les requêtes d'un site, au moins

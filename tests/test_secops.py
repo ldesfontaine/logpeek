@@ -118,6 +118,15 @@ class ProbeTaxonomyTests(unittest.TestCase):
         self.assertEqual(probes.rules_for(["/fr.key", "/server.pem", "/a.p12"]), [])  # aucun blocage proposé : ces fichiers se publient
         self.assertEqual(len(probes.rules_for(["/server.key"])), 1)
 
+    def test_public_and_certificate_words_need_their_boundaries(self):
+        """« pub », « ca » et « crt » au milieu d'un autre mot ne font pas un fichier public ni un certificat."""
+        self.levels(probes.MAYBE, "/epub.key", "/monkey-publisher.key", "/local.pem", "/scrt.pem")
+        self.levels(0, "/pub.key", "/key-pub.pem", "/ca.pem", "/my-crt.pem")
+
+    def test_every_sample_suffix_and_every_git_file_keep_their_level(self):
+        self.levels(probes.MAYBE, "/.env.exemple", "/.env.tpl")
+        self.levels(probes.SURE, "/a%2f.git%2fHEAD", "/a%2f.git%2findex")
+
     def test_every_kind_of_copy_keeps_the_level(self):
         for copy in ("gz", "zip", "bz2", "xz", "old", "orig", "save"):
             self.levels(probes.SURE, f"/id_rsa.{copy}", f"/privkey.pem.{copy}", f"/x%2fserver.key.{copy}")

@@ -15,7 +15,7 @@ n'a pas de seconde ligne pour sa médiane, qui est alors écrite à côté du p9
 
 Un fichier servi dont le **nom** est ambigu (``fr.key``, ``server.pem``) est orange, « à vérifier », avec les deux indices que le
 log donne : la taille de la réponse et ses visiteurs. Reçu par une IP qui sonde, il passe en rouge. Trop gros pour une clé, ou reçu
-par beaucoup d'IP, il passe après les autres orange. Deux indices contraires s'annulent. Aucun ne supprime l'alerte.
+par beaucoup d'IP qui ne sondent pas, il passe après les autres orange. Deux indices contraires s'annulent. Aucun ne supprime l'alerte.
 
 Ordre, du plus grave au moins grave : le rouge avant l'orange ; à couleur égale, l'ordre de ``RULES`` (sauf l'orange abaissé ci-dessus) ; dans une même
 règle, le plus de fichiers servis ou de 5xx, le temps le plus long, le plus de requêtes de l'IP ou le plus de réponses 401, 403, 404 ; à
@@ -152,15 +152,15 @@ def fmt_bytes(n: int) -> str:
 def _suspicion(f: dict) -> int:
     """1 : passe en rouge ; -1 : passe après les autres orange ; 0 : les indices manquent ou se contredisent."""
     lo, _, known = f["size"] or (0, 0, 0)
-    public = (known == sum(f["hits"].values()) and lo > T.KEY_MAX_BYTES) or f["ips"] >= T.KEY_PUBLIC_IPS
+    public = (known == sum(f["hits"].values()) and lo > T.KEY_MAX_BYTES) or f["ips"] - f["probing"] >= T.KEY_PUBLIC_IPS  # des robots ne font pas un fichier public
     return (f["probing"] > 0) - public
 
 
 def _clues(f: dict) -> str:
-    """Les deux indices en clair. Une taille absente est dite, jamais remplacée."""
+    """Les deux indices en clair. Une taille absente, ou que le format ne lit pas, est dite, jamais remplacée."""
     n = sum(f["hits"].values())
     if not f["size"]:
-        size = "taille inconnue, réponse partielle" if set(f["hits"]) == {206} else "taille absente du log"
+        size = "taille inconnue, réponse partielle" if set(f["hits"]) == {206} else "taille non lue par ce format" if f.get("unread") else "taille absente du log"
     else:
         lo, hi, known = f["size"]
         size = fmt_bytes(lo) if fmt_bytes(lo) == fmt_bytes(hi) else f"de {fmt_bytes(lo)} à {fmt_bytes(hi)}"

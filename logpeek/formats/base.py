@@ -29,7 +29,7 @@ class Format:
     Sans ``columns``, les commandes proposées se limitent à ``grep``. ``head`` : regex fail2ban du début de ligne
     jusqu'au guillemet de la requête ; ``tail`` : de la fin de la requête jusqu'au guillemet de l'User-Agent.
     ``normalize`` : filtre shell à passer avant ``awk`` ou avant de montrer une ligne, si un champ peut décaler les
-    colonnes ou porter un nom de personne.
+    colonnes ou porter un nom de personne. ``sizes`` : faux si le format ne lit pas la taille de la réponse.
     """
 
     name: str
@@ -40,3 +40,4 @@ class Format:
     tail: str = r' \d{3} \S+ "[^"]*" "'
     normalize: str = ""
     approx: bool = False
+    sizes: bool = True

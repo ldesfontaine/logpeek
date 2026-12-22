@@ -67,7 +67,7 @@ class ThresholdTests(unittest.TestCase):
         for kw, want in (({}, ("doubt", False)), ({"probing": 1}, ("suspect", False)), ({"size": None}, ("doubt", False)), ({"size": None, "probing": 1}, ("suspect", False)),
                          ({"size": big}, ("doubt", True)), ({"size": (100_000, 2_400_000, 2)}, ("doubt", False)), ({"size": (*big[:2], 1)}, ("doubt", False)),
                          ({"ips": crowd}, ("doubt", True)), ({"ips": crowd - 1}, ("doubt", False)),
-                         ({"size": big, "probing": 1}, ("doubt", False)), ({"ips": crowd, "probing": 1}, ("doubt", False)), ({"size": big, "ips": crowd}, ("doubt", True)),
+                         ({"size": big, "probing": 1}, ("doubt", False)), ({"ips": crowd, "probing": 1}, ("suspect", False)), ({"size": big, "ips": crowd}, ("doubt", True)),
                          ({"hits": {200: 1, 206: 1}}, ("doubt", False)), ({"hits": {206: 2}, "size": None}, ("doubt", False))):
             found = watch.evaluate([site()], doubts=[(SITE, [file(**kw)])])
             self.assertEqual([(a["rule"], a["low"]) for a in found["rows"]], [want], kw)  # jamais tu, quel que soit l'indice
@@ -76,6 +76,31 @@ class ThresholdTests(unittest.TestCase):
                                doubts=[("gros.example.com", [file(size=big)]), ("petit.example.com", [file()])])
         self.assertEqual([(a["rule"], a["site"]) for a in order["rows"]],
                          [("doubt", "petit.example.com"), ("err-warn", SITE), ("ip", SITE), ("scan", SITE), ("doubt", "gros.example.com")])
+
+    def test_only_visitors_who_do_not_probe_make_a_file_public(self):
+        """20 IP qui ne sondent pas, au moins : fichier public. Des robots seuls laissent le rouge, quel que soit leur nombre."""
+        def rule(ips, probing, **kw):
+            row = {"path": "/x.key", "hits": {200: ips}, "asked": ips, "size": (1700, 1700, ips), "ips": ips, "probing": probing, **kw}
+            a, = watch.evaluate([site()], doubts=[(SITE, [row])])["rows"]
+            return a["rule"], a["low"]
+        for ips, probing, want in ((19, 19, ("suspect", False)), (20, 20, ("suspect", False)), (21, 21, ("suspect", False)), (500, 500, ("suspect", False)),
+                                   (20, 1, ("suspect", False)), (21, 1, ("doubt", False)), (39, 20, ("suspect", False)), (40, 20, ("doubt", False)),
+                                   (19, 0, ("doubt", False)), (20, 0, ("doubt", True))):
+            self.assertEqual(rule(ips, probing), want, (ips, probing))
+        self.assertEqual(rule(1, 1, size=(100_001, 100_001, 1)), ("doubt", False))  # trop gros pour une clé : la sonde ne suffit plus
+
+    def test_red_files_are_named_in_the_filter_up_to_the_limits(self):
+        """5 chemins rouges et 1500 caractères encodés, au plus : au-delà, une seule ligne rouge pour tout le site."""
+        def lines(paths):
+            files = [{"path": p, "hits": {200: 1}, "asked": 1, "size": None, "ips": 1, "probing": probing} for p, probing in [(p, 1) for p in paths] + [("/sage.key", 0)]]
+            return [(a["rule"], "uri" in a["filter"]) for a in watch.evaluate([site()], doubts=[(SITE, files)])["rows"]]
+        two, one = [("suspect", True), ("doubt", False)], [("suspect", False)]
+        self.assertEqual(watch.APART, (5, 1500))
+        self.assertEqual(lines([f"/k{i}.key" for i in range(5)]), two)
+        self.assertEqual(lines([f"/k{i}.key" for i in range(6)]), one)
+        long = [f"/{i}" + "a" * 298 for i in range(5)]  # 300 caractères chacun
+        self.assertEqual(lines(long), two)
+        self.assertEqual(lines([*long[:4], long[4] + "a"]), one)
 
     def test_ambiguous_name_says_its_clues(self):
         def basis(**kw):
@@ -89,6 +114,8 @@ class ThresholdTests(unittest.TestCase):
         self.assertEqual(basis(size=(1704, 1704, 3)), "1,7 Ko pour 3 réponses, taille inconnue pour 2, reçu par 1 IP")
         self.assertEqual(basis(size=None, hits={206: 1}), "taille inconnue, réponse partielle, reçu par 1 IP")
         self.assertEqual(basis(size=None, ips=0), "taille absente du log, IP illisible")
+        self.assertEqual(basis(size=None, unread=True), "taille non lue par ce format, reçu par 1 IP")
+        self.assertEqual(basis(size=None, unread=True, hits={206: 1}), "taille inconnue, réponse partielle, reçu par 1 IP")
 
     def test_errors_critical(self):
         for n, c5, want in ((200, 10, "err-crit"), (201, 10, "err-warn"), (1000, 50, "err-crit"), (1000, 49, "err-warn"),
@@ -513,6 +540,101 @@ class LogTests(unittest.TestCase):
         for path in ("/x/monkey.pem", "/x/server.pem", "/fr.key", "/a.p12", "/store.jks", "/docs/config%2f.env.example"):  # jamais demandé, refusé, redirigé ou en HEAD : rien
             _, store = self.store(calm + self.ask(path, 3, method="HEAD") + [x for s in ("301", "304", "403", "404", "500") for x in self.ask(path, status=s)])
             self.assertEqual(store.watch["total"], 0, path)
+
+    def keyed(self, lines, **kw):
+        """Ligne du fichier ambigu après ``lines`` : (règle, abaissée, indices, store)."""
+        _, store = self.store(self.many(300, site="www.example.com") + lines, **kw)
+        alert, = [a for a in store.watch["rows"] if a["rule"] in ("doubt", "suspect")]
+        return alert["rule"], alert["low"], alert["basis"].replace("\u00a0", " "), store
+
+    def test_only_secret_files_and_exploits_count_towards_probing(self):
+        """5 demandes de fichiers secrets ou de failles, pas 4. Un nom ambigu ou une porte d'administration refusés n'en sont pas."""
+        spy = "203.0.113.66"
+
+        def asked(paths, status="404"):
+            return [x for k, p in enumerate(paths) for x in self.ask(p, ip=spy, status=status, t=k)]
+        secret = ["/.env", "/.git/config", "/.aws/credentials", "/vendor/phpunit/x", "/actuator"]
+        ambiguous = [f"/locales/{x}.key" for x in ("de", "it", "es", "nl", "pt")]
+        for ratio in (3, 0, 10 ** 9):
+            for label, before, want in (("5 secrets et failles", asked(secret), "suspect"), ("4", asked(secret[:4]), "doubt"),
+                                        ("4 + noms ambigus et admin refusés", asked(secret[:4]) + asked(ambiguous) + asked(["/wp-login.php"] * 5, "403"), "doubt"),
+                                        ("5 failles", asked(["/vendor/phpunit/x"] * 5), "suspect"), ("5 fichiers secrets", asked(["/.env"] * 5), "suspect"),
+                                        ("5 noms ambigus", asked(ambiguous), "doubt"), ("le même nom ambigu 5 fois", asked(["/fr.key"] * 5), "doubt"),
+                                        ("5 admin", asked(["/wp-login.php"] * 5, "403"), "doubt"),
+                                        ("49 refus ambigus", asked(["/de.key"] * 49), "doubt"), ("50 refus ambigus", asked(["/de.key"] * 50), "suspect")):
+                self.assertEqual(self.keyed(before + self.ask("/fr.key", ip=spy, t=200), ratio=ratio)[0], want, (label, ratio))
+
+    def test_robots_never_make_a_key_public(self):
+        def crowd(n, probing, key="/ssl/www.example.com.key", size="1704"):
+            out = []
+            for i in range(n):
+                ip = f"203.0.113.{i + 1}"
+                if i < probing:
+                    out += [x for k in range(5) for x in self.ask("/.env", ip=ip, status="404", t=i * 10 + k)]
+                out += self.ask(key, ip=ip, size=size, t=i * 10 + 7)
+            return out
+        for n, probing, want, basis in ((20, 20, ("suspect", False), "1,7 Ko, reçu par 20 IP, dont 20 qui sondent"),
+                                        (40, 40, ("suspect", False), "1,7 Ko, reçu par 40 IP, dont 40 qui sondent"),
+                                        (20, 1, ("suspect", False), "1,7 Ko, reçu par 20 IP, dont 1 qui sonde"),
+                                        (21, 1, ("doubt", False), "1,7 Ko, reçu par 21 IP, dont 1 qui sonde"),
+                                        (19, 0, ("doubt", False), "1,7 Ko, reçu par 19 IP"), (20, 0, ("doubt", True), "1,7 Ko, reçu par 20 IP")):
+            rule, low, said, store = self.keyed(crowd(n, probing))
+            self.assertEqual(((rule, low), said), (want, basis), (n, probing))
+            alert, = [a for a in store.watch["rows"] if a["rule"] == rule]
+            self.assertEqual(self.shown(store, alert), (n, {"/ssl/www.example.com.key"}))  # le clic montre les mêmes réponses
+        self.assertEqual(self.keyed(crowd(1, 1, size="100001"))[:2], ("doubt", False))
+
+    def test_a_size_the_format_does_not_read_is_not_called_absent(self):
+        clf = '203.0.113.9 - - [21/Dec/2026:00:00:{s:02d} +0100] "GET {p} HTTP/1.1" 200 {z} "-" "x"'
+        rx = r'^(?P<ip>\S+) - - \[(?P<time>[^]]+)\] "(?P<request>[^"]*)" (?P<status>\d+) '
+
+        def said(*extra, z="1704"):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = helpers.write(os.path.join(tmp, "access.log"), [clf.format(s=1, p="/fr.key", z=z), clf.format(s=2, p="/", z=5)])
+                run = subprocess.run([sys.executable, BIN, path, "--all", "--check", *extra], capture_output=True, text=True, timeout=60)
+                _, store = cli.run_with_facets(cli.build_parser().parse_args([path, "--all", *extra]), gate=False)
+                self.addCleanup(store.close)
+                store.build()
+            basis = store.watch["rows"][0]["basis"]
+            self.assertIn(basis, run.stdout)  # --check reprend les mêmes mots que l'écran
+            return basis.replace("\u00a0", " ")
+        unread, absent = "taille non lue par ce format, reçu par 1 IP", "taille absente du log, reçu par 1 IP"
+        self.assertEqual(said("--format-name", "secours"), unread)
+        self.assertEqual(said("--format", rx), unread)
+        self.assertEqual(said("--format", rx + r"(?P<size>\S+)", z="-"), absent)
+        self.assertEqual(said("--format", rx + r"(?P<size>\S+)"), "1,7 Ko, reçu par 1 IP")
+        self.assertEqual(said("--format-name", "combined", z="-"), absent)
+
+    def test_a_log_without_durations_is_not_timed_by_a_served_ambiguous_file(self):
+        line = '203.0.113.9 - - [21/Dec/2026:00:00:00 +0100] "GET /fr.key HTTP/1.1" 200 1704 "-" "x"'
+        for name, extra in (("combined.log", ()), ("secours.log", ("--format-name", "secours"))):
+            with tempfile.TemporaryDirectory() as tmp:
+                _, store = cli.run_with_facets(cli.build_parser().parse_args([helpers.write(os.path.join(tmp, name), [line]), "--all", *extra]), gate=False)
+                self.addCleanup(store.close)
+                store.build()
+            self.assertEqual((store.watch["rules"]["doubt"], store.watch["timed"]), (1, False), name)
+
+    def test_sizes_of_one_minute_keep_their_range(self):
+        basis = self.keyed(self.ask("/fr.key", size="2450000") + self.ask("/fr.key", size="512", t=1) + self.ask("/fr.key", size="4096", t=2))[2]
+        self.assertEqual(basis, "de 512 o à 2,4 Mo, reçu par 1 IP")
+
+    def test_an_unreadable_ip_is_not_a_visitor(self):
+        lines = [x for i in range(19) for x in self.ask("/fr.key", ip=f"203.0.113.{i + 1}", t=i)] + self.ask("/fr.key", ip="-", t=50)
+        self.assertEqual(self.keyed(lines)[:3], ("doubt", False, "1,7 Ko, reçu par 19 IP"))
+
+    def test_a_view_of_ambiguous_names_does_not_repeat_the_scanner(self):
+        _, store = self.store(self.ask("/fr.key", 30, status="404"))
+        names = lambda qs: [c["name"] for c in store.query(parse_query(qs))["causes"]]  # noqa: E731
+        self.assertIn("scanner", names("status=404"))
+        self.assertNotIn("scanner", names("probe=doubt"))
+        hit, = store.query(parse_query(""))["sensitive"]["hits"]
+        self.assertEqual((hit["kind"], hit["secret"], hit["ok"]), ("doubt", False, 0))  # « secret » : nom sûr seulement
+
+    def test_terminal_report_names_only_ambiguous_files_really_sent(self):
+        def doubts(*asked):
+            return self.store(self.many(20) + [x for status, method in asked for x in self.ask("/fr.key", status=status, method=method)])[0].get("doubts")
+        self.assertIsNone(doubts(("200", "HEAD"), ("301", "GET"), ("304", "GET"), ("404", "GET")))
+        self.assertEqual(doubts(("200", "GET"), ("200", "HEAD"), ("301", "GET")), [("/fr.key", 1)])
 
     def test_size_and_crowd_lower_the_line_but_never_hide_it(self):
         calm = self.many(300, site="www.example.com") + self.many(300, 300, site="err.example.com") + self.many(5, 600, site="err.example.com", status="500")

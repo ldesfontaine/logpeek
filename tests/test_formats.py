@@ -63,6 +63,14 @@ class VhostNodeTests(unittest.TestCase):
         odd = parse_secours('[21/Dec/2026:00:00:00 +0100] 203.0.113.9 "GET /fr.key HTTP/1.1" 200 1704', "n")[0]
         self.assertEqual(len(odd), 9)  # format inconnu : un nombre n'est pas une taille
 
+    def test_size_limits(self):
+        """Un 206 d'exactement ``KEY_MAX_BYTES`` ne prouve rien ; à partir de 10¹⁵ octets, la taille est aberrante."""
+        def got(status, size):
+            rec = read(gen.line(request="GET /fr.key HTTP/1.1", status=status, size=str(size)))
+            return rec[SIZE] if len(rec) > SIZE else None
+        self.assertEqual([got("206", 100_000), got("206", 100_001)], [None, 100_001])
+        self.assertEqual([got("200", 10 ** 15 - 1), got("200", 10 ** 15)], [10 ** 15 - 1, None])
+
     def test_ipv6_and_unreadable_ip(self):
         self.assertEqual(read(gen.line(ip="2001:db8::7"))[3], "2001:db8::7")
         self.assertEqual(read(gen.line(ip="2001:DB8:0:0::7"))[3], "2001:db8::7")

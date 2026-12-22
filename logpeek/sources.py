@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import formats
-from .parser import NO_VHOST, clean, vhost_from_filename
+from .parser import NO_VHOST, clean, unsized, vhost_from_filename
 
 DEFAULT_GLOB = "*access*.log*"
 WIDE_GLOB = "*.log*"  # si le motif par défaut ne trouve rien (node1.log…) ; les journaux d'erreurs sont écartés
@@ -541,6 +541,8 @@ def read_file(logfile: LogFile, options: LoadOptions, sink) -> dict:
                     stats["format"] = formats.UNKNOWN
                     return stats
                 parse, stats["format"] = formats.get(name).parse, name
+            if not (options.custom.sizes if options.custom is not None else formats.get(name).sizes):
+                parse = unsized(parse)
             node = source.node
             seen: set = set()  # nœuds : celui de la source, ou ceux écrits dans les lignes
             last_node = None
