@@ -17,7 +17,7 @@ from dataclasses import asdict
 from . import __version__, formats
 from .analyzer import Aggregator, analyze
 from .facets import FacetStore, FacetsUnavailable
-from .parser import FormatError, compile_custom, parse_iso_time
+from .parser import FormatError, clean, compile_custom, parse_iso_time
 from .render_cli import render as render_cli
 from .render_cli import render_json, use_color
 from .render_html import render as render_html
@@ -42,7 +42,7 @@ EXAMPLES = """exemples :
   logpeek ./logs/ --last 6h --cli                  logs téléchargés, sortie terminal
   zcat access.log.*.gz | logpeek - --all --json    stdin, JSON pour les scripts
   logpeek web1:/var/log/nginx/ --export rapport.html
-  logpeek node1.log --check                        format, lignes lues et ignorées, mémoire : aucun contenu affiché
+  logpeek node1.log --check                        format, lignes lues et ignorées, alertes sans aucun nom
 
 désinstaller : logpeek uninstall [--yes]   (retire ce que install.sh a installé)
 
@@ -81,7 +81,7 @@ def french(message: str) -> str:
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
-        self.exit(EXIT_USAGE, f"logpeek : {french(message)}\n"
+        self.exit(EXIT_USAGE, f"logpeek : {clean(french(message), 500)}\n"
                               "  aide : logpeek -h  ·  essai sans risque : logpeek --demo\n")
 
     def format_help(self) -> str:
@@ -185,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     out.add_argument("--cli", action="store_true", help="sortie terminal")
     out.add_argument("--json", action="store_true", help="sortie JSON")
     out.add_argument("--check", action="store_true",
-                     help="contrôle de lecture : lignes lues, ignorées et pourquoi, mémoire, durée ; aucun contenu affiché")
+                     help="contrôle de lecture : lignes lues, ignorées et pourquoi, alertes sans nom, mémoire, durée ; aucun contenu affiché")
     p.add_argument("--no-open", action="store_true", help="n'ouvre pas le navigateur")
     safe = p.add_argument_group("garde-fous (RAM, serveur distant)")
     safe.add_argument("--warn-mb", type=_positive_float, default=WARN_MB, metavar="MO",
@@ -392,7 +392,9 @@ class Workspace:
         else:
             raise SourceError("source inconnue")
 
-        def reload():
+        def reload(whole: bool = False):
+            if whole:
+                args.all, args.since = True, None
             args._generation = getattr(args, "_generation", 0) + 1
             fresh, fresh_store = run_with_facets(args, gate=False, facets=not args.no_facets)
             if fresh_store is not None:
@@ -501,10 +503,12 @@ def main(argv: list[str] | None = None) -> int:
 def _check(report: dict, store, tally, started: float) -> int:
     from . import check
     read = time.monotonic() - started
+    seen = None
     if store is not None:
         store.build()
+        seen = store.watch
         store.close()
-    sys.stdout.write(check.render(report, tally, read, time.monotonic() - started - read))
+    sys.stdout.write(check.render(report, tally, read, time.monotonic() - started - read, seen))
     return EXIT_SOURCES if report.get("empty") else 0
 
 
@@ -542,7 +546,7 @@ def _analyse(args, serve: bool, *, demo: bool = False) -> int:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(render_html(report, nonce=secrets.token_urlsafe(18), export=True, cube=cube, view=view,
                                  mask_ip=args.export_mask_ip))
-        print(f"Rapport : {path}", file=sys.stderr)
+        print(f"Rapport : {clean(path, 4096)}", file=sys.stderr)
     if args.json:
         sys.stdout.write(render_json(report))
         return _exit_code(report)
@@ -553,7 +557,9 @@ def _analyse(args, serve: bool, *, demo: bool = False) -> int:
     if any(s == "-" for s in args.sources):
         reload = None  # stdin déjà consommé : pas de relecture possible
     else:
-        def reload():
+        def reload(whole: bool = False):
+            if whole:
+                args.all, args.since = True, None
             args._generation = getattr(args, "_generation", 0) + 1
             fresh, fresh_store = run_with_facets(args, gate=False, facets=not args.no_facets)
             if fresh_store is not None:

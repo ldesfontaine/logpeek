@@ -25,7 +25,7 @@ import time
 from collections import Counter
 from operator import itemgetter
 
-from . import __version__, formats, latency, probes
+from . import __version__, formats, latency, probes, thresholds
 from .parser import IP, METHOD, NODE, NO_VALUE, NO_VHOST, PATH, RT, STATUS, TS, UA, UT, VHOST
 
 STEPS_MIN = (1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)
@@ -53,11 +53,32 @@ def fmt_int(value: float) -> str:
     return f"{int(round(value)):,}".replace(",", "\u202f")
 
 
+LIMITS = tuple(round(100 * s, 6) for s in (thresholds.ERR_CRIT_SHARE, thresholds.ERR_WARN_SHARE, thresholds.IP_SHARE))
+
+
 def fmt_pct(share: float) -> str:
+    """Entier à partir de 10 %, une décimale en dessous et à moins d'un point d'un seuil de ``thresholds.py`` ; davantage
+    si l'arrondi tombait pile sur le seuil : une part qui le dépasse, ou ne l'atteint pas, ne s'affiche jamais comme lui."""
     pct = share * 100
-    if pct >= 10 or pct == 0:
-        return f"{pct:.0f}\u00a0%"
-    return f"{pct:.1f}\u00a0%".replace(".", ",")
+    if 0 < pct < 0.05:
+        return "< 0,1\u00a0%"  # peu, mais pas zéro
+    near = [t for t in LIMITS if 1e-9 < abs(pct - t) < 1]
+    digits = 0 if (pct >= 10 and not near) or pct == 0 else 1
+    while digits < 6 and any(round(pct, digits) == t for t in near):
+        digits += 1
+    return f"{pct:.{digits}f}\u00a0%".replace(".", ",")
+
+
+def fmt_share(k: float, n: float) -> str:
+    """« 94 % (3 581 sur 3 810) » : jamais une part sans son nombre de requêtes."""
+    return f"{fmt_pct(k / n if n else 0)} ({fmt_int(k)} sur {fmt_int(n)})"
+
+
+def fmt_rpm(value: float) -> str:
+    """Débit par minute : une décimale sous 10, jamais « 0 » s'il y a eu des requêtes."""
+    if 0 < value < 0.1:
+        return "< 0,1"
+    return fmt_int(value) if value >= 10 or value == round(value) else f"{value:.1f}".replace(".", ",").removesuffix(",0")
 
 
 def fmt_factor(value: float) -> str:
@@ -66,6 +87,53 @@ def fmt_factor(value: float) -> str:
 
 def hhmm(ts: int, tz: int) -> str:
     return time.strftime("%H:%M", time.gmtime(ts + tz))
+
+
+MONTHS = ("janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.")
+
+
+def day_hour(ts: int, tz: int) -> str:
+    """« 19 déc. 08:00 », heure des logs."""
+    t = time.gmtime(ts + tz)
+    return f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_hour:02d}:{t.tm_min:02d}"
+
+
+def period(start: int, end: int, tz: int) -> str:
+    """« 19 déc. 08:00–16:59 » ou « 19 déc. 08:00 au 20 déc. 07:59 »."""
+    if (start + tz) // 86400 == (end + tz) // 86400:
+        return f"{day_hour(start, tz)}–{hhmm(end, tz)}"
+    return f"{day_hour(start, tz)} au {day_hour(end, tz)}"
+
+
+def coverage(sources: list[dict], window: dict, seen: int, kept: int, tz: int) -> dict:
+    """Ce que l'analyse couvre, dit à côté de tout constat : ``whole`` seulement si rien de lisible n'a été laissé de côté.
+
+    ``older`` : lignes lues (``seen``) mais antérieures à la fenêtre ; ``unread`` : fichiers sautés, car plus anciens ;
+    ``failed`` : sources ou fichiers illisibles ; ``cut`` : lecture arrêtée par ``--max-lines``. ``on`` complète une phrase (« Rien de critique {on} »).
+    """
+    older = max(0, seen - kept)
+    files = [f for s in sources for f in s.get("files") or []]
+    cut = any(s.get("truncated") for s in sources)
+    unread = 0 if cut else sum(bool(f.get("unread")) for f in files)
+    failed = sum(bool(s.get("error")) for s in sources) + sum(bool(f.get("lines")) and not f.get("parsed") for f in files)
+    whole = not (older or unread or cut or failed)
+    firsts = [f["min"] for f in files if f.get("min") is not None]
+    everything = "tout le fichier" if len(files) < 2 else "tous les fichiers"
+    last, since = window.get("last"), window.get("since")
+    if whole:
+        on = "sur " + everything
+    elif cut:
+        on = "sur les lignes lues"
+    elif not (older or unread):
+        on = "sur les fichiers lus"
+    elif since is not None:
+        on = "depuis le " + day_hour(since, tz)
+    else:
+        hours = (last or 0) / 3600
+        on = "sur la dernière heure" if hours == 1 else "sur les dernières " + (f"{hours:.0f} h" if hours >= 1 and hours % 1 == 0 else f"{(last or 0) / 60:.0f} min")
+    return {"whole": whole, "cut": cut, "on": on, "everything": everything, "seen": seen, "older": older, "unread": unread, "failed": failed,
+            "first": day_hour(min(firsts), tz) if older and firsts else None,
+            "period": period(window["start"], window["end"], tz) if window.get("start") is not None else ""}
 
 
 def is_ip(value: str) -> bool:
@@ -186,9 +254,10 @@ def diff(peak: dict, before: dict, peak_total: int, before_total: int, peak_min:
             tags = _tags(dim, str(label))
             level = "crit" if dim == "status" and int(label) >= 500 else "warn"
             if dim == "vhost":
-                main, sub = f"+{fmt_int(rate - rate_b)} req/min", f"{fmt_pct(share)} du pic"
+                main, sub = f"+{fmt_rpm(rate - rate_b)} req/min", f"{fmt_pct(share)} du pic, {fmt_int(count)} req"
             else:
-                main, sub = f"{fmt_pct(share)} du pic", f"{fmt_pct(share_b)} {side}"
+                main = f"{fmt_pct(share)} du pic, {fmt_int(count)} req"
+                sub = f"{fmt_pct(share_b)} {side}, {fmt_int(prev)} req"
             findings.append({"kind": dim, "key": DIM_KEYS[dim], "label": str(label), "main": main, "sub": sub,
                              "level": level, "tags": tags, "share": round(share, 4),
                              "share_before": round(share_b, 4), "delta_rate": round(rate - rate_b, 1)})
@@ -209,7 +278,7 @@ def diff(peak: dict, before: dict, peak_total: int, before_total: int, peak_min:
             if share >= 0.6 and vhost != NO_VHOST:
                 label = "/".join(str(c) for c, _ in codes[vhost].most_common(2))
                 findings.append({"kind": "conc", "key": "5xx", "label": label,
-                                 "main": f"{fmt_pct(share)} sur {vhost}", "sub": f"{fmt_int(count)} réponses",
+                                 "main": f"{fmt_pct(share)} sur {vhost}", "sub": f"{fmt_int(count)} réponses sur {fmt_int(total_5xx)}",
                                  "level": "crit", "tags": [], "share": round(share, 4), "share_before": 0.0,
                                  "delta_rate": round(count / peak_min, 1), "vhost": vhost})
     findings.sort(key=lambda f: (LEVEL_ORDER[f["level"]], -f["share"]))
@@ -243,7 +312,7 @@ def classify(findings: list[dict], peak_cls: list[int], peak_total: int) -> tupl
 
 # --------------------------------------------------------------------------- analyse
 
-def _median(values: list[int]) -> float:
+def median(values: list[int]) -> float:
     return float(statistics.median(values)) if values else 0.0
 
 
@@ -257,10 +326,10 @@ def _pick_step(span_s: int) -> int:
 def detect_peaks(total: list[int], c5: list[int], step_min: float, factor: float) -> tuple[list[tuple[int, int]], float, float]:
     """Fenêtres [a, b] (indices inclus) ; retourne aussi la base (médiane) et le seuil par barre."""
     if len(total) < 10:
-        return [], _median(total), 0.0
-    base = max(_median(total), step_min)
+        return [], median(total), 0.0
+    base = max(median(total), step_min)
     threshold = max(factor * base, base + 20 * step_min)
-    base5 = _median(c5)
+    base5 = median(c5)
     flags = []
     for t, e in zip(total, c5):
         volume = t >= threshold
@@ -434,7 +503,7 @@ class _Block:
         self.ip_prof: dict = {}  # ip → [total, first, last, req, status, ua, vhost, node]
         self.vh_prof: dict = {}  # vhost → [total, status, ip, req, node]
         self.tmax = ts
-        self.probe_n = [0, 0]  # requêtes de sonde, dont servies (2xx)
+        self.probe_n = [0, 0]  # requêtes de sonde, dont servies
         self.probe_ips = Distinct()
         self.probe_paths: dict = {}  # (chemin, servi) → n
         self.rt: dict = {}  # histogrammes de latence (vides si elle n'est pas loggée)
@@ -556,7 +625,7 @@ class Aggregator:
             block.ips.add(ip)
         block.vhosts.add(vhost)
         if probes.counts(probes.kind(r[PATH]), code):
-            served = 200 <= code < 300
+            served = probes.served(code, r[METHOD])
             block.probe_n[0] += 1
             block.probe_n[1] += served
             if ip != NO_VALUE:
@@ -844,7 +913,7 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
         verdict = {"level": worst["level"], "badges": worst["badges"], "line": line, "peak": worst["id"]}
     else:
         verdict = {"level": "ok", "badges": ["Calme"],
-                   "line": f"Aucun pic · max {fmt_int(max_rpm)} req/min · 5xx {fmt_pct(tot_cls[3] / requests)}",
+                   "line": f"Aucun pic · max {fmt_rpm(max_rpm)} req/min · 5xx {fmt_share(tot_cls[3], requests)}",
                    "peak": None}
 
     # profils (fiches détaillées au clic) : IPs / vhosts suivis par l'agrégateur
@@ -885,9 +954,10 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
     report.update({
         "empty": False,
         "window": {**window, "start": start, "end": end, "step": step},
+        "coverage": coverage(sources, {**window, "start": t0 if requests < seen else start, "end": end}, seen, requests, tz),
         "totals": {"requests": requests, "ips": view["ips"], "vhosts": view["vhosts"],
                    "classes": dict(zip(CLASSES, tot_cls)), "rate_5xx": round(tot_cls[3] / requests, 4),
-                   "max_rpm": round(max_rpm, 1), "median_rpm": round(base / step_min, 1)},
+                   "max_rpm": round(max_rpm, 3), "median_rpm": round(median(total) / step_min, 3)},
         "verdict": verdict, "peaks": peaks,
         "top": {d: [[str(k), v] for k, v in top[d].most_common(25)] for d in DIMS},
         "series": {"t0": t0, "step": step, "n": n, "total": total, "cls": cls,

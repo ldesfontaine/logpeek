@@ -78,6 +78,14 @@ class CheckTests(unittest.TestCase):
             self.assertIn(part, text)
         self.assertNotIn("privee", out.stdout + out.stderr)
 
+    @unittest.skipUnless(os.path.exists("/proc/self/status"), "Linux seulement")
+    def test_memory_is_not_the_one_of_the_launcher(self):
+        path = helpers.write(os.path.join(self.tmp.name, "node1.log"), itertools.islice(gen.lines(), 50))
+        code = ("import subprocess, sys; big = bytearray(b'x') * (400 * 1024 * 1024); "
+                "subprocess.run([sys.executable, *sys.argv[1:]])")
+        out = subprocess.run([sys.executable, "-c", code, BIN, path, "--check"], capture_output=True, text=True, timeout=60)
+        self.assertLess(int(re.search(r"mémoire max\s+(\d+) Mo", out.stdout).group(1)), 200)
+
     def test_nothing_recognised(self):
         out, text = self.run_check("node1.log", [HOSTILE] * 3)
         self.assertEqual(out.returncode, 3)
@@ -144,6 +152,29 @@ class RankingTests(unittest.TestCase):
         for kept, facts in zip(*views):
             self.assertEqual((kept["slow"], kept["totals"]), (facts["slow"], facts["totals"]))
 
+    def test_periods_give_the_same_numbers_with_and_without_rollups(self):
+        """Périodes qui ne tombent pas sur des heures pleines, seules ou avec un site, une page, un nœud : résumés et lignes brutes
+        doivent donner exactement la même vue."""
+        lines = list(itertools.islice(gen.lines(per_s=0.4, sites=6), 9000))  # 6 h 15
+        views = []
+        for ratio in (0, 10 ** 9):
+            args = cli.build_parser().parse_args([helpers.write(os.path.join(self.tmp.name, f"p{ratio}.txt"), lines), "--all"])
+            report, store = cli.run_with_facets(args, gate=False)
+            self.addCleanup(store.close)
+            store.rollup_ratio = ratio
+            store.build()
+            self.assertEqual({"rlh", "rsip", "rlw"} <= store.rollups, ratio == 0)
+            t0, got = report["series"]["t0"], {}
+            for a, b in ((20, 220), (0, 50), (70, 110), (61, 179), (60, 180), (130, 375)):
+                for extra in ("", "&vhost=site1.example.com", "&vhost=site1.example.com&uri=/produit/{n}", "&uri=/produit/{n}", "&no_vhost=site1.example.com", "&node=node1"):
+                    view = store.query(parse_query(f"from={t0 + a * 60}&to={t0 + b * 60}{extra}"), budget=30)
+                    got[(a, b, extra)] = {k: view[k] for k in ("totals", "base_totals", "slow", "facets", "timeline", "causes")}
+            views.append(got)
+        for key, kept in views[0].items():
+            self.assertEqual(kept, views[1][key], key)
+        inside = [r for r in (parse_vhost_node(x, "")[0] for x in lines if "StatusCode" in x) if t0 + 20 * 60 <= r[0] < t0 + 220 * 60]
+        self.assertEqual(views[0][(20, 220, "")]["totals"]["latency"]["n"], sum(r[RT] is not None for r in inside))
+
     def test_rare_pages_are_not_ranked(self):
         slow = self.store.query(parse_query("top=50"))["slow"]
         self.assertEqual(sum(r[VHOST] == "rare.example.com" for r in self.records), 16)  # 90 s, mais 16 requêtes
@@ -177,7 +208,7 @@ class RankingTests(unittest.TestCase):
 
     def test_too_long_ranking_leaves_the_view_intact(self):
         q = parse_query("vhost=site2.example.com")
-        with mock.patch.object(latency, "slowest", side_effect=facets.sqlite3.OperationalError("interrupted")):
+        with mock.patch.object(latency, "histograms", side_effect=facets.sqlite3.OperationalError("interrupted")):
             view = self.store.query(q)
         self.assertEqual((view["partial"], view["slow"]["partial"]), (False, True))
         self.assertGreater(view["totals"]["n"], 0)

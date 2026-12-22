@@ -88,7 +88,7 @@ class Source:
             return f"{self.host}:{self.path}"
         if self.kind == "stdin":
             return "stdin"
-        return os.path.basename(self.path.rstrip("/")) or "fichier"
+        return clean(os.path.basename(self.path.rstrip("/"))) or "fichier"
 
 
 @dataclass
@@ -163,10 +163,10 @@ def parse_source(arg: str) -> Source:
         if any(ch in arg for ch in ";|&$`\n") and not os.path.exists(arg):
             raise SourceError(f"source refusée : {arg!r}")
         if not os.path.exists(arg):
-            raise SourceError(f"introuvable : {arg}")
+            raise SourceError(f"introuvable : {clean(arg)}")
         path = os.path.abspath(arg)
         node = os.path.basename(path.rstrip("/")) if os.path.isdir(path) else os.path.basename(os.path.dirname(path))
-        return Source("local", arg, node or "local", path=path)
+        return Source("local", arg, clean(node) or "local", path=path)  # un nom de dossier ou de fichier peut être piégé
     user = match.group("user")
     if user is not None and not _USER.match(user):
         raise SourceError(f"utilisateur refusé : {user!r}")
@@ -486,7 +486,7 @@ def read_file(logfile: LogFile, options: LoadOptions, sink) -> dict:
     """
     source = logfile.source
     default_vhost = vhost_from_filename(logfile.basename) or NO_VHOST
-    stats = {"name": logfile.basename, "format": None, "lines": 0, "parsed": 0, "skipped": 0,
+    stats = {"name": clean(logfile.basename), "format": None, "lines": 0, "parsed": 0, "skipped": 0,
              "min": None, "max": None, "tz": None, "blank": 0, "reasons": {}, "nodes": [], "refused": None}
     tzs: Counter = Counter()
     budget = options.budget
@@ -612,7 +612,7 @@ def _sample(lines) -> list:
 
 
 def _unread(files) -> list[dict]:
-    return [{"name": f.basename, "format": None, "lines": 0, "parsed": 0, "skipped": 0,
+    return [{"name": clean(f.basename), "format": None, "lines": 0, "parsed": 0, "skipped": 0,
              "min": None, "max": None, "tz": None, "unread": True} for f in files]
 
 

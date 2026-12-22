@@ -46,8 +46,8 @@ class PeakTests(unittest.TestCase):
         self.assertEqual(ip["label"], "203.0.113.66")
         self.assertEqual(ip["share_before"], 0)
         self.assertAlmostEqual(ip["share"], 600 / 800, places=3)
-        self.assertEqual(ip["main"], "75\u00a0% du pic")
-        self.assertEqual(ip["sub"], "0\u00a0% avant")
+        self.assertRegex(ip["main"], "^75\u00a0% du pic, [\\d\u202f]+ req$")
+        self.assertEqual(ip["sub"], "0\u00a0% avant, 0 req")
         self.assertEqual(by_kind["req"]["label"], "POST /wp-login.php")
         self.assertIn("sensible", by_kind["req"]["tags"])
         self.assertEqual(by_kind["conc"]["vhost"], "api.example.com")
@@ -66,7 +66,7 @@ class PeakTests(unittest.TestCase):
         before = {"ip": Counter({"b": 100}), "status": Counter({200: 100})}
         found = diff(peak, before, 100, 100, 1, 1)
         self.assertEqual([(f["label"], f["main"], f["sub"]) for f in found],
-                         [("a", "62\u00a0% du pic", "0\u00a0% avant")])
+                         [("a", "62\u00a0% du pic, 62 req", "0\u00a0% avant, 0 req")])
 
     def test_series_and_ui_dims(self):
         report = report_from(helpers.spike_lines(vhost=True), vhost=True)

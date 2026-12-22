@@ -28,7 +28,7 @@ _SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]{0,120}$")
 
 
 # équivalent grep des sondes les plus courantes (constante : rien ne vient des logs)
-PROBE_GREP = (r"/\.(env|git|svn|aws|ssh|htpasswd|DS_Store)|/wp-(login|config)\.php|/xmlrpc\.php|/phpmyadmin|/actuator|"
+PROBE_GREP = (r"/(\.|%2e)(env|git|svn|aws|ssh|htpasswd|DS_Store)|/id_(rsa|dsa|ecdsa|ed25519)|/wp-(login|config)\.php|/xmlrpc\.php|/phpmyadmin|/actuator|"
               r"/vendor/phpunit|/cgi-bin/|\.(sql|bak|swp)[ .?]|(\.|%2e){2}(/|%2f)")
 
 
@@ -304,25 +304,26 @@ CHECKLIST = ("systemctl status 'php*-fpm' nginx --no-pager\njournalctl -u nginx 
              "df -h\ndmesg | grep -i oom | tail")
 
 
-def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None = None, fmt: str = "combined",
+def for_view(query: dict, facets: dict, causes: list, *, logs_hint: str | None = None, fmt: str = "combined",
              sensitive: dict | None = None) -> list:
     """Actions classées (la première est l'action principale, touche ``c``)."""
     logs = logs_hint or "/var/log/nginx/access.log*"
     inc = query.get("inc") or {}
     tax = taxonomy()
     vhost = (inc.get("vhost") or [None])[0]
+    isolate = causes[0]["filter"] if causes else {}
     bot_rows = (facets.get("bot") or {}).get("rows") or []
     ip_rows = (facets.get("ip") or {}).get("rows") or []
     out: list = []
 
-    # cible = agents du filtre actif, sinon ceux du verdict
+    # cible = agents du filtre actif, sinon ceux de la première cause
     agents = list(inc.get("agent") or [])
     if not agents and inc.get("fam"):
         agents = [r["v"] for r in bot_rows if r["fam"] in inc["fam"]][:6]
     if not agents and inc.get("cls"):
         agents = [r["v"] for r in bot_rows if r["cls"] in inc["cls"]][:6]
-    if not agents and not inc and verdict.get("isolate") and verdict["isolate"].get("agent"):
-        agents = [verdict["isolate"]["agent"]]
+    if not agents and not inc and isolate.get("agent"):
+        agents = [isolate["agent"]]
 
     if agents:
         metas = {a: tax.meta(a) for a in agents}
@@ -352,7 +353,6 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
                 spoof["title"] = "Si spoof confirmé : " + spoof["title"]
                 out.append(spoof)
 
-    isolate = verdict.get("isolate") or {}
     targets = inc.get("ip") or ([isolate["ip"]] if isolate.get("ip") and not inc else [])
     nets = [n for n in map(_net, targets) if n is not None]
     if nets:
@@ -361,7 +361,7 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
     uris = inc.get("uri") or ([isolate["uri"]] if isolate.get("uri") and not inc else [])
     hits = [h["v"] for h in (sensitive or {}).get("hits") or []]
     closing = _probe_block([u for u in uris if probes.kind(u)] or hits, vhost, logs, fmt)
-    probing = bool(inc.get("probe")) or isolate.get("probe") or any(probes.rules_for([u]) for u in uris[:1])
+    probing = bool(inc.get("probe")) or isolate.get("probe") or any(h["secret"] and h["ok"] for h in (sensitive or {}).get("hits") or []) or any(probes.rules_for([u]) for u in uris[:1])
     if closing and probing:
         out.insert(0, closing)
     for uri in uris[:1] or [h for h in hits if inc.get("probe") and not closing][:1]:
@@ -373,13 +373,10 @@ def for_view(query: dict, facets: dict, verdict: dict, *, logs_hint: str | None 
     if any(s.startswith("5") for s in status) and not agents and not nets:
         out.insert(0, _observe(query, logs, fmt, "Vérifier les 5xx (backend)", extra=CHECKLIST))
 
-    if not out:
-        names = verdict.get("scenarios") or []
-        if names and names[0]["name"] == "scanner":
-            top = [_net(r["v"]) for r in ip_rows[:5]]
-            top = [n for n in top if n is not None]
-            if top:
-                out.append(_ip_block(top, logs, fmt))
+    if not out and causes and causes[0]["name"] == "scanner":
+        top = [n for n in (_net(r["v"]) for r in ip_rows[:5]) if n is not None]
+        if top:
+            out.append(_ip_block(top, logs, fmt))
     out.append(_observe(query, logs, fmt, "Vérifier le filtre actif"))
     if closing and not probing:  # sondes en bruit de fond : proposé, jamais en premier
         out.append(closing)

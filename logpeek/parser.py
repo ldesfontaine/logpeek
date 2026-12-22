@@ -28,6 +28,7 @@ import sys
 import zlib
 from functools import lru_cache
 
+from . import probes
 from .probes import TRAVERSAL
 
 TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA, VAR, RT, UT = range(11)
@@ -125,6 +126,10 @@ _SEGMENT = re.compile(r"(?<=/)(?:(\d+)|([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F
                       r"|([0-9a-fA-F]{16,}))(?=/|$)")
 
 
+# caractères que la RFC 3986 dit équivalents, encodés ou non : lettres, chiffres, « - . _ ~ »
+_PLAIN = re.compile(r"%(?:2[de]|3\d|[46][1-9a-f]|[57][0-9a]|5f|7e)", re.I)
+
+
 def _segment(match) -> str:
     return "{n}" if match.group(1) else "{uuid}" if match.group(2) else "{hex}"
 
@@ -133,14 +138,18 @@ def normalize_uri(uri: str) -> tuple[str, int]:
     """URI brute → (motif normalisé, empreinte CRC32 de la brute ou 0 si déjà normale).
 
     ``/shop/?filter_color=red&orderby=price&fbclid=x`` → ``/shop/?filter_color=*&orderby=*`` ;
-    ``/order/123/item/550e8400-e29b-41d4-a716-446655440000`` → ``/order/{n}/item/{uuid}``.
+    ``/order/123/item/550e8400-e29b-41d4-a716-446655440000`` → ``/order/{n}/item/{uuid}`` ; ``/%2eenv`` → ``/.env``.
     """
     base, sep, query = uri.partition("?")
     if "#" in base:
         base = base.partition("#")[0]
+    if "%" in base:  # une seule passe, comme le serveur : /%2eenv demande /.env, mais /%252eenv un fichier « %2eenv »
+        base = _PLAIN.sub(lambda m: chr(int(m.group()[1:], 16)), base)
     if _DIGIT.search(base):
         base = _SEGMENT.sub(_segment, base)
     out = clean(base, MAX_PATH)
+    if len(base) > MAX_PATH:  # couper ne doit pas cacher un /.env au bout d'un long chemin
+        out = clean(probes.excerpt(base, MAX_PATH) or out, MAX_PATH + 2)
     if sep:
         keys = set()
         climbs = TRAVERSAL.search(query) is not None

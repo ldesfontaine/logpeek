@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import struct
+import time
 import unittest
 
 import helpers
@@ -46,7 +47,7 @@ class ProbeTaxonomyTests(unittest.TestCase):
 
     def test_prefilter_never_hides_a_rule(self):
         samples = ("/.env /.GIT/config /.svn/x /.ssh/id_rsa /.kube/config /.DS_Store /WP-config.php /a.SQL /a.bak.gz /a.swp /backup.zip "
-                   "/dump.tar /database.7z /vendor/phpunit/x /x/eval-stdin.php /Actuator /_ignition/x /cgi-bin/x /boaform /HNAP1 "
+                   "/dump.tar /database.7z /id_rsa /server.key /ssl/privkey.pem /vendor/phpunit/x /x/eval-stdin.php /Actuator /_ignition/x /cgi-bin/x /boaform /HNAP1 "
                    "/solr/admin /server-status ${JNDI:x} %24%7bjndi /../x /%2E%2e%5cx /a..\\b /etc/passwd /wp-login.php /XMLRPC.php "
                    "/phpMyAdmin /pma/ /adminer.php /login /signin /sign-in /connexion /api/auth /api/login /administrator/").split()
         hit = set()
@@ -64,6 +65,56 @@ class ProbeTaxonomyTests(unittest.TestCase):
         self.assertTrue(probes.counts(probes.kind("/.env"), 200))
         self.assertFalse(probes.leaks("/wp-config.php"))  # exécuté par PHP : 200 vide normal
         self.assertTrue(probes.leaks("/wp-config.php.bak"))
+
+    def leaking(self, *urls):
+        return [u for u in urls if probes.leaks(normalize_uri(u)[0])]
+
+    def test_encoded_path_is_read_like_the_server_does(self):
+        """Une passe : point et lettres encodés désignent le même fichier ; doublement encodé, c'en est un autre."""
+        same = ("/%2eenv", "/.%65nv", "/%2E%65%6E%76", "/a/%2egit/config", "/%69d_rsa", "/%2eenv?x=1", "/backup%2ezip")
+        self.assertEqual(self.leaking(*same), list(same))
+        self.assertEqual({normalize_uri(u)[0] for u in same[:3]}, {"/.env"})
+        other = ("/%252eenv", "/%25%32%65env", "/%2e", "/caf%C3%A9", "/env%69ronment", "/%2fenv", "/a%20.environment", "/%zzenv", "/x?file=%2eenv", "/%2")
+        self.assertEqual(self.leaking(*other), [])
+        for u in ("/caf%C3%A9", "/a%2Fb%3Fc%23d", "/%252eenv", "/%00", "/%1b%5b31m"):  # rien d'autre n'est décodé : ni séparateur, ni contrôle
+            self.assertEqual(normalize_uri(u), (u, 0))
+
+    def test_sensitive_file_at_the_end_of_a_very_long_path(self):
+        for name in ("/.env", "/.git/config", "/dump.sql", "/id_rsa", "/server.key", "/%2eenv"):
+            for head in ("/" + "a" * 155, "/" + "a" * 170, "/a" * 100, "/" + "a" * 4000):
+                path = normalize_uri(head + name)[0]
+                self.assertTrue(probes.leaks(path), (name, len(head)))
+                self.assertTrue(path.startswith("/a") and path.endswith(name.replace("%2e", ".")), path[-30:])
+                self.assertLessEqual(len(path), 162)
+        for tail in ("/env", "/index.html", "/.gitignore", "/id_rsa.pub", "/x.environment", "/.enviable"[:4]):
+            self.assertEqual(self.leaking("/" + "a" * 170 + tail), [], tail)
+        self.assertEqual(normalize_uri("/" + "a" * 300)[0], "/" + "a" * 159 + "…")  # chemin long ordinaire : coupé comme avant
+
+    def test_private_keys_but_not_public_ones(self):
+        private = ("/id_rsa", "/cles/id_ed25519", "/ID_RSA", "/id_ecdsa", "/id_dsa", "/server.key", "/ssl/www.example.com.key", "/privkey.pem",
+                   "/ssl/private.pem", "/certs/server-key.pem", "/key.pem?dl=1")
+        self.assertEqual(self.leaking(*private), list(private))
+        public = ("/id_rsa.pub", "/id_ed25519.pub", "/public.key", "/pubkey.pem", "/gpg.key", "/apt/example-gpg.key", "/cert.pem", "/fullchain.pem", "/chain.pem", "/ca.pem",
+                  "/id_rsa_guide", "/monkey", "/keyboard.html", "/api/key", "/key/pem", "/a.keys", "/hockey.png")
+        self.assertEqual(self.leaking(*public), [])
+
+    def test_ignore_lists_are_probes_but_never_a_leak(self):
+        harmless = ("/.gitignore", "/theme/.gitignore", "/.gitignore?x=1", "/.gitattributes", "/.dockerignore", "/%2egitignore")
+        self.assertEqual(self.leaking(*harmless), [])
+        self.assertTrue(all(probes.kind(normalize_uri(u)[0]) == probes.SECRET for u in harmless))  # un scanner les demande : toujours compté
+        near = ("/.git", "/.git/config", "/.gitlab-ci.yml", "/.gitconfig", "/.git-credentials", "/.gitignore.bak", "/.gitignore/config")
+        self.assertEqual(self.leaking(*near), list(near))
+
+    def test_head_sends_no_content(self):
+        self.assertEqual([probes.served(s, m) for s, m in ((200, "GET"), (206, "GET"), (200, "POST"), (200, "HEAD"), (206, "HEAD"), (304, "GET"), (404, "GET"))],
+                         [True, True, True, False, False, False, False])
+
+    def test_hostile_path_is_classified_in_reasonable_time(self):
+        """8 Ko est la longueur maximale habituelle d'une ligne de requête : aucun motif ne doit y devenir explosif."""
+        start = time.process_time()
+        for u in ("/" + "key" * 2700 + ".pem", "/" + ".pem" * 2000 + "x", "/.key" * 1600, "/backup" * 1100, "/" + "%2e" * 2700, "/" + ".key" * 2000 + "/x", "/priv" * 1600):
+            probes.leaks(normalize_uri(u)[0])
+        self.assertLess(time.process_time() - start, 1)
 
     def test_traversal_in_query_is_flagged_without_keeping_the_value(self):
         self.assertEqual(normalize_uri("/dl?file=../../etc/passwd&v=2")[0], "/dl?file=../*&v=*")
@@ -149,17 +200,17 @@ class SilenceAndAlertTests(unittest.TestCase):
 
     def test_served_secret_is_critical_and_action_closes_it(self):
         report, view = self.view(calm() + scan(["/.env"], status=200))
-        self.assertEqual(view["verdict"]["level"], "crit")
-        self.assertTrue(view["verdict"]["line"].startswith("CAUSE ✕ 200 sur /.env"))
+        self.assertEqual(view["watch"]["rows"][0]["rule"], "leak")
+        self.assertNotIn("/.env", json.dumps(view["causes"]))  # dit une fois, dans « À regarder », jamais deux
         self.assertEqual(view["actions"][0]["id"], "block-probes")
-        self.assertIn("fuite probable", render_cli(report))
+        self.assertRegex(render_cli(report), r"200 sur /\.env \(\d+×\), à vérifier")
 
     def test_short_bruteforce_seen_on_whole_window(self):
         lines = calm() + [helpers.clf("203.0.113.66", 20 + m, k, method="POST", path="/wp-login.php", status=200, vhost=SITE)
                           for m in range(3) for k in range(40)]
         _, view = self.view(lines)
         self.assertEqual(view["sensitive"]["bf"], {"ip": "203.0.113.66", "uri": "/wp-login.php", "n": 120, "per_min": 40.0})
-        self.assertIn("brute-force /wp-login.php 40/min depuis 203.0.113.66", view["verdict"]["line"])
+        self.assertIn("brute-force /wp-login.php 40/min depuis 203.0.113.66", view["causes"][0]["cause"])
         self.assertEqual(view["actions"][0]["id"], "block-ip")
         limit = next(a for a in view["actions"] if a["id"] == "limit-uri")
         self.assertIn("rate=10r/m", limit["tabs"][1]["code"])
@@ -168,7 +219,7 @@ class SilenceAndAlertTests(unittest.TestCase):
         lines = calm() + [helpers.clf(ip, 20 + m, k, method="POST", path="/wp-login.php", status=403, vhost=SITE)
                           for m in range(3) for k in range(40) for ip in ("203.0.113.66", "2001:db8:5:6::7")]
         report, view = self.view(lines)
-        self.assertEqual(view["verdict"]["isolate"]["ip"], view["sensitive"]["bf"]["ip"])
+        self.assertEqual(view["causes"][0]["filter"]["ip"], view["sensitive"]["bf"]["ip"])
         filtered = mask_view(view)
         for ip in ("203.0.113.66", "2001:db8:5:6::7"):
             self.assertNotIn(ip, json.dumps(filtered))
@@ -221,7 +272,7 @@ class LatencyTests(unittest.TestCase):
         self.assertEqual([latency.fmt_ms(x) for x in (0, 12, 128, 1234, 12000)],
                          ["< 1 ms", "12\u00a0ms", "130\u00a0ms", "1,2\u00a0s", "12\u00a0s"])
 
-    def test_slow_backend_is_the_verdict_and_rollup_matches_facts(self):
+    def test_latency_card_and_rollup_match_facts(self):
         lines = [line for m in range(60) for k, line in enumerate(
             helpers.clf(f"198.51.100.{k + 1}", m, k, path=f"/p/{k}", vhost=SITE)
             + (" rt=2.500 urt=\"2.400\"" if 40 <= m < 50 else " rt=0.080 urt=\"0.070\"") for k in range(20))]
@@ -234,10 +285,12 @@ class LatencyTests(unittest.TestCase):
             results.append(store.query(parse_query(qs.format(t0 + 40 * 60, t0 + 50 * 60))))
         self.assertEqual(results[0]["totals"]["latency"], results[1]["totals"]["latency"])
         view = results[0]
-        self.assertIn("latence p95 2,", view["verdict"]["line"])
-        self.assertEqual(view["verdict"]["scenarios"][0]["facts"], ["temps passé dans le backend"])
+        self.assertEqual(view["causes"], [])  # la lenteur est l'affaire du bloc « À regarder », pas d'une seconde alerte
+        self.assertEqual(view["watch"]["total"], 0)  # médiane 80 ms, p95 2,5 s : sous les deux seuils
         self.assertEqual(view["kpis"][4]["id"], "latency")
-        self.assertEqual(view["kpis"][4]["level"], "warn")
+        self.assertIn("p95 2,", view["kpis"][4]["value"])
+        self.assertGreater(view["kpis"][4]["ratio"], 3)  # la hausse reste lisible au survol du chiffre
+        self.assertRegex(view["kpis"][4]["sub"], r"backend 2,\d\u00a0s$")  # et le temps passé dans le backend, à l'écran
         self.assertIn("latence médiane", render_cli(report))
 
     def test_untimed_neighbour_does_not_dilute(self):

@@ -312,7 +312,7 @@ class RollupRoutingTests(CrossFilterTests):
     keep_rollups = True
 
     def test_rollups_present(self):
-        self.assertEqual(self.store.rollups, {"r", "rh", "rip", "ripw", "ruri"})
+        self.assertEqual(self.store.rollups, {"r", "rh", "rip", "ripw", "rsip", "ruri"})
 
 
 class QueryValidationTests(unittest.TestCase):

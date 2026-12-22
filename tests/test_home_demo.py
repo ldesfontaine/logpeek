@@ -131,17 +131,16 @@ class DemoDataTests(unittest.TestCase):
         demo.cleanup("/tmp")  # refuse tout dossier qui n'est pas une démo
         self.assertTrue(os.path.isdir("/tmp"))
 
-    def test_facets_verdict_points_to_meta_bot_with_copyable_rule(self):
+    def test_facets_cause_points_to_meta_bot_with_copyable_rule(self):
         _, report, store = helpers.build_store(self.lines)
         try:
             view = store.query(cli.default_query(report, store))
         finally:
             store.close()
-        v = view["verdict"]
-        self.assertEqual(v["scenarios"][0]["name"], "crawl")
-        self.assertIn("meta-externalagent", v["line"])
-        self.assertIn("EFFETS 5xx", v["line"])
-        self.assertEqual(v["isolate"], {"agent": "meta-externalagent"})
+        cause = view["causes"][0]
+        self.assertEqual((cause["name"], cause["filter"]), ("crawl", {"agent": "meta-externalagent"}))
+        self.assertIn("meta-externalagent", cause["cause"])
+        self.assertTrue(cause["effects"].startswith("5xx "))
         self.assertEqual(view["facets"]["vhost"]["rows"][0]["v"], "boutique.example.com")
         rule = view["actions"][0]
         self.assertIn("meta-externalagent", rule["title"])
@@ -272,7 +271,7 @@ class HomeServerTests(unittest.TestCase):
         resp, data = self.request(path=f"/api/query?from={peak['start']}&to={peak['end']}",
                                   headers={"Cookie": cookie, "X-Logpeek": "1"})
         self.assertEqual(resp.status, 200)
-        self.assertIn("meta-externalagent", json.loads(data)["verdict"]["line"])
+        self.assertIn("meta-externalagent", json.loads(data)["causes"][0]["cause"])
         _, home = self.request(path="/accueil", headers={"Cookie": cookie})
         self.assertIn("Revenir à l'analyse", home)
 
@@ -404,7 +403,7 @@ class ZeroEmptyBlockTests(unittest.TestCase):
                 self.assertLessEqual(edge, 12, (cards, spans))
                 edge %= 12
             self.assertEqual(edge, 0, (cards, spans))
-        self.assertEqual(json.loads(out.stdout)[-1], [5, 3, 4, 8, 4])
+        self.assertEqual(json.loads(out.stdout)[-1], [4, 3, 5, 8, 4])
 
 
 if __name__ == "__main__":

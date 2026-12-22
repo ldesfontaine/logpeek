@@ -5,7 +5,11 @@ où écrire les captures 1280×800 de l'accueil et de l'analyse.
 """
 
 import itertools
+import json
 import os
+import re
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -38,6 +42,10 @@ OVERFLOW = """(() => {
     if (e.scrollWidth > e.clientWidth + 1 && s.display !== "inline" && s.overflowX === "visible") out.push("déborde " + e.tagName + "." + e.className + " " + e.textContent.slice(0, 40));
   }
   return out; })()"""
+
+
+def gen_json(value):
+    return repr(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
 def row(facet, text):
@@ -167,7 +175,7 @@ class BrowserJourney(unittest.TestCase):
         last = b.js("Math.max(...[...document.querySelectorAll('.facet .frow')].map((r) => r.getBoundingClientRect().bottom))")
         self.assertLessEqual(last, bar, "les 5 facettes tiennent dans 1280×800")
         self.assertEqual(b.js("[...document.fonts].filter((f) => f.status === 'loaded').length"), 4)
-        edges = b.js("['.brand', '#verdict', '#bar', '.kpi', '#tl-svg', '.facet', '#actionbar .t'].map((q) => Math.round("
+        edges = b.js("['.brand', '.watch', '#headline', '#bar', '#causes', '.kpi', '#tl-svg', '.facet', '#actionbar .t'].map((q) => Math.round("
                      "document.querySelector(q).getBoundingClientRect().left))")
         self.assertEqual(len(set(edges)), 1, edges)  # une seule arête gauche, du haut au bas
         self.shot("analysis.png")
@@ -257,7 +265,7 @@ class BrowserJourney(unittest.TestCase):
         b.wait("window.copied")
         text = b.js("window.copied")
         for part in ("## Post-mortem · 19/12/2026", "**Cause** : `scanner", "sondes: toutes", "**Codes HTTP**", "`404` : 12 req",
-                     "`/.git/config` : 3 req · aucun 2xx", "- Latence : p95", "Fermer les chemins sondés", "return 444;"):
+                     "`/.git/config` : 3 req · aucun 200", "- Latence : p95", "Fermer les chemins sondés", "return 444;"):
             self.assertIn(part, text)
         self.assertNotIn("203.0.113.9", text)  # --export-mask-ip vaut aussi pour le ticket
         self.assertIn("203.0.113.0/24", text)
@@ -318,6 +326,230 @@ class BrowserJourney(unittest.TestCase):
         self.assertIn("Formats essayés : vhost_node", b.js("document.getElementById('status').textContent"))
         self.assertEqual(b.js("document.querySelectorAll('img').length"), 0)
         self.check_page()
+
+    def open_lines(self, name, lines, facets=6):
+        self.assertIsNone(self.server.load("path", helpers.write(os.path.join(self.root, name), lines)))
+        self.browser.goto(self.server.url)
+        self.browser.wait(READY.replace("5", str(facets), 1), 40)
+
+    def test_6_watch_block_applies_the_right_filter_and_never_moves(self):
+        b = self.browser
+        spread = [gen.line(site=f"s{i % 9}.example.com", ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 20, micros="20000") for i in range(3000)]
+        self.open_lines("calm.log", spread)
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "Rien de critique")
+        self.assertIn("Aucun des 9 sites ne dépasse un seuil, sur 3\u202f000 requêtes.", b.js("document.getElementById('watch').textContent"))
+        self.assertEqual(b.js("document.querySelectorAll('.alert, #headline .ic').length"), 0)
+        self.check_page()
+
+        bad = [gen.line(site=f"e{k}.example.com", ip=f"198.51.100.{i + 1}", ts=gen.T0 + 30_000 + i * 60, micros="20000", status="502" if i < 12 + k else "200")
+               for k in range(3) for i in range(100)]
+        bad += [gen.line(site="lent.example.com", ip=f"198.51.100.{i + 1}", ts=gen.T0 + 100 + i * 60, micros="8000000") for i in range(40)]
+        bad += [gen.line(site="api.example.com", ip="203.0.113.40", ts=gen.T0 + 40_000 + i, micros="20000") for i in range(250)]
+        bad += [gen.line(site="s1.example.com", ip="203.0.113.77", ts=gen.T0 + 50_000 + i, micros="20000", status="404") for i in range(60)]
+        leak = [gen.line(site="s2.example.com", ts=gen.T0 + 60_000 + i, status=s, micros="20000", request="GET /.git/config HTTP/1.1") for i, s in enumerate(("200", "206", "404"))]
+        self.open_lines("leak.log", spread + leak)
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "s2.example.com a répondu 200 ou 206 sur /.git/config, à vérifier")
+        b.js("document.getElementById('clear').click()")
+        b.wait(f"{CHIPS}.length === 0")
+        self.assertNotRegex(b.js("document.getElementById('causes').textContent"), "200|206|config|2xx")  # le constat n'est écrit qu'à un endroit
+        self.assertEqual(b.js("document.querySelectorAll('.probe.leak').length"), 0)
+        b.click("document.querySelector('.alert')")
+        b.wait(f"JSON.stringify({CHIPS}) === {gen_json(['vhost: s2.example.com', 'sondes: à ne jamais servir', 'code: 200, 206'])}")
+        b.wait("document.querySelector('.kpi[data-kpi=volume] .v').textContent === '2 req'")
+        self.check_page()
+        self.open_lines("bad.log", spread + bad)
+        alerts = "[...document.querySelectorAll('.alert')]"
+        titles = b.js(f"{alerts}.map((a) => a.querySelector('.site').textContent + (a.classList.contains('crit') ? ' rouge' : ' orange'))")
+        self.assertEqual(titles, ["e2.example.com rouge", "e1.example.com rouge", "e0.example.com rouge", "lent.example.com rouge", "api.example.com orange"])
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "e2.example.com répond souvent en erreur")  # la première ligne
+        self.assertEqual(b.js("document.querySelector('#watch > p').textContent"), "1 autre alerte non affichée")
+        self.assertEqual(b.js("document.querySelector('.note').textContent"), "À regarder Sur tous les logs chargés, le filtre actif n'y change rien")
+        text = "document.querySelector('.alerts').textContent"
+        block = b.js(text)
+        for k, chips, volume in ((0, ["vhost: e2.example.com", "code: 5xx"], "14 req"), (3, ["vhost: lent.example.com"], "40 req"),
+                                 (4, ["vhost: api.example.com", "IP: 203.0.113.40"], "250 req")):
+            b.click(f"{alerts}[{k}]")  # remplace la période et les filtres : la vue montre les chiffres de l'alerte
+            b.wait(f"JSON.stringify({CHIPS}) === {gen_json(chips)}")
+            b.wait(f"document.querySelector('.kpi[data-kpi=volume] .v').textContent === '{volume}'")
+            self.assertEqual(b.js(f"{alerts}.map((a) => a.getAttribute('aria-pressed')).indexOf('true')"), k)
+            self.assertEqual(b.js(text), block)  # stable, et l'écran dit que le filtre n'y change rien
+            self.assertIn("le filtre actif n'y change rien", b.js("document.querySelector('.note').textContent"))
+        self.check_page()
+        b.js("location.hash = 'vhost=e2.example.com&status=404'")
+        b.goto("about:blank")
+        b.goto(self.server.url + "#vhost=e2.example.com&status=404")  # aucune requête : dit en clair, avec le filtre à retirer
+        b.wait("document.getElementById('causes').textContent.startsWith('Aucune requête pour cette combinaison.')", 40)
+        self.assertIn("Dernier filtre : + code: 404", b.js("document.getElementById('causes').textContent"))
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "e2.example.com répond souvent en erreur")
+        b.click("document.querySelector('#causes .link')")
+        b.wait(f"JSON.stringify({CHIPS}) === {gen_json(['vhost: e2.example.com'])}")
+        b.click(f"{alerts}[4]")
+        b.wait("document.querySelector('.kpi[data-kpi=volume] .v').textContent === '250 req'")
+        b.js(f"{alerts}[4].focus()")
+        b.key("Enter")  # au clavier : second appui, filtre retiré ; le focus reste sur l'alerte
+        b.wait(f"{CHIPS}.length === 0")
+        self.assertEqual(b.js(f"{alerts}.indexOf(document.activeElement)"), 4)
+        self.assertEqual(b.js("document.querySelector('.note').textContent"), "")
+        b.resize(390, 844)
+        self.assertEqual(b.js(OVERFLOW), [])
+        b.resize(1280, 800)
+
+    def test_7_two_thousand_sites_searched_and_sorted(self):
+        b = self.browser
+        evil = "<img/src=x/onerror=document.title='pirate'>"
+        lines = [gen.line(site=f"s{k}.example.com", ip=f"198.51.100.{k % 250 + 1}", ts=gen.T0 + k, micros="20000") for k in range(2000) for _ in range(2)]
+        lines += [gen.line(site="gros.example.com", ts=gen.T0 + i, micros="30000", status="500" if i < 3 else "200", ip=f"198.51.100.{i + 1}") for i in range(200)]
+        lines += [gen.line(site="lent.example.com", ts=gen.T0 + i, micros="3000000" if i % 9 == 0 else "20000", ip=f"198.51.100.{i + 1}") for i in range(30)]
+        lines += [gen.line(site="casse.example.com", ts=gen.T0 + i, micros="20000", status="500", ip=f"198.51.100.{i + 1}") for i in range(4)]
+        lines += [gen.line(site=evil, ts=gen.T0 + i, micros="20000", ip=f"198.51.100.{i + 1}") for i in range(7)]
+        self.open_lines("many.log", lines)
+        names = "[...document.querySelectorAll('.sites .fv')].map((v) => v.dataset.val)"
+        find, first = "document.querySelector('.sites .find')", "document.querySelector('.sites .fv').dataset.val"
+        before = b.js("location.hash")
+        self.assertEqual(b.js(f"{names}.length"), 5)
+        self.assertEqual(b.js(first), "gros.example.com")
+        for key, top in (("5xx", "casse.example.com"), ("p95", "lent.example.com"), ("req", "gros.example.com")):
+            b.click(f"[...document.querySelectorAll('.sites .sort')].find((x) => x.textContent.startsWith('{key}'))")
+            self.assertEqual(b.js(first), top)
+            self.assertEqual(b.js("document.querySelector('.sites .sort[aria-pressed=true]').textContent"), key + " ↓")
+            self.assertEqual(b.js("document.activeElement.textContent"), key + " ↓")  # le focus suit le bouton redessiné
+        b.click(find)
+        b.text("S199")  # casse indifférente, pendant la frappe
+        self.assertEqual(b.js("document.querySelector('.sites [role=status]').textContent"), "11 sites sur 2\u202f004")
+        self.assertEqual(b.js(f"{names}.length"), 11)
+        self.assertEqual(b.js(f"document.activeElement === {find}"), True)
+        self.assertEqual(b.js("location.hash"), before)  # la recherche ne touche pas au filtre
+        b.key("Escape")
+        self.assertEqual(b.js(f"{find}.value"), "")
+        b.text("onerror")
+        self.assertEqual(b.js(names), [evil])  # du texte, jamais interprété
+        self.assertEqual(b.js("document.querySelectorAll('img').length"), 0)
+        self.assertNotEqual(b.js("document.title"), "pirate")
+        b.key("Escape")
+        b.text("introuvable")
+        self.assertEqual(b.js("document.querySelector('.sites [role=status]').textContent"), "Aucun site ne contient « introuvable »")
+        b.key("Escape")
+        b.text("s1999.")
+        b.key("Enter")  # va au premier résultat, sans filtrer
+        self.assertEqual((b.js("document.activeElement.dataset.val"), b.js("location.hash")), ("s1999.example.com", before))
+        b.key("ArrowUp")
+        self.assertTrue(b.js(f"document.activeElement === {find}"))
+        b.key("ArrowDown")
+        b.key("Enter")
+        b.wait(f"{CHIPS}.includes('vhost: s1999.example.com')")
+        self.assertEqual(b.js(f"{find}.value"), "s1999.")  # et le filtre ne vide pas la recherche
+        self.check_page()
+        b.click("document.getElementById('clear')")
+        b.wait(f"{CHIPS}.length === 0")
+        # un filtre qui ne laisse qu'un site ne cache pas le champ : la recherche active reste visible et effaçable
+        b.js(f"{find}.focus()")
+        b.key("Escape")
+        b.text("s19")
+        b.click("[...document.querySelectorAll('.facet[data-facet=status] .fv')].find((v) => v.dataset.val === '500')")
+        b.wait(f"{CHIPS}.includes('code: 500')")
+        b.wait("document.querySelector('.sites [role=status]').textContent === 'Aucun site ne contient « s19 »'")
+        self.assertEqual(b.js(f"[{find}.value, {find}.offsetWidth > 50]"), ["s19", True])
+        self.check_page()
+        b.click(find)
+        b.key("Escape")  # effacée : les 2 sites en erreur reviennent, et le champ reste en place
+        self.assertEqual(b.js(names), ["casse.example.com", "gros.example.com"])
+        self.assertEqual(b.js(f"[{find}.value, document.activeElement === {find}]"), ["", True])
+        b.click("document.getElementById('clear')")
+        b.wait(f"{CHIPS}.length === 0")
+        b.click(find)
+        b.key("Escape")
+        # tous les sites se déroulent : au clavier la liste continue, à la souris le défilement la complète
+        b.click("document.querySelector('.sites .more')")
+        self.assertEqual(b.js(f"{names}.length"), 100)
+        b.js("[...document.querySelectorAll('.sites .fv')].pop().focus()")
+        b.key("ArrowDown")
+        self.assertEqual(b.js(f"[{names}.length, [...document.querySelectorAll('.sites .fv')].indexOf(document.activeElement)]"), [200, 100])
+        for _ in range(60):
+            if b.js(f"{names}.length") == 2004:
+                break
+            b.js("(() => { const s = document.querySelector('.sites .scroll'); s.scrollTop = s.scrollHeight; return new Promise((ok) => requestAnimationFrame(() => setTimeout(ok, 20))); })()")
+        self.assertEqual(b.js(f"new Set({names}).size"), 2004)
+        self.check_page()
+        b.resize(390, 844)
+        self.assertEqual(b.js(OVERFLOW), [])
+        self.assertGreaterEqual(b.js("Math.min(...[...document.querySelectorAll('.sites .sort, .sites .find, .sites .frow')].map((e) => e.offsetHeight))"), 36)
+        b.click("[...document.querySelectorAll('.sites .sort')].find((x) => x.textContent.startsWith('p95'))")
+        self.assertEqual(b.js(first), "lent.example.com")
+        b.resize(1280, 800)
+
+    def test_8_real_case_same_five_lines_on_screen_and_in_check(self):
+        """1 rouge, 1 × 5xx orange, 8 médianes, 6 IP dominantes, 1 scan : le scan est visible, et ``--check`` montre la même liste."""
+        evil = "<img/src=x/onerror=document.title='pirate'>\u202e\x1b[31m"
+
+        def many(site, n, start=0, ms=20, status="200"):
+            return [gen.line(site=site, ip=f"198.51.{100 + i // 250}.{i % 250 + 1}", ts=gen.T0 + (start + i) * 11, micros=str(ms * 1000), status=status) for i in range(n)]
+        lines = many("panne" + evil, 200) + many("panne" + evil, 40, 200, status="502") + many("hoquet.example.com", 700) + many("hoquet.example.com", 9, 700, status="500")
+        for k in range(8):
+            lines += many(f"lent{k}{evil}", 60, ms=int(1100 * 1.2 ** k))
+        for k in range(6):
+            lines += many(f"api{k}.example.com", 200) + [gen.line(site=f"api{k}.example.com", ip=f"203.0.113.{k + 1}", ts=gen.T0 + i * 5, micros="9000") for i in range(150 + k)]
+        lines += [gen.line(site=f"s{i % 5}{evil}", ip="203.0.113.77", ts=gen.T0 + i, micros="9000", status="404") for i in range(60)]
+        self.open_lines("reel.log", lines)
+        b = self.browser
+        cells = b.js("[...document.querySelectorAll('.alert')].map((a) => [a.classList.contains('crit') ? 'critique' : 'à surveiller', ...[...a.querySelectorAll('.nums span')].map((x) => x.textContent)])")
+        out = subprocess.run([sys.executable, os.path.join(helpers.ROOT, "bin", "logpeek"), os.path.join(self.root, "reel.log"), "--check"],
+                             capture_output=True, text=True, timeout=60).stdout
+        rows = re.findall(r"^  \d\. (critique|à surveiller) +(?:site \w+|\d+ sites)(?:, IP \d+)? +(.+)$", out, re.M)
+        self.assertEqual([(level, f"{figure}, {basis}") for level, figure, basis in cells], rows)
+        phrases = b.js("[...document.querySelectorAll('.alert')].map((a) => a.children[2].textContent)")
+        self.assertEqual(phrases, ["répond souvent en erreur", "renvoie des erreurs", "est lent", "a une IP dominante, 203.0.113.6",
+                                   "subissent un scan possible depuis 203.0.113.77"])
+        self.assertEqual(b.js("document.querySelector('#watch > p').textContent"), "12 autres alertes non affichées")
+        self.assertIn("17, dont 1 critique et 5 affichées", out)
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), b.js("document.querySelector('.alert .site').textContent") + " répond souvent en erreur")
+        # noms piégés : du texte, sans balise créée ni caractère qui retourne la ligne
+        self.assertIn("<img/src=x/onerror=", b.js("document.getElementById('headline').textContent"))
+        self.assertEqual(b.js("document.querySelectorAll('img').length"), 0)
+        self.assertFalse(b.js(r"/[\u202e\u001b]/.test(document.body.textContent + document.title)"))
+        self.assertNotEqual(b.js("document.title"), "pirate")
+        self.check_page()
+        b.click("document.querySelectorAll('.alert')[4]")  # le scan, longtemps caché, filtre bien
+        b.wait("document.querySelector('.kpi[data-kpi=volume] .v').textContent === '60 req'")
+        self.check_page()
+
+    def test_9_block_says_its_period_and_one_click_checks_the_whole_file(self):
+        lines = [gen.line(site=f"s{i % 9}.example.com", ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 120, micros="20000", status="500" if i < 400 else "200") for i in range(2160)]
+        self.open_lines("trois-jours.log", lines)  # 3 jours, tout le mal est le premier
+        b = self.browser
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "Rien de critique sur les dernières 24 h")
+        text = b.js("document.querySelector('.watch').textContent")
+        self.assertRegex(text, r"Sur les dernières 24 h, 22 déc\. 23:5\d au 23 déc\. 23:58")
+        self.assertRegex(text, r"Non contrôlé : 1\u202f43\d lignes plus anciennes, depuis le 21 déc\. 00:00\.")
+        self.check_page()
+        b.resize(390, 844)
+        self.assertEqual(b.js(OVERFLOW), [])
+        b.resize(1280, 800)
+        b.click("[...document.querySelectorAll('.left button')].find((x) => x.textContent === 'Contrôler tout le fichier')")
+        b.wait("document.readyState === 'complete' && document.querySelector('.alert') && !document.querySelector('.left')", 40)
+        self.assertRegex(b.js("document.getElementById('headline').textContent"), r"^s\d\.example\.com répond souvent en erreur$")
+        self.assertIn("Sur tout le fichier, 21 déc. 00:00 au 23 déc. 23:58", b.js("document.querySelector('.watch').textContent"))
+        self.check_page()
+
+        whole = [gen.line(site="www.example.com", ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 60, micros="20000") for i in range(600)]
+        self.open_lines("dix-heures.log", whole)  # rien n'a été laissé de côté : pas de réserve, pas de bouton
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "Rien de critique")
+        self.assertIn("Sur tout le fichier, 21 déc. 00:00–09:59", b.js("document.querySelector('.watch').textContent"))
+        self.assertFalse(b.js("!!document.querySelector('.left')"))
+
+    def test_10_sites_are_sorted_by_share_of_5xx_not_by_their_number(self):
+        def site(name, n, bad, ms=20):
+            return [gen.line(site=name, ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 30, micros=str(ms * 1000), status="503" if i < bad else "200") for i in range(n)]
+        self.open_lines("tri.log", site("beaucoup.example.com", 900, 60) + site("moitie.example.com", 40, 20, 90) + site("tout.example.com", 5, 5) + site("rien.example.com", 300, 0, 400)
+                        + site("un.example.com", 200, 2, 50) + site("zero.example.com", 100, 0, 30), facets=5)  # pic du début présélectionné : trop court pour « Les plus lents »
+        b = self.browser
+        b.click("document.getElementById('clear')")
+        b.wait("document.querySelector('.kpi[data-kpi=volume] .v').textContent === '1\u202f545 req'")
+        names = "[...document.querySelectorAll('.sites .fv')].map((v) => v.dataset.val.split('.')[0])"
+        b.click("document.querySelector('.sites .more')")
+        for key, want in (("5xx", ["tout", "moitie", "beaucoup", "un", "rien", "zero"]), ("p95", ["rien", "moitie", "un", "zero", "beaucoup", "tout"]),
+                          ("req", ["beaucoup", "rien", "un", "zero", "moitie", "tout"])):
+            b.click(f"[...document.querySelectorAll('.sites .sort')].find((x) => x.textContent.startsWith('{key}'))")
+            self.assertEqual(b.js(names), want, key)
 
 
 if __name__ == "__main__":

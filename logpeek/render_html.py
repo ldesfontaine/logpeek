@@ -1,7 +1,7 @@
 """Rendu HTML autonome : UI locale « zéro friction » et rapport exporté (même moteur JS, aucune ressource externe).
 
-Écran « 2 secondes » (1366×768, sans scroll) : verdict ``CAUSE → EFFETS`` + barre sticky de filtres en chips
-``+`` / ``−`` + 4 KPI (valeur · % du global · ×baseline) + timeline à silhouette fantôme (total en fond, trafic
+Écran « 2 secondes » : titre et bloc « À regarder » (tous les logs chargés, stables quand on filtre, voir ``watch.py``) +
+barre sticky de filtres en chips ``+`` / ``−`` + cause probable de la vue + 4 KPI (valeur · % du global · ×baseline) + timeline à silhouette fantôme (total en fond, trafic
 filtré devant) + 5 facettes cliquables (Vhosts, Bots & UA, Codes, Pages, IP / réseaux) + barre d'action unique.
 
 Parcours « 3 clics » : clic = inclure ``+`` ; bouton ``−`` ou ``Alt+clic`` = exclure ; touche ``c`` = copier la
@@ -32,6 +32,8 @@ import re
 import time
 from functools import lru_cache
 
+from . import thresholds
+from .analyzer import LIMITS, period
 from .classify import CLASSES, NON_HUMAN, UNVERIFIED
 
 PALETTE = {"ink": "#18131f", "ink-raised": "#201927", "ink-high": "#2a2132", "mauve": "#69407b",
@@ -174,7 +176,7 @@ def mask_view(view: dict) -> dict:
             cur["share"] = round(cur["share"] + (row.get("share") or 0), 4)
         ip["rows"] = sorted(merged.values(), key=lambda r: -r["n"])
     out["actions"] = [a for a in out.get("actions", []) if "ip" not in a.get("id", "") and _mask_deep(a) == a]
-    for key in ("verdict", "sensitive"):
+    for key in ("causes", "sensitive", "watch"):
         out[key] = _mask_deep(out.get(key))
     return out
 
@@ -186,18 +188,9 @@ def _tz_label(tz: int) -> str:
     return f"UTC{sign}{abs(tz) // 3600:02d}:{abs(tz) % 3600 // 60:02d}"
 
 
-MONTHS = ("janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.")
-
-
 def _period(report: dict) -> str:
-    """« 19 déc. 08:00–16:59 », heure des logs."""
-    w, tz = report.get("window") or {}, report.get("tz", 0)
-    if not w.get("start") or not w.get("end"):
-        return ""
-    a, b = time.gmtime(w["start"] + tz), time.gmtime(w["end"] + tz)
-    first = f"{a.tm_mday} {MONTHS[a.tm_mon - 1]} {a.tm_hour:02d}:{a.tm_min:02d}"
-    same = (a.tm_year, a.tm_yday) == (b.tm_year, b.tm_yday)
-    return first + ("–" if same else f" au {b.tm_mday} {MONTHS[b.tm_mon - 1]} ") + f"{b.tm_hour:02d}:{b.tm_min:02d}"
+    w = report.get("window") or {}
+    return period(w["start"], w["end"], report.get("tz", 0)) if w.get("start") and w.get("end") else ""
 
 
 def _context_line(report: dict) -> str:
@@ -264,11 +257,10 @@ def _header(report: dict, toolbar: dict | None) -> str:
             f'<div class="acts">{tools}</div></header>')
 
 
-def _verdict(report: dict) -> str:
-    v = report["verdict"]
-    level = v.get("level", "info")
-    return (f'<section class="verdict" id="verdict" aria-live="polite"><p class="vline">{_icon(level)}{_e(v["line"])}</p>'
-            '</section>')
+def _watch(report: dict) -> str:
+    """Titre et bloc « À regarder », remplis par la page dès que la base de filtres est prête."""
+    line = _e(report["verdict"]["line"]) if report.get("empty") else "Recherche de ce qu'il faut regarder…"
+    return f'<section class="watch"><h1 class="vline" id="headline">{line}</h1><div id="watch"></div></section>'
 
 
 def _refused(line: str | None) -> str:
@@ -298,10 +290,11 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
     mode = "export" if export else ("live" if toolbar and toolbar.get("live") else "static")
     data = dict(report)
     data["_ui"] = {"mode": mode, "cube": cube, "view": view, "unverified": UNVERIFIED, "classes": list(CLASSES), "icons": ICONS,
+                   "near": {"pct": LIMITS, "ms": [thresholds.P95_CRIT_MS, thresholds.MEDIAN_WARN_MS]},
+                   "limits": [["crit", thresholds.ERR_CRIT_SHARE, thresholds.ERR_CRIT_MIN], ["warn", thresholds.ERR_WARN_SHARE, thresholds.ERR_WARN_MIN]],
                    "bots": list(NON_HUMAN), "mask_ip": bool(mask_ip or (toolbar or {}).get("mask_ip")),
                    "whois": bool(toolbar)}
-    title = f"{' + '.join(report['verdict'].get('badges', []))}, logpeek"
-    body = _header(report, toolbar) + '<div id="banner" class="banner" role="status"></div>' + _verdict(report) + _unread(report)
+    body = _header(report, toolbar) + '<div id="banner" class="banner" role="status"></div>' + _watch(report) + _unread(report)
     if export:
         body += (f'<p class="banner q">Rapport figé par logpeek {_e(report.get("version"))}. Sites, bots, codes et période se '
                  'filtrent ici ; pages et IP : instantané de la vue exportée. Aucune ligne brute.</p>')
@@ -312,8 +305,10 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
   <div class="search"><input id="q" type="search" placeholder="Filtrer…  /" autocomplete="off" spellcheck="false"
     aria-label="Filtrer : vhost, bot, code, page, IP"><div id="sugg" class="sugg" role="listbox" hidden></div></div>
   <div id="chips" class="chips" aria-label="Filtres actifs"></div>
+  <span class="q note"></span>
   <button type="button" class="btn" id="clear">Effacer <kbd>⇧Esc</kbd></button>
 </div>
+<section class="causes" id="causes" aria-live="polite"></section>
 <section class="kpis" id="kpis" aria-live="polite"></section>
 <section class="tl" id="tl" aria-label="Timeline">
   <svg id="tl-svg" role="img" aria-label="Timeline : silhouette fantôme = total, devant = trafic filtré. Glisser pour choisir une période"
@@ -336,7 +331,7 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
 <meta name="referrer" content="{referrer}">
 <meta name="color-scheme" content="dark">
 {FAVICON}
-<title>{_e(title)}</title>
+<title>logpeek</title>
 <style nonce="{_e(nonce)}">{font_css()}{_CSS}</style>
 </head>
 <body>
@@ -400,12 +395,30 @@ color:var(--mauve-light);text-decoration:none}
 .refused{max-width:100%}
 .banner{color:var(--text-soft);padding-bottom:var(--s2)}
 .banner:empty{display:none}
-.verdict{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:var(--s4);align-items:start;padding:var(--s2) 0 var(--s4)}
+.watch{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--s5);padding:var(--s2) 0}
+#watch{display:contents}
+#watch>*{flex-basis:100%}
+#watch>.beside{flex:none;margin-left:auto}
 .vline{font:600 var(--t-l)/26px var(--font-display);letter-spacing:-.012em;color:var(--text);overflow-wrap:anywhere}
 .vline .ic{margin-right:var(--s2);vertical-align:2px}
-.verdict .btn{margin:-2px 0}
-.vline:has(.ic)+.vsub,.vline:has(.ic)~.vsub{padding-left:18px}
-.vsub{grid-column:1;display:flex;flex-wrap:wrap;gap:0 var(--s4)}
+.wh{display:flex;flex-wrap:wrap;gap:0 var(--s3)}
+.wh .span{color:var(--text)}
+.left{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--s3);padding-top:var(--s1);color:var(--orange-hover)}
+.alerts{list-style:none;margin:0;padding:0}
+.alert{all:unset;box-sizing:border-box;display:grid;grid-template-columns:10px minmax(0,250px) minmax(0,370px) minmax(0,220px) minmax(0,1fr);
+column-gap:var(--s3);align-items:center;width:calc(100% + 2*var(--s2));min-height:24px;margin:0 calc(-1*var(--s2));padding:0 var(--s2);
+border-radius:var(--r-ctl);cursor:pointer}
+.alert:hover,.alert[aria-pressed=true]{background:var(--ink-high)}
+.alert:focus-visible{outline:2px solid var(--mauve-light);outline-offset:-2px}
+.alert span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.alert .nums{display:contents}
+.alert .site{font-family:var(--font-mono);color:var(--text)}
+.alert .fig{color:var(--text);font-weight:600}
+.alert.crit .fig{color:var(--crit)}
+.causes{display:flex;flex-wrap:wrap;gap:0 var(--s3);padding-top:var(--s2)}
+.causes:empty{display:none}
+.causes .lead{color:var(--text)}
+.causes .link kbd{margin-left:var(--s1)}
 .probe.leak{color:var(--crit)}
 .probe[aria-pressed=true]{color:var(--text);text-decoration-color:var(--orange)}
 .fbar{position:sticky;top:0;z-index:5;display:flex;gap:var(--s2);align-items:center;flex-wrap:wrap;background:var(--ink);
@@ -431,14 +444,16 @@ background:var(--mauve);color:var(--text);font:400 var(--t-s)/18px var(--font-mo
 .fchip .pre{padding-right:0}
 .fchip .lab{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:var(--s2)}
 .fchip:focus-within{outline:2px solid var(--mauve-light);outline-offset:1px}
+.note b{font-weight:600}
+.note:empty{display:none}
 #clear{margin-right:calc(-1*var(--s3))}
 #clear.off{visibility:hidden}
-.kpis{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:var(--gut);padding:var(--s4) 0 var(--s3)}
+.kpis{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:var(--gut);padding:var(--s3) 0 var(--s2)}
 .kpi{grid-column:span 2;min-width:0}
-.kpi:first-child{grid-column:span 5}
-.kpi:nth-child(2){grid-column:span 3}
-.k5 .kpi{grid-column:span 2}
-.k5 .kpi:first-child{grid-column:span 4}
+.kpi[data-kpi=errors]{grid-column:span 4}
+.kpi:is([data-kpi=volume],[data-kpi=origins]){grid-column:span 3}
+.k5 .kpi:is([data-kpi=errors],[data-kpi=origins]){grid-column:span 3}
+.k5 .kpi[data-kpi=volume]{grid-column:span 2}
 .kpi .v{all:unset;display:block;max-width:100%;font:600 var(--t-l)/28px var(--font-display);font-variant-numeric:tabular-nums;
 letter-spacing:-.012em;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi:first-child .v{font-size:var(--t-xl);letter-spacing:-.025em}
@@ -446,8 +461,7 @@ letter-spacing:-.012em;color:var(--text);white-space:nowrap;overflow:hidden;text
 .kpi button.v:hover{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}
 .kpi button.v:focus-visible{outline:2px solid var(--mauve-light);outline-offset:1px}
 .kpi.k-crit .v{color:var(--crit)}
-.kpi .s{display:block;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kpi[data-kpi=volume] .s{white-space:normal}
+.kpi .s{display:block;color:var(--muted)}
 .tl{position:relative}
 #tl-svg{display:block;width:100%;height:116px;touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
 #tl-svg text{font:400 var(--t-xs) var(--font-mono);fill:var(--muted)}
@@ -463,6 +477,18 @@ font:400 var(--t-xs)/18px var(--font-mono);white-space:nowrap;overflow:hidden;te
 .fhead,.frow{display:grid;grid-template-columns:minmax(0,1fr) 20px 52px 56px 76px;height:24px;align-items:center;column-gap:0}
 .nox :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 52px 56px}
 .nox .frow .x,.nox .fhead .cx{display:none}
+.sites{--p95:60px;--x:72px}
+.sites.nox{--x:0px}
+.sites.untimed{--p95:0px}
+.sites :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 60px 56px var(--p95) var(--x)}
+.sites .fhead .h{align-items:center}
+.sites .frow .hot{color:var(--crit)}
+.sites .scroll{max-height:288px;overflow-y:auto}
+.find{flex:1;min-width:0;height:22px;margin-right:var(--s2);padding:0 var(--s2);color:var(--text);background:none;border:1px solid var(--line-strong);
+border-radius:var(--r-ctl);font:400 var(--t-s)/18px var(--font-sans)}
+.sort{all:unset;cursor:pointer;font:400 var(--t-xs)/20px var(--font-mono);color:var(--muted);text-align:right;white-space:nowrap;overflow:hidden}
+.sort:hover,.sort[aria-pressed=true]{color:var(--text)}
+.sort:focus-visible{outline:2px solid var(--mauve-light);border-radius:var(--r-ctl)}
 .slow :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 72px 72px 60px}
 .fv .host{color:var(--muted)}
 .fhead .h{display:flex;gap:var(--s2);min-width:0;grid-column:1/3;white-space:nowrap}
@@ -499,7 +525,7 @@ font:400 var(--t-s)/24px var(--font-mono);color:var(--text)}
 .frow:hover .who,.who:focus-visible,.who.known,.who[aria-expanded=true]{opacity:1}
 .who:hover,.who[aria-expanded=true]{color:var(--text)}
 @media (hover:none){.who{opacity:1}.fx{visibility:visible}}
-.who,.fv,.more{scroll-margin:56px 0}
+.who,.fv,.more,.tog,.sort,.find,.alert{scroll-margin:56px 0}
 .whois{padding:var(--s1) var(--s1) var(--s2);overflow-wrap:anywhere}
 .whois .org{color:var(--text);font-weight:600}
 .empty,.zero{color:var(--muted)}
@@ -535,11 +561,16 @@ background:var(--ink-high);border-radius:var(--r-ctl);pointer-events:none}
 :root{--edge:16px}
 .top{flex-wrap:wrap;gap:0 var(--s4);padding-top:var(--s2)}.top .grow{display:none}.ctx,.acts{flex-basis:100%;white-space:normal}
 .acts{margin:0 calc(-1*var(--s3));flex-wrap:wrap}.acts .btn{padding:0 var(--s3)}.acts kbd,#clear kbd,.actionbar kbd,#zgrep-btn{display:none}
-.search{flex-grow:1}.chips{order:3;flex-basis:100%}.chips:empty{display:none}
-.kpis,.k5{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:var(--s3)}.kpis .kpi,.k5 .kpi{grid-column:span 1}.kpis .kpi:first-child{grid-column:1/-1}
+.search{flex-grow:1}.chips{order:3;flex-basis:100%}.note{order:4;flex-basis:100%}#watch>.beside{flex-basis:100%}.chips:empty{display:none}
+.kpis,.k5{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:var(--s3)}.kpis.kpis .kpi.kpi{grid-column:span 1}.kpis.kpis .kpi.kpi:first-child{grid-column:1/-1}
 .grid{grid-template-columns:minmax(0,1fr);padding-bottom:68px}.grid>*{grid-column:1/-1}
 .slow :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 60px 56px 48px;height:auto;align-items:start}
 .slow .fhead .h{grid-column:1/-1;flex-wrap:wrap}.slow .fhead .h+.c{grid-column:3}.slow .fv{white-space:normal;overflow-wrap:anywhere}
+.alert{grid-template-columns:10px minmax(0,1fr);row-gap:0;padding:var(--s1) var(--s2)}.alert span{grid-column:2;white-space:normal;overflow-wrap:anywhere}
+.alert .nums{display:block}.alert .fig{margin-right:var(--s2)}
+.sites :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 50px 50px 56px}.sites.untimed :is(.fhead,.frow){grid-template-columns:minmax(0,1fr) 20px 50px 50px 0}
+.sites :is(.x,.cx){display:none}.sites .fhead{height:44px}.sites .find{height:36px}.sites .sort{line-height:44px}
+.sites .frow{height:auto;min-height:36px}.sites .fv{white-space:normal;overflow-wrap:anywhere}.sites .scroll{max-height:60vh}
 .actionbar .lvl{display:none}.actionbar .t{flex:1 1 auto}.actionbar .grow{flex:0}}
 """
 
@@ -563,7 +594,7 @@ function icon(level) {                                                      // �
   const g = sv("svg", {class: "ic g-" + level, viewBox: "0 0 10 10", "aria-hidden": "true"}); g.append(sv("path", {d})); return g;
 }
 const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "page", status: "code", method: "méthode", probe: "sondes", node: "nœud", q: "texte"};
-const PROBE_LABEL = {"*": "toutes", secret: "fichiers secrets", exploit: "failles connues", auth: "admin refusée"};
+const PROBE_LABEL = {"*": "toutes", secret: "fichiers secrets", exploit: "failles connues", auth: "admin refusée", leak: "à ne jamais servir"};
 const NO_VHOST = "—";
 const EMPTY_LABEL = {status: {"-": "sans code"}, ip: {"—": "IP non lue"}, vhost: {"—": "sans vhost"}};       // champ absent de la ligne
 const valLabel = (dim, v) => (dim === "probe" && PROBE_LABEL[v]) || (EMPTY_LABEL[dim] || {})[v] || v;
@@ -591,9 +622,23 @@ function sv(tag, attrs) {
   return e;
 }
 const nf = (v) => Math.round(v).toLocaleString("fr-FR").replace(/\s/g, "\u202f");
-function pct(s) { const p = s * 100; return (p >= 10 || p === 0 ? p.toFixed(0) : p.toFixed(1).replace(".", ",")) + "\u00a0%"; }
+const errorLevel = (errors, n) => ((UI.limits || []).find(([, share, min]) => errors >= min && errors / n >= share) || ["ok"])[0];      // comme watch.error_level
+const NEAR = UI.near || {pct: [], ms: []};
+function pct(s) {                                                           // comme analyzer.fmt_pct : jamais un seuil affiché à la place d'une part voisine
+  const p = s * 100, near = NEAR.pct.filter((t) => Math.abs(p - t) > 1e-9 && Math.abs(p - t) < 1);
+  if (p > 0 && p < 0.05) return "< 0,1\u00a0%";
+  let d = (p >= 10 && !near.length) || p === 0 ? 0 : 1;
+  while (d < 6 && near.some((t) => +p.toFixed(d) === t)) d++;
+  return p.toFixed(d).replace(".", ",") + "\u00a0%";
+}
+const share = (k, n) => pct(n ? k / n : 0) + " (" + nf(k) + ")";             // jamais une part sans son nombre de requêtes
+function rpm(v) { if (v > 0 && v < 0.1) return "< 0,1"; return v >= 10 || v === Math.round(v) ? nf(v) : v.toFixed(1).replace(".", ",").replace(/,0$/, ""); }      // comme analyzer.fmt_rpm
 function dur(ms) {                                                          // comme latency.fmt_ms
   if (ms < 1) return "< 1\u00a0ms";
+  if (NEAR.ms.some((t) => ms < t && durText(ms) === durText(t))) { const u = ms >= 9950 ? 1000 : ms >= 1000 ? 100 : 10; ms = Math.floor(ms / u) * u; }
+  return durText(ms);
+}
+function durText(ms) {
   if (ms >= 995) return (ms / 1000).toFixed(ms >= 9950 ? 0 : 1).replace(".", ",") + "\u00a0s";
   return (ms < 100 ? ms.toFixed(0) : String(Math.round(ms / 10) * 10)) + "\u00a0ms";
 }
@@ -629,6 +674,7 @@ function fallbackCopy(text, b) {
 let st = {inc: {}, exc: {}, from: null, to: null, q: "", net: "ip"};
 let order = [];                 // LIFO des chips : "inc|dim|val", "exc|dim|val", "time", "q"
 const undoStack = [];
+let WATCH = (UI.view || {}).watch || null;                                   // « À regarder » : toute la période, jamais la vue
 let R = null, seq = 0, pollTimer = 0, sortBy = "base";
 const open = {facets: {}, fams: {}, slow: null};
 let panelState = null;          // {action, tab}
@@ -743,6 +789,7 @@ async function fetchApi() {
   if (!res.ok) { toast("" + (data.error || "requête refusée")); return; }
   if (data.partial) { banner("Résultat partiel (budget 1,5 s dépassé) : affine (vhost, bot ou plage)"); return; }
   banner(data.truncated ? "Base pleine (4 Go) : vue tronquée" : "");
+  if (data.watch && JSON.stringify(data.watch) !== JSON.stringify(WATCH)) WATCH = data.watch;
   R = data; renderAll();
 }
 
@@ -798,7 +845,7 @@ function localQuery() {
   for (const i of ref) for (let k = 0; k < 5; k++) bcls[k] += tl[i][k];
   const wMin = (b - a + 1) * STEP / 60, bMin = ref.length * STEP / 60;
   const ratio = (x, y) => (!selected || !bMin) ? null : (y === 0 ? (x ? Infinity : null) : (x / wMin) / (y / bMin));
-  const sorted = [...series].sort((x, y) => x - y), med = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+  const sorted = series.slice(a, b + 1).sort((x, y) => x - y), mid = Math.floor(sorted.length / 2), med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
   const maxRpm = Math.max(0, ...series.slice(a, b + 1)) / (STEP / 60);
   const baseLabel = selected ? (ref.length ? (bMin >= 60 && bMin % 30 === 0 ? bMin / 60 + " h" : bMin + " min") + " " + side : "sans période de référence") : "médiane de la fenêtre";
   let bots = 0;
@@ -817,8 +864,8 @@ function localQuery() {
   const facets = {};
   {
     const {m, bm, tot} = group(["vhost"], (c) => c[1]), per = new Map(), pv = pred(new Set(["vhost"]));
-    for (const c of cells) if (c[0] >= a && c[0] <= b && pv(c)) { const r = per.get(c[1]) || [0, 0, 0, 0, 0]; r[c[4]] += c[5]; per.set(c[1], r); }
-    facets.vhost = {total: tot, rows: [...m].sort((x, y) => y[1] - x[1]).slice(0, 15).map(([k, v]) => ({v: C.vhosts[k], n: v, b: selected ? bm.get(k) || null : null, share: tot ? v / tot : 0, cls: per.get(k)}))};
+    for (const c of cells) if (c[0] >= a && c[0] <= b && c[4] === 3 && pv(c)) per.set(c[1], (per.get(c[1]) || 0) + c[5]);
+    facets.vhost = {total: tot, rows: [...m].sort((x, y) => y[1] - x[1]).map(([k, v]) => ({v: C.vhosts[k], n: v, b: selected ? bm.get(k) || null : null, share: tot ? v / tot : 0, c5: per.get(k) || 0}))};
   }
   if (!C.fallback) {
     const {m, bm, tot} = group(["cls", "fam", "agent", "ua"], (c) => c[2] + "|" + c[3]);
@@ -832,23 +879,20 @@ function localQuery() {
   facets.uri = {total: tops.total, rows: tops.uri, note: "instantané"};
   facets.ip = {total: tops.total, rows: tops.ip, note: "instantané"};
   const sh5 = n ? cls[3] / n : 0, b5 = bn ? bcls[3] / bn : null;
-  const lvl5 = sh5 >= 0.05 ? "crit" : sh5 >= 0.01 ? "warn" : "ok";
+  const lvl5 = errorLevel(cls[3], n);
   const xv = ratio(n, bn), xr = selected && bMin && bn ? maxRpm / (bn / bMin) : (med ? maxRpm / (med / (STEP / 60)) : null);
   const kpis = [
-    {id: "errors", title: "Erreurs", value: pct(sh5) + " de 5xx", level: lvl5, click: {status: "5xx"}, sub: "4xx " + pct(n ? cls[2] / n : 0), ratio_label: b5 ? fx(sh5 / b5) + " vs " + baseLabel : ""},
-    {id: "rate", title: "Débit", value: nf(maxRpm) + " req/min", level: "info", sub: "au pic, médiane " + nf(med / (STEP / 60)), ratio_label: xr === null ? "" : fx(xr) + " vs " + (selected && bn ? baseLabel : "médiane")},
-    {id: "volume", title: "Volume", value: nf(n) + " req", level: "info", sub: g && n < g ? pct(n / g) + " du total" : "", ratio_label: xv === null ? "" : fx(xv) + " vs " + baseLabel},
-    {id: "origins", title: "Origines", value: nf(D.totals.ips || 0) + " IP", level: "info", click: {cls: "bot-*"}, alt_click: {cls: "human-*"}, sub: C.fallback ? "bots : base en préparation" : pct(n ? bots / n : 0) + " bots", ratio_label: ""},
+    {id: "errors", title: "Erreurs", value: pct(sh5) + " de 5xx", level: lvl5, click: {status: "5xx"}, sub: nf(cls[3]) + " sur " + nf(n) + " req, 4xx : " + share(cls[2], n), ratio_label: b5 ? fx(sh5 / b5) + " vs " + baseLabel : ""},
+    {id: "rate", title: "Débit", value: rpm(maxRpm) + " req/min", level: "info", sub: "au pic, médiane " + rpm(med / (STEP / 60)), ratio_label: xr === null ? "" : fx(xr) + " vs " + (selected && bn ? baseLabel : "médiane")},
+    {id: "volume", title: "Volume", value: nf(n) + " req", level: "info", sub: g && n < g ? pct(n / g) + " des " + nf(g) + " req" : "", ratio_label: xv === null ? "" : fx(xv) + " vs " + baseLabel},
+    {id: "origins", title: "Origines", value: nf(D.totals.ips || 0) + " IP", level: "info", click: {cls: "bot-*"}, alt_click: {cls: "human-*"}, sub: C.fallback ? "bots : base en préparation" : pct(n ? bots / n : 0) + " bots (" + nf(bots) + " req)", ratio_label: ""},
   ];
   if (lvl5 === "ok") kpis.unshift(kpis.splice(1, 1)[0]);
   const peaks = (D.peaks || []).map((p) => ({id: p.id, a: p.a, b: p.b, label: p.label, level: p.level}));
   const view = UI.view;
-  let verdict;
-  if (!n) verdict = {level: "info", line: "Aucune requête pour cette combinaison", empty: true};
-  else verdict = {level: D.verdict.level === "info" ? "info" : D.verdict.level, line: D.verdict.line, facts: "Verdict du rapport complet. Cette vue : " + pct(g ? n / g : 0) + " du trafic."};
   return {local: true, ignored: [...ignored], window: {a, b, selected, from: tsOf(a), to: tsOf(b + 1), label: span(a, b)},
     baseline: {label: baseLabel, a: ref.length ? Math.min(...ref) : null, b: ref.length ? Math.max(...ref) : null},
-    totals: {n, cls, global_n: g}, timeline: {cls: tl, ghost, peaks, global_peaks: peaks}, facets, verdict, kpis,
+    totals: {n, cls, global_n: g}, timeline: {cls: tl, ghost, peaks, global_peaks: peaks}, facets, kpis,
     actions: (view && view.actions) || [], unverified: UI.unverified};
 }
 function frozenTops() {
@@ -883,37 +927,84 @@ function refWindow(a, b) {
 // ------------------------------------------------------------------ rendu
 function renderAll() {
   if (!R) return;
-  renderVerdict(); renderChips(); renderKpis(); draw(); renderFacets(); renderActionBar();
+  renderWatch(); renderChips(); renderCauses(); renderKpis(); draw(); renderFacets(); renderActionBar();
   if (panelState) renderPanel();
 }
-function renderVerdict() {
-  const box = $("verdict"), v = R.verdict || {}, level = v.severity || v.level || "info"; box.replaceChildren();
-  const line = el("p", "vline", icon(level), v.headline || v.line || "");
-  box.append(line);
-  if (v.isolate && !Object.entries(v.isolate).every(([d, x]) => (st.inc[d] || []).includes(x))) {
-    const b = btn("btn edge", "Isoler ", isolate, "Appliquer le filtre du verdict"); b.append(el("kbd", null, "↵")); box.append(b);
+const only = (f, neg) => Object.fromEntries(Object.entries(f).filter(([d]) => d.startsWith("no_") === neg).map(([d, l]) => [neg ? d.slice(3) : d, l]));
+const alertState = (a) => ({inc: only(a.filter, false), exc: only(a.filter, true), from: null, to: null, q: "", net: st.net});
+const alertOn = (a) => qsOf(st) === qsOf(alertState(a));
+function applyAlert(a) {                                                    // remplace les filtres : la vue montre alors les chiffres de l'alerte
+  if (alertOn(a)) { clearAll(); return; }
+  commit(() => { st = JSON.parse(JSON.stringify(alertState(a))); order = ["inc", "exc"].flatMap((side) => Object.entries(st[side]).flatMap(([d, l]) => l.map((v) => side + "|" + d + "|" + v))); });
+}
+let watchShown = null;
+const cover = D.coverage || {whole: true};
+function leftOut() {                                                        // ce que le bloc n'a pas contrôlé, et le clic qui contrôle tout
+  if (cover.whole) return null;
+  const older = WATCH.truncated ? cover.older : cover.seen - WATCH.n;
+  const what = [older ? nf(older) + (older > 1 ? " lignes plus anciennes" : " ligne plus ancienne") : "",
+    cover.unread ? nf(cover.unread) + (cover.unread > 1 ? " fichiers plus anciens" : " fichier plus ancien") : "",
+    cover.failed ? nf(cover.failed) + (cover.failed > 1 ? " sources ou fichiers illisibles" : " source ou fichier illisible") : ""].filter(Boolean).join(" et ");
+  const p = el("p", "left", cover.cut ? "Lecture arrêtée par --max-lines : la suite n'est pas contrôlée." : "Non contrôlé : " + what + (cover.first ? ", depuis le " + cover.first : "") + ".");
+  const form = $("refresh-form");
+  if (form && !cover.cut && (cover.older || cover.unread)) p.append(btn("btn edge", "Contrôler " + cover.everything, (ev) => {
+    const whole = el("input"); whole.type = "hidden"; whole.name = "whole"; whole.value = "1"; form.append(whole);
+    ev.currentTarget.disabled = true; ev.currentTarget.textContent = "Lecture…"; form.requestSubmit();
+  }, "Relit " + cover.everything + ", sans limite de temps"));
+  return p;
+}
+function renderWatch() {
+  const head = $("headline"), box = $("watch"), w = WATCH;
+  if (!w) {
+    head.textContent = R.local && MODE === "live" && !UI.disabled ? "Recherche de ce qu'il faut regarder…" : "Alertes indisponibles sans la base de filtres"; return;
   }
-  const sub = el("div", "vsub");
-  if (v.detail) sub.append(el("span", null, v.detail));
-  const botish = (v.scenarios || []).some((s) => s.unverified) || ["cls", "fam", "agent", "ua"].some((d) => st.inc[d]);
-  if (botish) { const t = el("span", "q", unverShort()); t.title = R.unverified || UI.unverified; sub.append(t); }
-  if (!v.headline && v.facts) sub.append(el("span", "q", v.facts));
-  for (const o of v.also_headlines || []) sub.append(el("span", null, "Aussi : " + o.charAt(0).toLowerCase() + o.slice(1) + "."));
-  const pt = probeTag(); if (pt) sub.append(pt);
-  if (R.ignored && R.ignored.length) sub.append(el("span", "warn-l", "Filtres non appliqués ici : " + R.ignored.join(", ")));
-  if (v.empty || (R.totals && R.totals.n === 0)) {
+  if (watchShown !== w) {                                                   // reconstruit seulement si les logs ont changé : le focus reste en place
+    watchShown = w;
+    if (w.n === cover.seen && !cover.unread && !cover.cut && !cover.failed) { cover.whole = true; cover.on = "sur " + cover.everything; }      // barres entières : tout y était
+    const first = w.rows[0], rest = w.total - w.rows.length, crit = w.crit - w.rows.filter((a) => a.level === "crit").length;
+    head.replaceChildren(...(first ? [icon(first.level), first.title] : ["Rien de critique" + (w.truncated ? " sur la partie chargée" : cover.whole ? "" : " " + cover.on)]));
+    document.title = head.textContent + ", logpeek";
+    const list = el("ol", "alerts");
+    for (const a of w.rows) {
+      const b = btn("alert " + a.level, null, () => applyAlert(a), a.label + " " + a.phrase + ". Clic : filtrer, second clic : tout");
+      b.append(icon(a.level), el("span", "site", a.label), el("span", null, a.phrase), el("span", "nums", el("span", "fig", a.figure), el("span", null, a.basis)));
+      list.append(el("li", null, b));
+    }
+    const span = el("span", "span", cover.on ? cover.on.charAt(0).toUpperCase() + cover.on.slice(1) + ", " + cover.period : "");
+    const sites = w.sites > 1 ? "Aucun des " + nf(w.sites) + " sites ne dépasse un seuil, sur " : "Aucun seuil dépassé, sur ";
+    box.replaceChildren(el("div", first ? "wh beside" : "wh", first ? el("h2", null, "À regarder") : el("span", null, sites + nf(w.n) + " requêtes."), span), list);
+    const left = leftOut(); if (left) box.append(left);
+    if (rest) box.append(el("p", "q", nf(rest) + (rest > 1 ? " autres alertes non affichées" : " autre alerte non affichée") + (crit ? ", dont " + nf(crit) + " critique" + (crit > 1 ? "s" : "") : "")));
+  }
+  const note = document.querySelector(".note"); note.replaceChildren();
+  if (order.length) note.append(el("b", null, "À regarder"), " Sur tous les logs chargés, le filtre actif n'y change rien");
+  box.querySelectorAll(".alert").forEach((b, k) => b.setAttribute("aria-pressed", String(alertOn(w.rows[k]))));
+}
+const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
+function renderCauses() {                                                   // ce qui explique la vue affichée : ni gravité, ni titre
+  const box = $("causes"), all = R.causes || [], c = all[0]; box.replaceChildren();
+  if (R.totals && R.totals.n === 0) {
     const last = order[order.length - 1];
-    if (last) sub.append(el("span", "q", "Dernier filtre : " + chipName(last)), btn("link", "Retirer (Esc)", () => removeLast()));
+    box.append(el("span", "lead", "Aucune requête pour cette combinaison."));
+    if (last) box.append(el("span", "q", "Dernier filtre : " + chipName(last)), btn("link", "Retirer (Esc)", () => removeLast()));
   }
-  if (sub.childNodes.length) box.append(sub);
+  if (c) {
+    box.append(el("span", "lead", "Vue : " + lower(c.headline) + "."), el("span", null, c.detail));
+    if (!Object.entries(c.filter).every(([d, x]) => (st.inc[d] || []).includes(x))) { const b = btn("link", "Isoler", isolate, "Ajouter le filtre de cette cause"); b.append(el("kbd", null, "↵")); box.append(b); }
+  }
+  if (all.some((s) => s.unverified) || ["cls", "fam", "agent", "ua"].some((d) => st.inc[d])) { const t = el("span", "q", "UA non vérifié."); t.title = R.unverified || UI.unverified; box.append(t); }
+  for (const o of all.slice(1, 3)) box.append(el("span", null, "Aussi : " + lower(o.headline) + "."));
+  if (!R.causes && D.verdict.line) box.append(el("span", "q", "Rapport complet : " + D.verdict.line));
+  const pt = probeTag(); if (pt) box.append(pt);
+  if (R.ignored && R.ignored.length) box.append(el("span", "warn-l", "Filtres non appliqués ici : " + R.ignored.join(", ")));
 }
 const probesSeen = () => (R.sensitive ? R.sensitive.probes : R.local ? D.probes : null) || null;
 const topProbes = () => (R.sensitive ? R.sensitive.hits : ((D.probes || {}).paths || []).map(([v, n, ok, leak]) => ({v, n, ok, secret: leak}))) || [];
 function probeTag() {                                                      // absent s'il n'y a aucune sonde
   const p = probesSeen(), on = (st.inc.probe || []).includes("*");
   if (!p || !p.n) return null;
-  const leak = topProbes().find((h) => h.secret && h.ok), s = p.n > 1 ? "s" : "";
-  const text = nf(p.n) + " sonde" + s + (p.ips ? " depuis " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP" : "") + (p.ok ? ", " + nf(p.ok) + " en 2xx" : "");
+  const leak = !WATCH && topProbes().find((h) => h.secret && h.ok), s = p.n > 1 ? "s" : "";
+  const text = nf(p.n) + " sonde" + s + (p.ips ? " depuis " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP" : "") + (leak ? ", " + nf(leak.ok) + " réponses 200 ou 206 sur " + leak.v + ", à vérifier" : "");      // sinon « À regarder » le dit déjà
   const tip = "Chemins sensibles visés : " + topProbes().slice(0, 5).map((h) => h.v + " ×" + nf(h.n)).join(", ");
   if (R.local) { const t = el("span", "probe" + (leak ? " leak" : ""), text); t.title = tip; return t; }     // vue figée : pas de filtre
   const b = btn("link probe" + (leak ? " leak" : ""), text, () => addFilter("probe", "*", false), tip + ". Clic : " + (on ? "retirer le filtre" : "voir seulement les sondes"));
@@ -928,7 +1019,7 @@ function chipName(key) {
   return (side === "exc" ? "− " : "+ ") + DIM_LABEL[dim] + ": " + valLabel(dim, v.join("|"));
 }
 function isolate() {
-  const f = R && R.verdict && R.verdict.isolate;
+  const f = R && R.causes && R.causes[0] && R.causes[0].filter;
   if (!f) return;
   commit(() => { for (const [dim, v] of Object.entries(f)) { const l = st.inc[dim] = st.inc[dim] || []; if (!l.includes(v)) { l.push(v); order.push("inc|" + dim + "|" + v); } } });
 }
@@ -1035,7 +1126,7 @@ function idxAt(ev) {
 function readout(i) {
   svg.closest(".tl").classList.add("reading");
   const v = R.timeline.cls[i], t = v.reduce((s, x) => s + x, 0), g = R.timeline.ghost[i] || 0, m = STEP / 60;
-  $("readout").textContent = dm(tsOf(i)) + " " + span(i, i) + "   " + nf(t / m) + " req/min" + (g > t ? " sur " + nf(g / m) : "") + (t ? HCLS.map((c, k) => (v[k] ? "   " + c + " " + pct(v[k] / t) : "")).join("") : "");
+  $("readout").textContent = dm(tsOf(i)) + " " + span(i, i) + "   " + rpm(t / m) + " req/min" + (g > t ? " sur " + rpm(g / m) : "") + (t ? HCLS.map((c, k) => (v[k] ? "   " + c + " " + share(v[k], t) : "")).join("") : "");
 }
 const peaksShown = () => (R.timeline.peaks && R.timeline.peaks.length ? R.timeline.peaks : R.timeline.global_peaks || []);
 const peakAt = (i) => peaksShown().find((p) => i >= p.a && i <= p.b) || null;
@@ -1070,10 +1161,10 @@ function drawPeaks(max, y) {                                                // p
   let used = [], peaks = peaksShown().slice(0, 9);
   if (!peaks.length) {                                                      // aucun pic : l'échelle se lit sur le maximum
     const i = sums.indexOf(Math.max(...sums)); if (!sums[i]) return;
-    const t = sv("text", {x: Math.max(60, Math.min(W - 60, (i + 0.5) * bw)), y: 14, "text-anchor": "middle"}); t.textContent = "max " + nf(sums[i] / m) + " req/min"; svg.append(t); return;
+    const t = sv("text", {x: Math.max(60, Math.min(W - 60, (i + 0.5) * bw)), y: 14, "text-anchor": "middle"}); t.textContent = "max " + rpm(sums[i] / m) + " req/min"; svg.append(t); return;
   }
   peaks.forEach((p, k) => {
-    const x0 = p.a * bw, x1 = (p.b + 1) * bw, top = nf(Math.max(...sums.slice(p.a, p.b + 1)) / m);
+    const x0 = p.a * bw, x1 = (p.b + 1) * bw, top = rpm(Math.max(...sums.slice(p.a, p.b + 1)) / m);
     for (const label of ["Pic " + (k + 1) + ", " + top + " req/min", String(k + 1)]) {
       const len = label.length * 6.7 + 8, left = x0 - len >= 0;
       const a = left ? x0 - len : x1, b = a + len;
@@ -1091,10 +1182,10 @@ function drawPeaks(max, y) {                                                // p
 }
 
 // ------------------------------------------------------------------ facettes
-const FACETS = [                                                          // rang 1 : 5 / 3 / 4, rang 2 : 8 / 4 (coupure commune à 8)
+const FACETS = [                                                          // rang 1 : 4 / 3 / 5, rang 2 : 8 / 4
   {id: "bot", title: "Bots et agents", dim: "agent", none: "tous absents avant"},
   {id: "status", title: "Codes", dim: "status", none: "tous absents avant"},
-  {id: "vhost", title: "Vhosts", dim: "vhost", none: "tous absents avant"},
+  {id: "vhost", title: "Vhosts", dim: "vhost"},
   {id: "uri", title: "Pages", dim: "uri", none: "toutes absentes avant",
     tip: "Les adresses qui ne diffèrent que par un numéro ou un paramètre comptent pour une seule page : /produit/12?page=2 et /produit/98?page=7 donnent /produit/{n}?page=*"},
   {id: "ip", title: "IP", dim: "ip", none: "toutes absentes avant"},
@@ -1134,6 +1225,7 @@ function facetCard(f) {
   const data = (R.facets || {})[f.id] || {rows: [], total: 0};
   if (!(data.rows || []).length) return null;                    // zéro bloc vide
   if ((f.id === "vhost" || f.id === "ip") && data.rows.length === 1 && data.rows[0].v === NO_VHOST) return null;       // log sans vhost : rien à comparer
+  if (f.id === "vhost") return sitesCard(data);
   const card = el("section", "facet");
   card.dataset.facet = f.id;
   const limit = open.facets[f.id] ? 50 : 5;
@@ -1171,6 +1263,54 @@ function facetCard(f) {
   }
   if (rows.length > 5) body.append(btn("more", open.facets[f.id] ? "Réduire" : (rows.length - 5) + (rows.length > 6 ? " autres" : " autre"), () => { open.facets[f.id] = !open.facets[f.id]; renderFacets(); }));
   card.append(body);
+  return card;
+}
+// Vhosts : tous les sites de la vue, cherchés et triés dans la page. Ni la recherche ni le tri ne touchent aux filtres.
+const SITE_STEP = 100;                                                      // lignes ajoutées à la fois : 2 000 sites ne figent pas la page
+const SITE_SORTS = [["n", "req", "requêtes", (r) => r.n], ["c5", "5xx", "part de 5xx", (r) => r.c5 / r.n], ["p95", "p95", "p95 (±12 %)", (r) => (r.p95 === null || r.p95 === undefined ? -1 : r.p95)]];
+let siteSort = "n", siteShown = SITE_STEP, siteTop = 0;
+const siteFind = el("input", "find"); siteFind.type = "search"; siteFind.placeholder = "Chercher un site"; siteFind.maxLength = 120; siteFind.dataset.keep = "find";
+siteFind.setAttribute("aria-label", "Chercher un site, sans changer le filtre"); siteFind.spellcheck = false; siteFind.autocomplete = "off";
+function repaintSites() { siteShown = SITE_STEP; siteTop = 0; renderFacets(); }
+function sortSites(key) { siteSort = key; repaintSites(); }
+siteFind.addEventListener("input", repaintSites);
+siteFind.addEventListener("keydown", (ev) => {
+  if (ev.key === "ArrowDown" || ev.key === "Enter") { ev.preventDefault(); const f = document.querySelector(".sites .fv"); if (f) f.focus(); }
+  else if (ev.key === "Escape" && !ev.shiftKey && !ev.metaKey) { ev.preventDefault(); ev.stopPropagation(); if (siteFind.value) { siteFind.value = ""; repaintSites(); } else siteFind.blur(); }
+});
+// selon les sites du log, pas ceux de la vue : le champ ne disparaît pas quand un filtre raccourcit la liste, une recherche reste donc effaçable
+const canFind = () => !!siteFind.value || Math.max((R.totals || {}).vhosts_total || (C.vhosts || []).length, (((R.facets || {}).vhost || {}).rows || []).length) > 5;
+const hasTimes = (rows) => rows.some((r) => r.p95 !== null && r.p95 !== undefined);
+function siteRow(r) {
+  const x = ratioOf(r), s5 = el("span", "p" + (errorLevel(r.c5, r.n) === "crit" ? " hot" : ""), pct(r.c5 / r.n)), p95 = el("span", "p", r.p95 === null || r.p95 === undefined ? "" : dur(r.p95));
+  if (r.c5) s5.title = nf(r.c5) + " sur " + nf(r.n) + " requêtes";
+  const row = frow("vhost", r.v, valLabel("vhost", r.v), r, {cells: [el("span", "n", nf(r.n)), s5, p95, el("span", "x" + (x !== null && x >= 10 ? " up" : ""), fx(x))]});
+  row.firstChild.title = r.v + ", " + pct(r.share || 0) + " des requêtes (" + nf(r.n) + "). Clic : inclure, Alt+clic ou − : exclure";
+  return row;
+}
+function sitesCard(data) {
+  const all = data.rows, card = el("section", "facet sites"), title = el("div", "h", el("h2", null, "Vhosts")), timed = hasTimes(all), find = siteFind.value.trim().toLowerCase();
+  const by = (SITE_SORTS.find(([k]) => k === siteSort && (k !== "p95" || timed)) || SITE_SORTS[0]), name = (v) => valLabel("vhost", v).toLowerCase();
+  const rows = (find ? all.filter((r) => name(r.v).includes(find)) : [...all]).sort((p, q) => by[3](q) - by[3](p) || q.n - p.n || (p.v < q.v ? -1 : 1));
+  const wide = !!(find || open.facets.vhost), compared = all.some((r) => ratioOf(r) !== null);
+  card.dataset.facet = "vhost"; card.classList.toggle("nox", !compared); card.classList.toggle("untimed", !timed);
+  if (canFind()) title.append(siteFind);
+  const head = el("div", "fhead", title);
+  for (const [k, lab, tip] of SITE_SORTS) {
+    if (k === "p95" && !timed) { head.append(el("span")); continue; }      // aucune durée dans les logs : ni colonne ni tri
+    const b = btn("sort", lab + (k === by[0] ? " ↓" : ""), () => sortSites(k), "Trier par " + tip); b.dataset.keep = "sort-" + k; b.setAttribute("aria-pressed", String(k === by[0])); head.append(b);
+  }
+  const cx = el("span", "c cx", "avant"); if (compared) cx.title = "Débit comparé à la période de référence (" + R.baseline.label + ")";
+  head.append(cx);
+  const body = el("div", "rows" + (wide ? " scroll" : ""));
+  const grow = (to) => { for (const r of rows.slice(body.childElementCount, to)) body.append(siteRow(r)); };
+  grow(wide ? siteShown : 5);
+  card.grow = () => { if (!wide || siteShown >= rows.length) return false; siteShown += SITE_STEP; grow(siteShown); return true; };
+  if (wide) body.addEventListener("scroll", () => { siteTop = body.scrollTop; if (body.scrollTop + body.clientHeight > body.scrollHeight - 200) card.grow(); });
+  card.append(head, body);
+  const count = (n) => nf(n) + (n > 1 ? " sites" : " site");
+  if (find) { const s = el("p", "q", rows.length ? count(rows.length) + " sur " + nf(all.length) : "Aucun site ne contient « " + siteFind.value.trim() + " »"); s.setAttribute("role", "status"); card.append(s); }
+  else if (all.length > 5) { const b = btn("more", wide ? "Réduire" : "Voir les " + count(all.length), () => { open.facets.vhost = !wide; repaintSites(); }); b.dataset.keep = "more"; card.append(b); }
   return card;
 }
 function botGroups(data) {
@@ -1234,16 +1374,18 @@ function facetSpans(ids) {                                                 // la
     return ids.includes("uri") && ids.includes("ip") ? [...rest.slice(0, -2), 5, 4, 3] : [...rest, 12];
   }
   const up = ids.filter((d) => d !== "uri" && d !== "ip"), low = ids.length - up.length;
-  const first = up.length === 3 ? [5, 3, 4] : up.length === 2 ? (up[0] === "status" ? [4, 8] : [8, 4]) : up.map(() => 12);
+  const first = up.length === 3 ? [4, 3, 5] : up.length === 2 ? (up[0] === "status" ? [4, 8] : [8, 4]) : up.map(() => 12);
   return [...first, ...(low === 2 ? [8, 4] : low === 1 ? [12] : [])];
 }
 function renderFacets() {
-  const box = $("facets");
+  const box = $("facets"), kept = document.activeElement && document.activeElement.dataset.keep;
   const focus = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("fv") ? [document.activeElement.dataset.dim, document.activeElement.dataset.val, document.activeElement.closest(".facet").dataset.facet] : null;
   const cards = FACETS.map(facetCard).filter(Boolean), slow = slowCard();
   if (slow) cards.splice(cards.length && cards[cards.length - 1].dataset.facet === "node" ? -1 : cards.length, 0, slow);
   for (const [i, span] of facetSpans(cards.map((c) => c.dataset.facet)).entries()) cards[i].classList.add("s" + span);
   box.replaceChildren(...cards);
+  const list = box.querySelector(".sites .scroll"); if (list) list.scrollTop = siteTop;
+  if (kept) { const t = box.querySelector('[data-keep="' + kept + '"]'); if (t) t.focus({preventScroll: true}); }
   if (who) { if (whoisBtn(who) && WHO.has(who)) showWhois(who, WHO.get(who)); else if (!whoisBtn(who)) closeWhois(); }
   if (focus) { const t = [...box.querySelectorAll(".fv")].find((b) => b.dataset.dim === focus[0] && b.dataset.val === focus[1] && b.closest(".facet").dataset.facet === focus[2]); if (t) t.focus({preventScroll: true}); }
 }
@@ -1379,27 +1521,28 @@ function maskIps(text) {                                                    // -
     .replace(/(?<![\w:])(?=[0-9a-f:]*:[0-9a-f:]*:)[0-9a-f]{1,4}:[0-9a-f:]+(?![\w:/])/gi, (ip) => ip.split("::")[0].split(":").slice(0, 3).join(":") + "::/48");
 }
 function postmortem() {
-  const w = R.window || {}, v = R.verdict || {}, F = R.facets || {}, tot = R.totals || {}, out = [];
+  const w = R.window || {}, causes = R.causes || [], c = causes[0], F = R.facets || {}, tot = R.totals || {}, out = [];
   const day = (ts) => dm(ts) + "/" + dt(ts).getUTCFullYear(), tz = (TZ < 0 ? "-" : "+") + pad(Math.floor(Math.abs(TZ) / 3600)) + ":" + pad(Math.floor(Math.abs(TZ) % 3600 / 60));
   const from = w.from || T0, to = w.to || tsOf(N), sameDay = day(from) === day(to - 1);
   const when = day(from) + " " + hm(from) + " → " + (sameDay ? "" : day(to) + " ") + hm(to) + " (UTC" + tz + ")";
-  const m = /^CAUSE (.*?)(?: → EFFETS (.*))?$/.exec(v.line || "");
   const top = (title, rows, line, n) => { if (rows.length) out.push("", "**" + title + "**", ...rows.slice(0, n || 5).map((r) => "- " + line(r))); };
   const part = (r) => " : " + nf(r.n) + " req (" + pct(r.share || 0) + ")";
   out.push("## Post-mortem · " + when, "");
-  if (v.headline) out.push("- **Constat** : " + mdCode([v.headline, v.detail].filter(Boolean).join(". ")));
-  if (m) { out.push("- **Cause** : " + mdCode(m[1])); if (m[2]) out.push("- **Effets** : " + mdCode(m[2])); }
-  else if (!v.headline) out.push("- **Constat** : " + mdCode(v.line || "aucune requête"));
-  for (const o of v.also || []) out.push("- **Aussi** : " + mdCode(o));
-  for (const f of (v.scenarios || []).filter((s) => s.name !== "scanner").flatMap((s) => s.facts || []).slice(0, 4)) out.push("- Détail : " + mdCode(f));
+  if (c) { out.push("- **Cause** : " + mdCode(c.cause)); if (c.effects) out.push("- **Effets** : " + mdCode(c.effects)); }
+  else if (!R.causes) out.push("- **Constat** : " + mdCode(D.verdict.line || "aucune requête"));
+  for (const o of causes.slice(1, 3)) out.push("- **Aussi** : " + mdCode(o.cause));
+  for (const f of causes.filter((s) => s.name !== "scanner").flatMap((s) => s.facts || []).slice(0, 4)) out.push("- Détail : " + mdCode(f));
   out.push("- Référence : " + ((R.baseline || {}).label || "aucune"));
   out.push("- Filtres : " + (order.filter((k) => k !== "time").map((k) => mdCode(chipName(k))).join(" · ") || "aucun"));
   if (!D.demo) out.push("- Sources : " + (D.nodes || []).map(mdCode).join(", ")); else out.push("- Sources : démo, données fictives");
   if (R.ignored && R.ignored.length) out.push("- Attention : filtres non appliqués à cette vue figée : " + R.ignored.join(", "));
+  if (WATCH && cover.on) out.push("- Période contrôlée : " + cover.period + ", " + cover.on.replace(/^sur /, "") + (cover.whole ? "" : " ; le reste n'est pas contrôlé"));
+  if (WATCH && !WATCH.total) out.push("- À regarder : rien de critique " + (cover.on || "sur tous les logs chargés"));
+  if (WATCH) top("À regarder, sur tous les logs chargés" + (WATCH.total > WATCH.rows.length ? " (" + WATCH.rows.length + " alertes sur " + nf(WATCH.total) + ")" : ""), WATCH.rows, (a) => (a.level === "crit" ? "critique : " : "à surveiller : ") + mdCode(a.title) + ", " + a.figure + ", " + a.basis);
   out.push("", "**Chiffres**");
   for (const k of R.kpis || []) out.push("- " + k.title + " : " + [k.value, k.sub, k.ratio_label && !k.ratio_label.startsWith("—") ? k.ratio_label : ""].filter(Boolean).join(", "));
   const note = (f) => (F[f] && F[f].note ? " (" + F[f].note + ")" : "");
-  top("Sites touchés", ((F.vhost || {}).rows || []).filter((r) => r.v !== NO_VHOST), (r) => mdCode(r.v) + part(r) + (r.cls && r.cls[3] ? " · 5xx " + pct(r.cls[3] / r.n) : ""));
+  top("Sites touchés", ((F.vhost || {}).rows || []).filter((r) => r.v !== NO_VHOST), (r) => mdCode(r.v) + part(r) + (r.c5 ? " · 5xx " + share(r.c5, r.n) : ""));
   top("Bots et User-Agents (" + unverShort().replace(/\.$/, "") + ")", (F.bot || {}).rows || [], (r) => mdCode(r.v) + " " + r.cls + part(r));
   top("Codes HTTP", (F.status || {}).rows || [], (r) => mdCode(r.v) + part(r), 6);
   top("Pages les plus appelées" + note("uri"), (F.uri || {}).rows || [], (r) => mdCode(r.v) + part(r));
@@ -1409,8 +1552,8 @@ function postmortem() {
   top("Pages les plus lentes (durées à ±12 %)", slow.uri || [], (r) => mdCode((r.vhost === NO_VHOST ? "" : r.vhost) + r.v) + times(r));
   const p = probesSeen();
   if (p && p.n) {
-    top("Sondes de chemins sensibles : " + nf(p.n) + " req, " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP, " + nf(p.ok) + " en 2xx" + (R.sensitive ? "" : " (toute la période)"), topProbes(),
-      (h) => mdCode(h.v) + " : " + nf(h.n) + " req" + (h.ok ? " · **" + nf(h.ok) + " en 2xx" + (h.secret ? ", fuite à vérifier" : "") + "**" : " · aucun 2xx"));
+    top("Sondes de chemins sensibles : " + nf(p.n) + " req, " + (p.ips_capped ? "≥ " : "") + nf(p.ips) + " IP, " + nf(p.ok) + " en 200 ou 206" + (R.sensitive ? "" : " (toute la période)"), topProbes(),
+      (h) => mdCode(h.v) + " : " + nf(h.n) + " req" + (h.ok ? " · **" + nf(h.ok) + " en 200 ou 206" + (h.secret ? ", à vérifier" : "") + "**" : " · aucun 200"));
   }
   const acts = (R.actions || []).filter((a) => !(UI.mask_ip && a.id.includes("ip"))), a = acts[0];
   if (a && tot.n) {
@@ -1439,7 +1582,7 @@ function localCandidates(text) {
   if (probesSeen() && !R.local) for (const v of Object.keys(PROBE_LABEL)) if (("sondes " + PROBE_LABEL[v]).includes(t)) out.push({dim: "probe", v});
   for (const s of ["2xx", "3xx", "4xx", "5xx", "404", "429", "444", "499", "502", "503", "504"]) add("status", s);
   const F = R && R.facets || {};
-  for (const r of (F.vhost || {}).rows || []) add("vhost", r.v);
+  for (const r of ((F.vhost || {}).rows || []).filter((r) => r.v.toLowerCase().includes(t)).slice(0, 10)) add("vhost", r.v);
   for (const r of (F.node || {}).rows || []) add("node", r.v);
   for (const r of (F.bot || {}).rows || []) { add("fam", r.fam); if (!r.famOnly) add("agent", r.v); }
   for (const r of (F.uri || {}).rows || []) add("uri", r.v);
@@ -1510,7 +1653,7 @@ if (exportForm) exportForm.addEventListener("submit", () => {
 // ------------------------------------------------------------------ Mod+K : actions et aide
 const KEYMAP = [
   {keys: "/", label: "Rechercher / ajouter un filtre", run: () => { input.focus(); input.select(); }},
-  {keys: "↵", label: "Inclure la ligne focalisée, sinon isoler le verdict", run: isolate},
+  {keys: "↵", label: "Inclure la ligne focalisée, sinon isoler la cause de la vue", run: isolate},
   {keys: "-  Alt ↵", label: "Exclure la ligne focalisée", run: () => excludeFocused()},
   {keys: "↑ ↓ ← →", label: "Se déplacer dans une facette, entre facettes"},
   {keys: "w", label: "Qui possède l'IP focalisée ? (registre officiel)", run: () => whoisFocused()},
@@ -1530,6 +1673,9 @@ let palSel = 0, palItems = [];
 function paletteItems(text) {
   const items = KEYMAP.filter((k) => k.run).map((k) => ({label: k.label, keys: k.keys, run: k.run}));
   items.push({label: sortBy === "base" ? "Trier les facettes par volume" : "Trier les facettes par ×baseline", keys: "", run: () => { sortBy = sortBy === "base" ? "n" : "base"; renderFacets(); }});
+  const sites = ((R && R.facets || {}).vhost || {}).rows || [];
+  if (siteFind.isConnected) items.push({label: "Chercher un site", keys: "", run: () => siteFind.focus()});
+  if (sites.length > 1) for (const [k, , tip] of SITE_SORTS) if (k !== "p95" || hasTimes(sites)) items.push({label: "Trier les sites par " + tip, keys: "", run: () => sortSites(k)});
   peaksShown().slice(0, 9).forEach((p, k) => items.push({label: "Aller au pic " + (k + 1) + ", " + p.label, keys: String(k + 1), run: () => setTime(p.a, p.b)}));
   for (const a of R && R.actions || []) items.push({label: "Mitigation : " + a.title, keys: a === primary() ? "c" : "", run: () => togglePanel(a)});
   const t = text.toLowerCase();
@@ -1583,8 +1729,10 @@ function moveFocus(ev) {
   if (!cur) { if (ev.key === "ArrowDown" || ev.key === "ArrowRight") { const f = document.querySelector("#facets .fv"); if (f) { ev.preventDefault(); f.focus(); } } return; }
   ev.preventDefault();
   const card = cur.closest(".facet"), rows = [...card.querySelectorAll(".fv")], i = rows.indexOf(cur);
+  if (ev.key === "ArrowDown" && !rows[i + 1] && card.grow && card.grow()) rows.push(...[...card.querySelectorAll(".fv")].slice(i + 1));
   if (ev.key === "ArrowDown" && rows[i + 1]) rows[i + 1].focus();
   else if (ev.key === "ArrowUp" && rows[i - 1]) rows[i - 1].focus();
+  else if (ev.key === "ArrowUp" && card.contains(siteFind)) siteFind.focus();
   else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
     const c = cards[cards.indexOf(card) + (ev.key === "ArrowRight" ? 1 : -1)];
     const t = c && c.querySelector(".fv"); if (t) t.focus();

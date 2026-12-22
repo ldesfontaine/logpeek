@@ -11,11 +11,12 @@ Cycle de vie :
 - ``max_page_count`` plafonne la base à 4 Go : ``SQLITE_FULL`` arrête l'ingestion, la vue est ``truncated``.
 
 Schéma : faits ``f`` au grain minute, dictionnaire ``dim`` (id = hash 63 bits), rollups sans IP ni URI ``r`` (grain
-= barre d'affichage) et ``rh`` (heure), ``rip`` / ``ruri`` à l'heure, ``ripw`` (IP sur la fenêtre entière), ``tl``
-(timeline totale = silhouette fantôme). ``nd`` : nœud. ``dim.sens`` : genre de sonde du chemin (``probes.KINDS``). Si
-les logs portent des durées : ``rl`` (barre × histogramme de latence), ``rlw`` (le même sur la fenêtre entière) et
-l'index couvrant ``f_slow`` du classement des plus lents. Index composites ``(facette, temps)``. Un rollup de plus d'un
-tiers de ``f`` (cardinalité de botnet) est abandonné : la requête retombe sur ``f``.
+= barre d'affichage) et ``rh`` (heure), ``rip`` / ``ruri`` à l'heure, ``ripw`` (IP) et ``rsip`` (site × IP) sur la
+fenêtre entière, ``tl`` (timeline totale = silhouette fantôme). ``nd`` : nœud. ``dim.sens`` : genre de sonde du chemin
+(``probes.KINDS``). Si les logs portent des durées : ``rl`` (barre × histogramme de latence), ``rlw`` (le même sur la
+fenêtre entière), ``rlh`` (durées par heure et par site) et l'index couvrant ``f_wide`` (plus lents, vues larges). Index composites ``(facette, temps)``. Un
+rollup de plus d'un tiers de ``f`` (cardinalité de botnet) est abandonné : la requête retombe sur ``f``. Le bloc « À
+regarder » (``watch``) est calculé une seule fois, à la fin de la construction.
 
 Sécurité des requêtes : valeurs toujours en paramètres ``?`` ; noms de colonnes et de tables issus de
 dictionnaires codés en dur ; connexion de lecture séparée en ``mode=ro`` + ``query_only`` + ``set_authorizer``
@@ -42,7 +43,7 @@ from collections import OrderedDict
 from operator import itemgetter
 from urllib.parse import parse_qsl, quote
 
-from . import analyzer, latency, probes
+from . import analyzer, latency, probes, thresholds, watch
 from .classify import BOT_CLASSES, CLASS_INDEX, CLASSES, NON_HUMAN, UNVERIFIED, taxonomy
 from .parser import IP, METHOD, NO_STATUS, NO_VALUE, NODE, PATH, RT, STATUS, TS, UA, UT, VHOST, parse_iso_time
 
@@ -65,6 +66,7 @@ MAX_QS = 4096
 MAX_Q = 128
 MAX_VALUE = 300
 LRU_SIZE = 64
+LRU_SITES = 20_000  # lignes « site » gardées en cache, toutes vues confondues : RAM bornée même avec des milliers de sites
 EXPORT_MAX = 2 * 1024 * 1024
 ALLOWED_FUNCTIONS = frozenset(("sum", "count", "min", "max", "char", "like"))
 # dimension de filtre → (colonne, type de dim) ; seuls ces noms peuvent atteindre le SQL
@@ -77,8 +79,10 @@ FACET_OWN = {"vhost": {"vhost"}, "bot": {"cls", "fam", "agent", "ua"}, "status":
 R_COLS = {"vh", "cls", "fam", "ag", "st", "nd"}  # colonnes du rollup r (grain = barre d'affichage)
 L_COLS = {"rb", "ub"}  # classes de latence (requête, upstream) : colonnes de f, et du rollup rl avec R_COLS
 W_COLS = {"ip", "vh", "cls", "fam", "nd"}  # colonnes de ripw (IP × fenêtre entière)
-H_COLS = {"rip": {"ip"}, "ruri": {"vh", "cls", "fam", "ag", "st", "uri", "me", "nd"}}  # rollups horaires
-S_COLS = {"uri", "vh", "nd", "cls", "st"}  # filtres lisibles dans l'index couvrant f_slow (classement des plus lents)
+H_COLS = {"rip": {"ip"}, "rlh": {"vh", "rb", "ub"}, "ruri": {"vh", "cls", "fam", "ag", "st", "uri", "me", "nd"}}  # rollups horaires
+WIDE = "uri, vh, rb, m, nd, cls, st, ip, ub, n"  # index couvrant f_wide : une vue large s'y lit sans toucher à la table
+WIDE_COLS = set(WIDE.split(", "))
+SELECTIVE = {"vhost", "ip", "status", "probe"}  # filtres qui gardent peu de lignes : leur propre index est plus rapide
 NO_CODE = "-"  # valeur du filtre ``status`` pour une ligne sans code HTTP
 SINGLE = ("from", "to", "q", "facets", "top", "net", "split")
 
@@ -325,7 +329,7 @@ def parse_query(qs: str, *, families: set | None = None) -> dict:
             values = [value]
         elif dim == "probe":
             if value not in probes.FILTERS:
-                raise QueryError(400, "sonde : *, secret, exploit ou auth")
+                raise QueryError(400, "sonde : *, secret, exploit, auth ou leak")
             values = [value]
         elif dim == "ip":
             if value != NO_VALUE:
@@ -411,10 +415,14 @@ def _uris_of(kinds) -> str:
     return f"uri IN (SELECT id FROM dim WHERE sens > 0 AND sens IN ({', '.join(str(int(k)) for k in kinds)}))"
 
 
+LEAKS = "uri IN (SELECT id FROM leak)"  # table remplie à la construction par ``probes.leaks``, seule règle
+
+
 def _probe_cond(values: list) -> tuple[str, list]:
     """Même règle que ``probes.counts`` : porte d'administration comptée seulement si elle est refusée."""
-    wanted = {1, 2, 3} if "*" in values else {probes.KINDS.index(v) for v in values}
-    parts = [_uris_of(sorted(wanted - {probes.AUTH}))] if wanted - {probes.AUTH} else []
+    wanted = {1, 2, 3} if "*" in values else {probes.KINDS.index(v) for v in values if v != "leak"}
+    parts = [LEAKS] if "leak" in values else []
+    parts += [_uris_of(sorted(wanted - {probes.AUTH}))] if wanted - {probes.AUTH} else []
     if probes.AUTH in wanted:
         parts.append(f"({_uris_of([probes.AUTH])} AND st >= 400)")
     return "(" + " OR ".join(parts) + ")", []
@@ -522,9 +530,11 @@ class FacetStore:
         self.logs_hint = "/var/log/nginx/access.log*"
         self.fmt = "combined"
         self.view: dict | None = None
+        self.watch: dict | None = None  # bloc « À regarder » (``watch.evaluate``) ; ``None`` : pas calculé
         self.peaks_flag: set = set()
         self.families: set = set()
         self.nodes = 1  # nœuds distincts : la facette n'existe qu'à partir de deux
+        self.sites = 0
         self._queue: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
         self._lock = threading.RLock()
         self._build_lock = threading.RLock()  # réentrant : un signal peut fermer depuis le thread qui construit
@@ -721,6 +731,7 @@ class FacetStore:
                     return
                 self._build()
                 self._open_reader()
+                self.watch = self._watch()
                 self.status = "ready"
             for qs in self.warm:  # vue d'accueil (pire pic) et fenêtre entière : déjà en cache au 1er affichage
                 try:
@@ -752,7 +763,7 @@ class FacetStore:
 
     def _build(self) -> None:
         w = self._w
-        self.progress.update({"step": "index", "done": 0, "total": 9})
+        self.progress.update({"step": "index", "done": 0, "total": 10})
         w.execute("PRAGMA cache_size=-16384")
         w.execute("CREATE INDEX f_ua ON f(ua, m)")  # avant l'UPDATE : GROUP BY ua, m dans l'ordre de l'index
         suspicious = CLASS_INDEX["human-suspicious"]
@@ -761,7 +772,7 @@ class FacetStore:
         w.execute("UPDATE f SET cls=? WHERE cls=? AND ua IN (SELECT ua FROM f WHERE cls=? GROUP BY ua, m "
                   "HAVING COUNT(DISTINCT ip) > ?)", (suspicious, CLASS_INDEX["human"], CLASS_INDEX["human"],
                                                      taxonomy().many_ips))
-        self._step("dictionnaire", 9)
+        self._step("dictionnaire", 10)
         w.executescript("""
             CREATE TABLE d2(id INTEGER PRIMARY KEY, kind INTEGER, val TEXT, ip4 INTEGER, ip6hi INTEGER, sens INTEGER);
             INSERT OR IGNORE INTO d2 SELECT id, kind, val, ip4, ip6hi, sens FROM dim;
@@ -778,12 +789,15 @@ class FacetStore:
             DROP TABLE uvar;
             CREATE INDEX uv_uri ON uv(uri);
         """)
-        self._step("faits", 9)
+        w.execute("CREATE TABLE leak(id INTEGER PRIMARY KEY)")
+        w.executemany("INSERT INTO leak VALUES (?)", [(ident,) for ident, path in w.execute(
+            "SELECT id, val FROM dim WHERE sens > 0") if probes.leaks(path)])
+        self._step("faits", 10)
         for col in ("m", "vh", "cls", "fam", "ag", "ip", "uri", "st", "nd"):
             w.execute(f"CREATE INDEX f_{col} ON f({col}, m)" if col != "m" else "CREATE INDEX f_m ON f(m)")
         if self.timed:  # couvrant et trié par page : le classement se lit en flux, sans tri ni table temporaire
-            w.execute("CREATE INDEX f_slow ON f(uri, vh, rb, m, nd, cls, st, n) WHERE rb IS NOT NULL")
-        self._step("rollups", 9)
+            w.execute(f"CREATE INDEX f_wide ON f({WIDE})")
+        self._step("rollups", 10)
         frows = max(1, w.execute("SELECT COUNT(*) FROM f").fetchone()[0])
         v = self.view or {"t0": 0, "step": 60, "n": 0}
         t0, step = int(v["t0"]), int(v["step"])
@@ -797,6 +811,8 @@ class FacetStore:
             "rip": ("m / 60 AS h, ip", "h, ip", "", ("h", "ip"), "h"),
             # ripw : IP sur la fenêtre entière (sans le temps) — vues larges sans plage sélectionnée
             "ripw": ("vh, cls, fam, nd, ip", "vh, cls, fam, nd, ip", f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("ip",), None),
+            # rsip : site × IP sur la fenêtre entière, bien plus petit : filtres de site seuls et bloc « À regarder »
+            "rsip": ("vh, ip", "vh, ip", f"WHERE m BETWEEN {m_lo} AND {m_hi}", ("vh",), None),
             "ruri": ("m / 60 AS h, vh, cls, fam, ag, st, uri, me, nd", "h, vh, cls, fam, ag, st, uri, me, nd", "",
                      ("h", "vh", "fam", "uri"), "h"),
         }
@@ -804,10 +820,13 @@ class FacetStore:
             # rlw : durées de la fenêtre entière (sans le temps), comme ripw pour les IP
             specs["rlw"] = ("vh, cls, fam, ag, st, nd, rb, ub", "vh, cls, fam, ag, st, nd, rb, ub",
                             f"WHERE rb IS NOT NULL AND m BETWEEN {m_lo} AND {m_hi}", ("vh",), None)
+            # rlh : durées par heure et par site, pour le p95 de tous les sites sur une période
+            specs["rlh"] = ("m / 60 AS h, vh, rb, ub", "h, vh, rb, ub", "WHERE rb IS NOT NULL", ("h",), "h")
             specs["rl"] = (f"(m * 60 - {t0}) / {step} AS b, vh, cls, fam, ag, st, nd, rb, ub", "b, vh, cls, fam, ag, st, nd, rb, ub",
                            f"WHERE rb IS NOT NULL AND m BETWEEN {m_lo} AND {m_hi}", ("b", "vh"), "b")
         for name, (select, group, where, idx, time_col) in specs.items():
-            w.execute(f"CREATE TABLE {name} AS SELECT {select}, SUM(n) AS n FROM f {where} GROUP BY {group}")
+            source = "f INDEXED BY f_wide" if name in ("rsip", "rlh") and self.timed else "f"
+            w.execute(f"CREATE TABLE {name} AS SELECT {select}, SUM(n) AS n FROM {source} {where} GROUP BY {group}")
             count = w.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
             if self.rollup_ratio and count * self.rollup_ratio > frows:  # rollup inutile (botnet) : abandonné
                 w.execute(f"DROP TABLE {name}")
@@ -816,14 +835,14 @@ class FacetStore:
                 suffix = "" if time_col is None or col == time_col else ", " + time_col
                 w.execute(f"CREATE INDEX {name}_{col} ON {name}({col}{suffix})")
             self.rollups.add(name)
-            self._step("rollups", 9)
+            self._step("rollups", 10)
         w.execute("CREATE TABLE tl AS SELECT m, SUM(n) AS n FROM f GROUP BY m")
         w.execute("CREATE INDEX tl_m ON tl(m)")
         fams = [row[0] for row in w.execute("SELECT val FROM dim WHERE kind=?", (K_FAM,))]
         self.families = set(fams)
-        self.nodes = w.execute("SELECT COUNT(*) FROM dim WHERE kind=?", (K_ND,)).fetchone()[0]
+        self.nodes, self.sites = (w.execute("SELECT COUNT(*) FROM dim WHERE kind=?", (k,)).fetchone()[0] for k in (K_ND, K_VH))
         w.execute("ANALYZE")
-        self._step("prêt", 9)
+        self._step("prêt", 10)
         w.close()
         self._w = None
 
@@ -837,6 +856,18 @@ class FacetStore:
         conn.set_authorizer(_authorizer)
         conn.set_progress_handler(self._progress, 2000)
         self._read = conn
+
+    def _watch(self) -> dict | None:
+        """Alertes de toute la fenêtre chargée. Un échec laisse les filtres utilisables : le bloc est dit indisponible."""
+        if self.view is None:
+            return None
+        self._step("points à regarder", 10)
+        try:
+            return {**_Engine(self, parse_query("")).watch(), "truncated": self.truncated}
+        except sqlite3.Error:
+            if self._closed:
+                raise
+            return None
 
     def _progress(self) -> int:
         return 1 if self._deadline and time.monotonic() > self._deadline else 0
@@ -945,12 +976,14 @@ class FacetStore:
             finally:
                 self._deadline = 0.0
             out["partial"] = partial
+            out["watch"] = self.watch
             out["truncated"] = self.truncated
             out["took_ms"] = round((time.monotonic() - started) * 1000, 1)
             if not partial and not (out.get("slow") or {}).get("partial"):
                 self._cache[key] = out
-                while len(self._cache) > LRU_SIZE:
-                    self._cache.popitem(last=False)
+                weight = sum(map(_sites_in, self._cache.values()))
+                while len(self._cache) > 1 and (len(self._cache) > LRU_SIZE or weight > LRU_SITES):
+                    weight -= _sites_in(self._cache.popitem(last=False)[1])
             return out
 
     # ---------------------------------------------------------------- export
@@ -981,7 +1014,7 @@ class FacetStore:
             totals[vh] = totals.get(vh, 0) + cnt
         names = self.labels(list(totals) + [r[3] for r in rows])
         vh_rank = sorted(totals, key=totals.get, reverse=True)
-        for keep in (len(vh_rank), 15, 8):
+        for keep in (len(vh_rank), 100, 50, 15, 8):
             kept = set(vh_rank[:keep])
             vh_labels = [names.get(x, "?") for x in vh_rank[:keep]] + (["autres"] if keep < len(vh_rank) else [])
             vh_index = {x: i for i, x in enumerate(vh_rank[:keep])}
@@ -1025,6 +1058,10 @@ class FacetStore:
         return cube_out
 
 
+def _sites_in(view: dict) -> int:
+    return len((view["facets"].get("vhost") or {}).get("rows") or [])
+
+
 def mask_ips(values: list) -> list:
     """Tronque des IP en /24 (IPv4) ou /48 (IPv6) et regroupe les compteurs."""
     out: dict = {}
@@ -1050,7 +1087,7 @@ def _authorizer(action, arg1, arg2, _db, _src):
 # --------------------------------------------------------------------------- moteur d'une requête
 
 class _Engine:
-    """Calcule une vue : totaux W et baseline B, timeline filtrée + fantôme, facettes, verdict, actions."""
+    """Calcule une vue : totaux W et baseline B, timeline filtrée + fantôme, facettes, causes, actions."""
 
     def __init__(self, store: FacetStore, query: dict):
         self.s = store
@@ -1095,6 +1132,16 @@ class _Engine:
     def _bucket_ranges(self, ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
         return [((m0 * 60 - self.t0) // self.step, ((m1 + 1) * 60 - self.t0) // self.step - 1) for m0, m1 in ranges]
 
+    def _facts(self, cols: set, ranges, skip: set = frozenset()) -> str:
+        """Table des faits, ou son index couvrant ``f_wide`` quand la requête lit au moins un quart de la période sans
+        filtre sélectif : sinon SQLite part de l'index du temps ou du filtre et relit la table ligne à ligne. ``f_wide``
+        est trié par page puis par site : un filtre de page y mène droit, avec ou sans filtre de site. ``skip`` :
+        filtres que la requête ignore."""
+        inc = set(self.qr["inc"]) - skip
+        few = bool((SELECTIVE - ({"vhost"} if "uri" in inc else set())) & inc) or (self.q_ids is not None and sum(map(len, self.q_ids.values())) <= MAX_IN)
+        wide = self.s.timed and 4 * sum(m1 - m0 + 1 for m0, m1 in ranges) * 60 >= self.n * self.step
+        return "f INDEXED BY f_wide" if wide and not few and cols <= WIDE_COLS else "f"
+
     def _hourly(self, hourly: str | None, cols: set) -> bool:
         return bool(hourly) and hourly in self.s.rollups and cols <= H_COLS[hourly]
 
@@ -1113,7 +1160,8 @@ class _Engine:
         return hours, edges
 
     def _sum_group(self, group: list[str], where: tuple, ranges: list[tuple[int, int]], *, extra: tuple = ("", []),
-                   order_limit: int | None = None, hourly: str | None = None, timeline: bool = False) -> list:
+                   order_limit: int | None = None, hourly: str | None = None, timeline: bool = False,
+                   skip: set = frozenset()) -> list:
         """SUM(n) groupé, routé vers le plus petit rollup compatible : ``r`` (barres), ``rip`` / ``ruri`` (heures
         pleines + ``f`` aux bords), sinon ``f``. ``timeline`` : 1er groupe = indice de barre."""
         parts, params, cols = where
@@ -1125,7 +1173,7 @@ class _Engine:
         if timeline:
             group = ["b" if use_r else f"(m * 60 - {int(self.t0)}) / {int(self.step)}", *group]
         gl = ", ".join(group)
-        tail = (f" GROUP BY {gl}" + (f" ORDER BY SUM(n) DESC LIMIT {int(order_limit)}" if order_limit else "")) \
+        tail = (f" GROUP BY {gl}" + (f" ORDER BY SUM(n) DESC, {gl} LIMIT {int(order_limit)}" if order_limit else "")) \
             if group else ""
         lead = gl + ", " if group else ""
         if not use_r and not timeline and hourly is None and "ruri" in self.s.rollups and cols <= H_COLS["ruri"]:
@@ -1159,7 +1207,7 @@ class _Engine:
             table = "r" if use_r else "rl"
         else:
             tsql, tp = _ranges_sql("m", ranges)
-            table = "f"
+            table = self._facts(cols, ranges, skip) if _cols([extra[0]]) <= L_COLS else "f"  # ``extra`` : liste courte de valeurs
         where_sql = " AND ".join([tsql] + ([conds] if conds else []))
         return self.s._q(f"SELECT {lead}SUM(n) FROM {table} WHERE {where_sql}{tail}", tp + cparams)
 
@@ -1193,7 +1241,7 @@ class _Engine:
                 ghost[bi] += cnt
         series = [sum(c) for c in tl_cls]
         c5 = [c[3] for c in tl_cls]
-        windows, med, _thr = analyzer.detect_peaks(series, c5, self.step / 60, 3.0)
+        windows, _base, _thr = analyzer.detect_peaks(series, c5, self.step / 60, 3.0)
         peaks = [{"id": i + 1, "a": pa, "b": pb, "label": self._span(pa, pb),
                   "level": "crit" if sum(c5[pa:pb + 1]) >= 0.15 * max(1, sum(series[pa:pb + 1])) else "warn"}
                  for i, (pa, pb) in enumerate(windows)]
@@ -1202,14 +1250,16 @@ class _Engine:
         tot = self._totals(where, win)
         tot["minutes"] = w_minutes
         tot["global_n"] = sum(ghost[a:b + 1])
-        tot["max_rpm"] = round(max(series[a:b + 1] or [0]) / (self.step / 60), 1)
-        tot["median_rpm"] = round(med / (self.step / 60), 1) if series else 0
+        tot["max_rpm"] = round(max(series[a:b + 1] or [0]) / (self.step / 60), 3)
+        # mêmes barres que le pic, et sans le plancher de detect_peaks : la médiane ne le dépasse jamais
+        tot["median_rpm"] = round(analyzer.median(series[a:b + 1]) / (self.step / 60), 3)
         btot = self._totals(where, base) if base else None
         if btot is not None:
             btot["minutes"] = base_minutes
-            btot["max_rpm"] = round(max([series[i] for i in ref_idx] or [0]) / (self.step / 60), 1)
+            btot["max_rpm"] = round(max([series[i] for i in ref_idx] or [0]) / (self.step / 60), 3)
             btot["global_n"] = sum(ghost[i] for i in ref_idx)
-        tot["latency"] = self._latency(where, win)
+        self.times = self._site_times(win)
+        tot["latency"] = self._view_latency()
         if btot is not None:
             btot["latency"] = self._latency(where, base)
         self.passes = {}
@@ -1227,16 +1277,15 @@ class _Engine:
         facets = {}
         for name in q["facets"]:
             facets[name] = self._facet(name, win, base, q["top"])
-        vh_all = self.s._q("SELECT COUNT(*) FROM dim WHERE kind=?", [K_VH])[0][0]
-        tot["vhosts_total"] = vh_all
+        tot["vhosts_total"] = self.s.sites
 
         from . import actions as actions_mod
         from . import verdict as verdict_mod
         ctx = {"w": tot, "b": btot, "facets": facets, "sensitive": sens, "base_label": base_label,
                "selected": selected, "query": q}
-        verdict = verdict_mod.evaluate(ctx)
+        causes = verdict_mod.causes(ctx)
         kpis = verdict_mod.kpis(ctx)
-        acts = actions_mod.for_view(q, facets, verdict, logs_hint=self.s.logs_hint, fmt=self.s.fmt,
+        acts = actions_mod.for_view(q, facets, causes, logs_hint=self.s.logs_hint, fmt=self.s.fmt,
                                     sensitive=sens)
         return {
             "window": {"a": a, "b": b, "selected": selected, "from": self.t0 + a * self.step,
@@ -1246,7 +1295,7 @@ class _Engine:
             "totals": tot, "base_totals": btot,
             "timeline": {"t0": self.t0, "step": self.step, "n": self.n, "cls": tl_cls, "ghost": ghost,
                          "peaks": peaks, "global_peaks": self.s.peaks},
-            "facets": facets, "sensitive": sens, "verdict": verdict, "kpis": kpis, "actions": acts,
+            "facets": facets, "sensitive": sens, "causes": causes, "kpis": kpis, "actions": acts,
             "unverified": UNVERIFIED, "collisions": self.s.collisions,
         }
 
@@ -1283,10 +1332,38 @@ class _Engine:
             return None
         rt: dict = {}
         ut: dict = {}
-        for rb, ub, cnt in self._sum_group(["rb", "ub"], where, ranges, extra=("rb IS NOT NULL", [])):
+        for rb, ub, cnt in self._sum_group(["rb", "ub"], where, ranges, extra=("rb IS NOT NULL", []), hourly="rlh"):
             rt[rb] = rt.get(rb, 0) + cnt
             if ub is not None:
                 ut[ub] = ut.get(ub, 0) + cnt
+        return latency.summary(rt, ut)
+
+    def _site_times(self, win: list) -> dict:
+        """``{site: (durées, durées upstream)}`` en histogrammes, hors filtre de site comme la facette Vhosts : une seule
+        lecture sert au p95 de chaque site, au classement des plus lents et au chiffre de la vue."""
+        out: dict = {}
+        if self.s.timed:
+            whole = win == [(self.m_lo, self.m_hi)]  # fenêtre entière : rlw, encore plus petit
+            for vh, rb, ub, n in self._sum_group(["vh", "rb", "ub"], self.where({"vhost"}), win, extra=("rb IS NOT NULL", []),
+                                                 hourly=None if whole else "rlh", skip={"vhost"}):
+                rt, ut = out.setdefault(vh, ({}, {}))
+                rt[rb] = rt.get(rb, 0) + n
+                if ub is not None:
+                    ut[ub] = ut.get(ub, 0) + n
+        return out
+
+    def _kept_times(self) -> dict:
+        """Les mêmes, pour les seuls sites que garde le filtre de site."""
+        inc, exc = ({hid(K_VH, v) for v in self.qr[side].get("vhost", ())} for side in ("inc", "exc"))
+        return {vh: times for vh, times in self.times.items() if (not inc or vh in inc) and vh not in exc}
+
+    def _view_latency(self) -> dict | None:
+        rt: dict = {}
+        ut: dict = {}
+        for hists in self._kept_times().values():
+            for total, hist in zip((rt, ut), hists):
+                for b, n in hist.items():
+                    total[b] = total.get(b, 0) + n
         return latency.summary(rt, ut)
 
     def slow(self) -> dict | None:
@@ -1295,27 +1372,21 @@ class _Engine:
         Une page est comptée par site : ``/`` de deux sites, ce sont deux pages. ``{"partial": True}`` : budget dépassé.
         """
         a, b, _ = self._snap()
-        win = [self._minutes(a, b)]
         parts, params, cols = self.where()
-        tsql, tp = _ranges_sql("m", win)
+        tsql, tp = _ranges_sql("m", [self._minutes(a, b)])
         cond = " AND ".join([tsql, "rb IS NOT NULL", *parts])
         # vue large : tout l'index couvrant, en flux ; vue étroite : SQLite part de l'index du temps ou du filtre
-        table = "f INDEXED BY f_slow" if cols <= S_COLS and 4 * (b - a + 1) >= self.n else "f"
+        table = "f INDEXED BY f_wide" if cols <= WIDE_COLS and 4 * (b - a + 1) >= self.n else "f"
         top = self.qr["top"]
         try:
-            pages = latency.slowest((((uri, vh), rb, n) for uri, vh, rb, n in self.s._read.execute(
+            pages = latency.slowest(latency.histograms(((uri, vh), rb, n) for uri, vh, rb, n in self.s._read.execute(
                 f"SELECT uri, vh, rb, SUM(n) FROM {table} WHERE {cond} GROUP BY uri, vh, rb ORDER BY uri, vh, rb",
                 tp + params)), top)
-            if win == [(self.m_lo, self.m_hi)] and "rlw" in self.s.rollups and cols <= R_COLS:
-                rows = sorted(self._sum_group(["vh", "rb"], (parts, params, cols), win))
-            else:
-                rows = self.s._read.execute(f"SELECT vh, rb, SUM(n) FROM {table} WHERE {cond} GROUP BY vh, rb "
-                                            "ORDER BY vh, rb", tp + params)
-            sites = latency.slowest(rows, top)
         except sqlite3.OperationalError as exc:
             if "interrupt" not in str(exc).lower():
                 raise
             return {"partial": True, "vhost": [], "uri": []}
+        sites = latency.slowest(((vh, rt) for vh, (rt, _) in self._kept_times().items()), top)
         lab = self.s.labels([k for k, *_ in sites] + [x for k, *_ in pages for x in k])
         site_rows = [{"v": lab.get(k, "?"), "n": n, "p50": p50, "p95": p95} for k, n, p50, p95 in sites]
         page_rows = [{"v": lab.get(uri, "?"), "vhost": lab.get(vh, "?"), "n": n, "p50": p50, "p95": p95}
@@ -1323,6 +1394,56 @@ class _Engine:
         if [r["v"] for r in site_rows] == [NO_VALUE]:  # logs sans site : rien à classer
             site_rows = []
         return {"vhost": site_rows, "uri": page_rows, "min": latency.MIN_RANKED} if site_rows or page_rows else None
+
+    def watch(self) -> dict:
+        """Entrées du bloc « À regarder » : par site, par couple (site, IP), par IP et par fichier sensible, sur toute la
+        fenêtre."""
+        full, every = [(self.m_lo, self.m_hi)], ([], [], set())
+        sites: dict = {}
+        for vh, st, n in self._sum_group(["vh", "st"], every, full):
+            row = sites.setdefault(vh, {"n": 0, "c5": 0, "rt": {}})
+            row["n"] += n
+            row["c5"] += n if 500 <= st < 600 else 0
+        if self.s.timed:
+            for vh, rb, n in self._sum_group(["vh", "rb"], every, full, extra=("rb IS NOT NULL", [])):
+                sites[vh]["rt"][rb] = n
+        unread = hid(K_IP, NO_VALUE)
+        scans: dict = {}
+        codes = ", ".join(str(int(c)) for c in thresholds.SCAN_CODES)
+        for ip, vh, n in self._sum_group(["ip", "vh"], every, full, extra=(f"st IN ({codes})", [])):
+            if ip != unread:
+                row = scans.setdefault(ip, [0, 0, []])
+                row[0] += n
+                row[2].append(vh)
+        scans = {ip: row for ip, row in scans.items() if row[0] >= thresholds.SCAN_MIN}
+        busy = {vh: s["n"] for vh, s in sites.items() if s["n"] >= thresholds.IP_SITE_MIN}
+        shares = []
+        if "rsip" in self.s.rollups:
+            pairs = self.s._read.execute("SELECT ip, vh, n FROM rsip")
+        else:
+            tsql, tp = _ranges_sql("m", full)
+            pairs = self.s._read.execute(f"SELECT ip, vh, SUM(n) FROM {self._facts({'ip', 'vh'}, full)} WHERE {tsql} GROUP BY ip, vh", tp)
+        for ip, vh, n in pairs:
+            if ip in scans:
+                scans[ip][1] += n
+            if ip != unread and vh in busy and n > thresholds.IP_SHARE * busy[vh]:
+                shares.append((vh, ip, n, busy[vh]))
+        leaks: dict = {}  # site → [demandes, {(chemin, code): réponses servies}, y a-t-il aussi des HEAD à écarter ?]
+        for vh, uri, st, me, n in self._sum_group(["vh", "uri", "st", "me"], every, full, extra=(LEAKS, [])):
+            row = leaks.setdefault(vh, [0, {}, False])
+            row[0] += n
+            if probes.served(st, METHODS[me]):
+                row[1][(uri, st)] = row[1].get((uri, st), 0) + n
+            row[2] |= METHODS[me] == "HEAD"
+        leaks = {vh: row for vh, row in leaks.items() if row[1]}
+        lab = self.s.labels([*sites, *scans, *(row[1] for row in shares), *(uri for _, hits, _ in leaks.values() for uri, _ in hits)])
+        for vh, row in sites.items():
+            row["v"] = lab.get(vh, "?")
+        return watch.evaluate(list(sites.values()), [(lab.get(vh, "?"), lab.get(ip, "?"), n, total) for vh, ip, n, total in shares],
+                              [(lab.get(ip, "?"), hits, n, [lab.get(vh, "?") for vh in vhs]) for ip, (hits, n, vhs) in scans.items()],
+                              [(lab.get(vh, "?"), {(lab.get(uri, "?"), st): n for (uri, st), n in hits.items()}, asked, heads)
+                               for vh, (asked, hits, heads) in leaks.items()],
+                              timed=self.s.timed)
 
     def _pass(self, col: str, where, ranges) -> dict:
         """Une seule passe en flux groupée par IP (ou URI) : nombre distinct, réseaux /24|/64 distincts (plafonnés),
@@ -1362,9 +1483,10 @@ class _Engine:
         cols = cols | {col}
         conds = " AND ".join(parts)
         hourly = {"ip": "rip", "uri": "ruri"}.get(col)
-        if col == "ip" and "ripw" in self.s.rollups and cols <= W_COLS and ranges == [(self.m_lo, self.m_hi)]:
-            wsql = " AND ".join(parts) or "1"
-            return f"SELECT ip AS k, SUM(n) AS n FROM ripw WHERE {wsql} GROUP BY ip", list(params)
+        if col == "ip" and ranges == [(self.m_lo, self.m_hi)]:
+            table = next((t for t, has in (("rsip", {"ip", "vh"}), ("ripw", W_COLS)) if t in self.s.rollups and cols <= has), None)
+            if table:
+                return f"SELECT ip AS k, SUM(n) AS n FROM {table} WHERE {conds or '1'} GROUP BY ip", list(params)
         if self._hourly(hourly, cols):
             hours, edges = self._split_hours(ranges)
             hsql, hp = _ranges_sql("h", hours)
@@ -1376,7 +1498,7 @@ class _Engine:
         tsql, tp = _ranges_sql("m", ranges)
         wsql = " AND ".join([tsql] + ([conds] if conds else []))
         # « + » : sans lui, SQLite parcourt tout l'index de la colonne groupée au lieu de partir du filtre (100 × plus lent)
-        return f"SELECT {col} AS k, SUM(n) AS n FROM f WHERE {wsql} GROUP BY +{col}", tp + params
+        return f"SELECT {col} AS k, SUM(n) AS n FROM {self._facts(cols, ranges)} WHERE {wsql} GROUP BY +{col}", tp + params
 
     def _facet(self, name: str, win, base, top: int) -> dict:
         q = self.qr
@@ -1384,18 +1506,19 @@ class _Engine:
         total = self._sum_group([], where, win)[0][0] or 0
         rows_out: list = []
         if name == "vhost":
-            rows = self._sum_group(["vh"], where, win, order_limit=top)
-            ids = [r[0] for r in rows]
-            by_cls = {}
-            if ids:
-                extra = (f"vh IN ({','.join('?' * len(ids))})", ids)
-                for vh, h, cnt in self._sum_group(["vh", "st / 100"], where, win, extra=extra):
-                    row = by_cls.setdefault(vh, [0] * 5)
-                    row[h - 2 if 2 <= h <= 5 else 4] += cnt
-            basec = self._base_counts(["vh"], where, base, "vh", ids)
-            lab = self.s.labels(ids)
-            for vh, cnt in rows:
-                rows_out.append({"v": lab.get(vh, "?"), "n": cnt, "b": basec.get((vh,)), "cls": by_cls.get(vh)})
+            sites: dict = {}  # tous les sites de la vue : la page les cherche, les trie et les déroule elle-même
+            for vh, h, cnt in self._sum_group(["vh", "st / 100"], where, win):
+                row = sites.setdefault(vh, [0, 0])
+                row[0] += cnt
+                row[1] += cnt if h == 5 else 0
+            before = dict(self._sum_group(["vh"], where, base)) if base else {}
+            lab = self.s.labels(list(sites))
+            rows_out = [{"v": lab.get(vh, "?"), "n": n, "b": before.get(vh), "c5": c5} for vh, (n, c5) in sites.items()]
+            if self.times:  # sans durée dans le log : pas de p95 du tout ; trop peu de durées : p95 vide
+                p95 = {vh: p95 for vh, _, _, p95 in latency.slowest(((vh, rt) for vh, (rt, _) in self.times.items()), len(self.times))}
+                for row, vh in zip(rows_out, sites):
+                    row["p95"] = p95.get(vh)
+            rows_out.sort(key=lambda r: (-r["n"], r["v"]))
         elif name == "bot":
             rows = self._sum_group(["cls", "fam", "ag"], where, win, order_limit=max(top * 4, 60))
             ags = [r[2] for r in rows]
@@ -1481,7 +1604,7 @@ class _Engine:
                                             "kind": probes.KINDS[kind]})
             entry["n"] += cnt
             kinds[probes.KINDS[kind]] = kinds.get(probes.KINDS[kind], 0) + cnt
-            if 200 <= st < 300:
+            if probes.served(st, METHODS[me]):
                 entry["ok"] += cnt
         seen = None
         self.probed = set(hits)

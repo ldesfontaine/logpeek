@@ -161,11 +161,12 @@ class KeyboardTests(unittest.TestCase):
 class LayoutTests(unittest.TestCase):
     def test_two_second_screen_components(self):
         page = render(hostile_report(), nonce="n", toolbar={"csrf": "x", "live": True})
-        for anchor in ('id="verdict"', 'id="bar"', 'id="q"', 'id="chips"', 'id="kpis"', 'id="tl-svg"', 'id="facets"',
+        for anchor in ('id="watch"', 'id="bar"', 'id="causes"', 'id="q"', 'id="chips"', 'id="kpis"', 'id="tl-svg"', 'id="facets"',
                        'id="actionbar"', 'id="palette"', 'id="toast"'):
             self.assertIn(anchor, page)
-        self.assertLess(page.index('id="verdict"'), page.index('id="bar"'))
-        self.assertLess(page.index('id="bar"'), page.index('id="kpis"'))
+        self.assertLess(page.index('id="watch"'), page.index('id="bar"'))
+        self.assertLess(page.index('id="bar"'), page.index('id="causes"'))
+        self.assertLess(page.index('id="causes"'), page.index('id="kpis"'))
         self.assertLess(page.index('id="kpis"'), page.index('id="tl-svg"'))
         self.assertLess(page.index('id="tl-svg"'), page.index('id="facets"'))
         self.assertIn(".fbar{position:sticky;top:0", render_html._CSS)

@@ -1,6 +1,6 @@
 """Lignes ``vhost_node`` **fictives** : aucun log réel, adresses de documentation, sites en ``example.com``.
 
-Usage : python3 tests/fixtures/gen_vhost_node.py DOSSIER [Mo par nœud] [nœuds] [vhost_node|combined]
+Usage : python3 tests/fixtures/gen_vhost_node.py DOSSIER [Mo par nœud] [nœuds] [vhost_node|combined] [sites]
         puis : ./bin/logpeek DOSSIER --check
 """
 
@@ -61,10 +61,10 @@ def as_combined(text: str) -> str:
     return f'{head.split(" ")[3]} - - [{when}] {request} {status.replace("-", "499")} {size} {tail}'
 
 
-def write(path: str, megabytes: float, node: str, fmt: str = "vhost_node") -> int:
+def write(path: str, megabytes: float, node: str, fmt: str = "vhost_node", sites: int = 12) -> int:
     limit, size, count = megabytes * 1024 * 1024, 0, 0
     with open(path, "w", encoding="utf-8") as fh:
-        for text in lines(node, broken=0 if fmt == "combined" else 5000):
+        for text in lines(node, sites=sites, broken=0 if fmt == "combined" else 5000):
             text = (as_combined(text) if fmt == "combined" else text) + "\n"
             fh.write(text)
             size += len(text)
@@ -75,7 +75,7 @@ def write(path: str, megabytes: float, node: str, fmt: str = "vhost_node") -> in
 
 if __name__ == "__main__":
     folder, mb, nodes = sys.argv[1], float((sys.argv[2:] or ["90"])[0]), int((sys.argv[3:] or ["4"])[0])
-    kind = (sys.argv[4:] or ["vhost_node"])[0]
+    kind, count = (sys.argv[4:] or ["vhost_node"])[0], int((sys.argv[5:] or ["12"])[0])
     os.makedirs(folder, exist_ok=True)
     for k in range(1, nodes + 1):
-        print(f"node{k}.log", write(os.path.join(folder, f"node{k}.log"), mb, f"node{k}", kind), "lignes fictives")
+        print(f"node{k}.log", write(os.path.join(folder, f"node{k}.log"), mb, f"node{k}", kind, count), "lignes fictives")

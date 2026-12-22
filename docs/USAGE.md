@@ -60,7 +60,7 @@ aucun `*access*.log*` est relu avec `*.log*`, journaux d'erreurs exceptés.
 | `--glob '*access*.log*'` | fichiers retenus dans un dossier |
 | `--factor 3` | seuil de pic en × médiane |
 | `--cli` · `--json` · `--export F` · `--no-open` · `--port N` | sorties |
-| `--check` | contrôle de lecture : format, lignes lues et ignorées, motifs des rejets, mémoire, durée ; **aucun contenu des logs** |
+| `--check` | contrôle de lecture : format, lignes lues et ignorées, motifs des rejets, bloc « À regarder » avec des noms remplacés (site A, IP 1), mémoire, durée ; **aucun contenu des logs**. Porte sur tout le fichier et écrit la période ; l'interface, elle, lit 24 h par défaut et le dit |
 | `--export-mask-ip` | export : IP tronquées en /24 (IPv4) et /48 (IPv6) |
 | `--no-facets` | sans moteur de filtres SQLite : UI sur le rapport seul (vhost et classes de codes) |
 | `--warn-mb 200` | pre-flight : avertit et demande `o/N` au-delà de 200 Mo sur disque ou 1,5 Go décompressés estimés |
@@ -110,9 +110,9 @@ Sans vhost dans la ligne, il est déduit du nom de fichier (`boutique.example.co
 (`rt=$request_time urt="$upstream_response_time"`, ou les deux valeurs nues), dans le JSON Nginx (`request_time`,
 `upstream_response_time`), Caddy (`duration`) et Traefik (`Duration`, `OriginDuration`, ou `12ms` en fin de ligne CLF).
 Un bloc « Les plus lents » classe alors les sites et les pages (comptées par site) par p95, avec médiane et nombre de
-requêtes, à partir de 20 requêtes. Un 5e chiffre affiche le p95 et celui du backend (p50 et p99 au survol), recalculés à chaque filtre ; un p95 ≥ 1 s et ×3 devient un
-verdict (« backend » ou « clients lents / réseau »). Sans ces champs : ni chiffre, ni colonne, ni 0. Les percentiles
-viennent d'un histogramme : approchés à ±12 %. `%D` d'Apache est un entier sans unité : passer par `--format` après conversion.
+requêtes, à partir de 20 requêtes. Un 5e chiffre affiche le p95 et celui du backend (p50 et p99 au survol), recalculés à chaque filtre.
+Sans ces champs : ni chiffre, ni colonne, ni tri, ni alerte de durée, ni 0. Les percentiles viennent d'un histogramme :
+approchés à ±12 %. `%D` d'Apache est un entier sans unité : passer par `--format` après conversion.
 
 ```nginx
 log_format timed '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
@@ -121,17 +121,18 @@ log_format timed '$remote_addr - $remote_user [$time_local] "$request" $status $
 
 ## Dans la page : 2 secondes, 3 clics
 
-Les 5 facettes tiennent en 1280×800 et 1366×768, sans scroll :
+Les 5 facettes tiennent en 1280×800 et 1366×768, sans scroll, avec une alerte ; chaque alerte de plus prend une ligne :
 
 ```
 logpeek  Démo, données fictives  3 sites, 9 488 requêtes, 19 déc. 08:00–16:59   Relire  Copier le post-mortem  Exporter
-✕ Un crawl Meta met boutique.example.com en erreur                                                  [Isoler ↵]
-  meta-externalagent envoie 94 % des requêtes, quasi absent avant.  UA déclaré, non vérifié.  4 sondes depuis 1 IP
+✕ boutique.example.com répond souvent en erreur                    À regarder  Sur tout le fichier, 19 déc. 08:00–16:59
+✕ boutique.example.com   répond souvent en erreur   29 % de 5xx   1 703 sur 5 949 requêtes
 Filtrer…  /        [14:05 à 14:25 ×] [+ vhost: boutique.example.com ×] [− classe: bot-search ×]      Effacer ⇧Esc
+Vue : un crawl Meta met boutique.example.com en erreur.  meta-externalagent envoie 94 % (3 592 sur 3 810)…  Isoler ↵
 45 % de 5xx                   215 req/min            3 810 req               199 IP
-499 16 %, autres 4xx 0,1 %    au pic, médiane 11     ×17 vs 80 min avant     25 réseaux, 95 % bots
+1 698 sur 3 810 req, 499…     au pic, médiane 200    ×17 vs 80 min avant     25 réseaux, 95 % bots (3 630 req)
 timeline pleine largeur : trafic total en fond, trafic filtré devant        Pic 1, 215 req/min ▐███▌
-Bots et agents  req part avant     Codes  req part avant     Vhosts  req part avant
+Bots et agents  req part avant     Codes  req part avant     Vhosts [Chercher un site]  req ↓ 5xx p95 avant
 Pages, absentes avant                          req part     IP /24 /16             req part
 Bloquer meta-externalagent  Nginx, réponse 444        Commande zgrep Ctrl ⇧ L   Actions Ctrl K   [Copier la règle c]
 ```
@@ -139,19 +140,21 @@ Bloquer meta-externalagent  Nginx, réponse 444        Commande zgrep Ctrl ⇧ L
 Zéro bloc vide : une facette sans ligne n'est pas affichée, une comparaison impossible n'affiche rien (jamais `—`). Le
 fuseau et le seuil de pic sont au survol du contexte ; le format et les lignes ignorées sont écrits à côté. Une seule action principale (orange).
 
-- **Verdict** : une phrase, puis les chiffres qui la justifient, contre une baseline explicite (même durée juste avant la
-  sélection, hors pics ; à défaut la médiane de la fenêtre). « Met X en erreur » exige au moins 1 % de 5xx dans la vue. Le
-  glyphe porte la gravité la plus haute de l'écran. Le pire pic est présélectionné.
-  Scénarios : crawl, rafale sur une page (100 requêtes au moins), brute-force d'authentification, panne backend, scanner
-  (un **2xx sur `/.env`, `/.git`…** passe en tête), latence, redirections.
-- **Sondes** : « N sondes depuis N IP » sous le verdict, absent s'il n'y en a pas. Un clic = `+ sondes: toutes`.
+- **Titre et « À regarder »** : les alertes de tous les logs chargés. Voir [À regarder](#à-regarder).
+- **Cause de la vue** : sous les filtres, une phrase sans gravité dit ce qui explique la vue affichée, contre une baseline
+  explicite (même durée juste avant la sélection, hors pics ; à défaut la médiane de la fenêtre) : force brute, crawl, rafale sur une page (100 requêtes au moins), sondes. « Isoler » (`↵`)
+  ajoute son filtre. « Met X en erreur » exige au moins 1 % de 5xx dans la vue. Le pire pic est présélectionné.
+- **Sondes** : « N sondes depuis N IP » sur la même ligne, absent s'il n'y en a pas. Un clic = `+ sondes: toutes`.
   Voir [Sondes et brute-force](#sondes-et-brute-force).
 - **Copier le post-mortem** : voir [Post-mortem](#post-mortem-markdown).
 - **Chips** : `+` inclure (fond mauve), `−` exclure (bordure orange pointillée), chip gris = période. Plusieurs valeurs d'une
   même dimension : **OU** ; dimensions différentes : **ET** ; exclusions : **ET NON**. Clic sur `+`/`−` : inverser ;
   `×` : retirer. Résultat vide : le dernier chip est désigné, `Esc` le retire. L'état vit dans le fragment d'URL
   (lien partageable).
-- **4 chiffres** recalculés à chaque filtre, le plus urgent d'abord : les erreurs dès 1 % de 5xx, sinon le débit. Clic sur
+- **Pourcentages** : toujours avec leur nombre de requêtes, à côté ou dans la colonne `req` de la même ligne. Entiers à partir de
+  10 %, avec une décimale à moins d'un point d'un seuil, et davantage si l'arrondi tombait pile dessus (30,5 %, pas 30 %).
+- **Débit** : pic et médiane portent sur les mêmes barres, celles de la période affichée ; sous 10 req/min, une décimale.
+- **4 chiffres** recalculés à chaque filtre, le plus urgent d'abord : les erreurs dès qu'elles dépassent un seuil du bloc, sinon le débit. Clic sur
   les erreurs → `+ code: 5xx` ; clic sur les IP → bots seuls, `Alt+clic` → humains seuls. Le volume porte la comparaison
   (« ×17 vs 80 min avant ») ; les autres rapports sont au survol. 5e chiffre, la latence, si les logs la portent.
 - **Timeline** : glisser = plage, clic sur un pic nommé = pic entier (second clic : tout), double-clic = tout. Au survol,
@@ -160,6 +163,10 @@ fuseau et le seuil de pic sont au survol du contexte ; le format et les lignes i
   d'abord), 5 lignes puis « N autres » ; le fond montre la part. Colonne `avant` : ×N, `absent`, ou `≈ absent` (×1000 et
   plus), en orange dès ×10 ; si toutes les lignes affichées étaient absentes, le titre le dit une fois. Clic sur la ligne
   = inclure ; `−` (au survol ou au focus) ou `Alt+clic` = exclure. `/produit/12` et `/produit/98` comptent pour une page.
+- **Vhosts** : tous les sites de la vue, avec leurs requêtes, leur part de 5xx et leur p95 (à partir de 20 durées). Le champ
+  « Chercher un site » filtre la liste pendant la frappe, sans toucher aux filtres ; un clic sur `req`, `5xx` ou `p95` trie du
+  plus grand au plus petit. « Voir les N sites » déroule tout, par 100. Au clavier : `Ctrl+K` puis « Chercher un site » ou
+  « Trier les sites par… », `↓` ou `↵` va du champ à la liste, `↑` revient au champ, `Esc` vide la recherche.
 - **Nœuds** et **Les plus lents** apparaissent en dessous si les logs portent au moins deux nœuds, ou des durées. Un clic
   sur une page lente filtre son site et son adresse.
 - **Qui possède cette IP ?** « whois » au survol d'une ligne IP (ou `w`) déplie sous la ligne l'organisation, le pays, la
@@ -167,12 +174,54 @@ fuseau et le seuil de pic sont au survol du contexte ; le format et les lignes i
 - **Action** : la mitigation suit le filtre actif ; un clic sur son nom ouvre les onglets, la commande de test et le
   retour arrière. Une copie réussie s'affiche sur le bouton (« Copié »).
 
+### À regarder
+
+Cinq lignes au plus : le site, le problème, le chiffre et le nombre de requêtes. Le titre de la page reprend la première ;
+si rien ne dépasse un seuil, il dit « Rien de critique ». Au-delà de cinq, le nombre d'alertes non affichées est écrit.
+
+| Gravité | Règle | Minimum | Filtre appliqué au clic |
+| --- | --- | --- | --- |
+| Critique | fichier sensible servi (`/.env`, `/.git/config`, sauvegarde…) en 200 ou 206 | 1 réponse | site + ces chemins + 200, 206 |
+| Critique | 5xx ≥ 5 % des requêtes d'un site | 10 erreurs | site + 5xx |
+| Critique | p95 ≥ 5 s | 20 requêtes avec une durée | site |
+| À surveiller | 5xx ≥ 1 % | 5 erreurs | site + 5xx |
+| À surveiller | temps médian ≥ 1 s | 20 requêtes avec une durée | site |
+| À surveiller | une IP fait plus de 30 % des requêtes d'un site | 200 requêtes sur le site | site + IP |
+| À surveiller | 50 réponses 401, 403 ou 404 à une même IP, tous sites confondus | | IP + 401, 403, 404 |
+
+- **Seuils** : tous dans `logpeek/thresholds.py`, à relire au lancement suivant.
+- **Période** : écrite à côté du titre. L'interface lit les dernières 24 h par défaut ; si des lignes ou des fichiers plus anciens
+  existent, le bloc le dit (« Non contrôlé : 2 879 lignes plus anciennes ») et « Contrôler tout le fichier » relit tout. « Rien
+  de critique » sans précision veut dire que tout a été lu ; sinon il est suivi de sa limite (« sur les dernières 24 h »).
+- **Portée** : tous les logs chargés. Le bloc ne change pas quand on filtre, et l'écran le dit. Un clic **remplace** les
+  filtres et la période en cours, pour que la vue montre les chiffres de l'alerte ; second clic : tout ; `Ctrl+Z` : retour.
+- **Fichier sensible** : `.env`, `.git`, `.aws`…, sauvegardes, exports SQL, clés privées (`id_rsa`, `id_ed25519`, `*.key`, et
+  `*.pem` dont le nom contient `key` ou `priv`). Pas les clés publiques, les certificats ni les listes d'exclusion
+  (`.gitignore`…). Un chemin encodé est lu comme le serveur le lit (`/%2eenv` = `/.env`, une seule passe). Un `HEAD` n'envoie pas
+  de contenu : jamais compté comme servi.
+- **Fichier sensible servi** : une ligne par site, avec le chemin le plus servi, le nombre d'autres chemins et de réponses. C'est un
+  constat à vérifier, pas une preuve : un site qui renvoie sa page d'accueil pour toute adresse répond aussi 200. Comparer avec
+  `curl`, et si le fichier est réel, le retirer puis révoquer ses secrets. logpeek ne lit pas la taille des réponses.
+- **Ordre** : le rouge avant l'orange, puis l'ordre du tableau, puis le plus de fichiers servis ou de 5xx, le temps le plus long, le plus de
+  requêtes de l'IP ou le plus de 401, 403, 404. À égalité : le plus de requêtes, puis le nom.
+- **Plus de cinq alertes** : le rouge se sert d'abord et ne cède jamais une ligne à l'orange. À gravité égale, chaque règle
+  reçoit une ligne, puis une deuxième au plus (`MAX_PER_RULE`) tant qu'une autre attend ; la place qui reste va aux alertes
+  écartées, dans l'ordre. L'affichage reste trié du plus grave au moins grave, et `--check` montre les mêmes lignes.
+- **Une ligne par site et par mesure** : un site rouge pour ses 5xx n'a pas de seconde ligne orange pour les mêmes 5xx. Le p95
+  et la médiane sont une seule mesure, le temps : la médiane est alors écrite à côté du p95.
+- **Jamais une alerte** : un 301, un 302 ou un 304 à lui seul ; une ligne sans code, sans durée ou sans IP lisible.
+- **Exactitude** : 1 s et 5 s sont des bornes de l'histogramme des durées, donc le dépassement d'un seuil est exact à la
+  milliseconde ; seule la valeur affichée (« ≈ ») est approchée à ±12 %.
+- **Derrière un CDN ou un proxy** qui n'est pas remplacé par l'IP du client dans les logs, la règle « une IP » désigne ce
+  proxy sur chaque site.
+- Le bloc demande la base de filtres : `--no-facets`, `--cli` et `--json` gardent le seul constat de pic.
+
 ### Clavier (AZERTY sans Vim, souris équivalente)
 
 | Intention | Clavier | Souris |
 | --- | --- | --- |
 | Rechercher / ajouter un filtre (toutes dimensions) | `/` | clic sur la barre |
-| Inclure la ligne focalisée · sinon isoler le verdict | `↵` | clic |
+| Inclure la ligne focalisée · sinon isoler la cause de la vue | `↵` | clic |
 | Exclure | `-` ou `Alt+↵` | bouton `−`, `Alt+clic` |
 | Se déplacer | `↑↓` dans une facette, `←→` entre facettes, `Tab` | — |
 | Qui possède l'IP focalisée ? | `w` | `whois` |
@@ -190,7 +239,7 @@ Les touches seules sont inactives pendant la saisie. Aucune navigation `hjkl`, p
 
 En UI locale (et pour `--export`), chaque lot de lignes part en T vers l'agrégateur du rapport et vers une base
 SQLite **sur disque** : faits au grain minute, dictionnaire des valeurs (id = hash 63 bits), rollups au grain des
-barres d'affichage (`r`), à l'heure par IP (`rip`) et par URI (`ruri`), index composites. Un seul thread écrit, la
+barres d'affichage (`r`), à l'heure par IP (`rip`) et par URI (`ruri`), par site et IP (`rsip`), durées par heure et par site (`rlh`), index composites. Un seul thread écrit, la
 file est bornée (contre-pression).
 
 - **Emplacement** : `${XDG_CACHE_HOME:-~/.cache}/logpeek/run-<pid>-<hex>/` (0700, base 0600). **Jamais `/tmp`**
@@ -234,13 +283,13 @@ Une **sonde** est une requête vers un chemin qu'un scanner teste sur n'importe 
 
 | Genre (`probe=`) | Exemples | Compté |
 | --- | --- | --- |
-| `secret` | `/.env`, `/.git/`, `/.aws/`, `/.ssh/`, `*.sql`, `*.bak`, `/backup*.zip` | toujours |
+| `secret` | `/.env`, `/.git/`, `/.aws/`, `/.ssh/`, `*.sql`, `*.bak`, `/backup*.zip`, `/id_rsa`, `*.key` | toujours |
 | `exploit` | `/vendor/phpunit`, `/actuator`, `../` (chemin ou paramètre), `/cgi-bin/`, `${jndi:` | toujours |
 | `auth` | `/wp-login.php`, `/xmlrpc.php`, `/phpmyadmin` | **seulement si refusé** (code ≥ 400) |
 
 Le WordPress ou le phpMyAdmin légitime d'un client répond 200 ou 302 : il n'est jamais signalé. `/actuator/health`,
-`/actuator/prometheus` et `/server-status?auto` (supervision) sont exclus. Un 2xx sur un secret passe en verdict
-critique : à vérifier avec `curl`, une application qui répond 200 à toute URL produit le même code. Un `../` en paramètre est signalé
+`/actuator/prometheus` et `/server-status?auto` (supervision) sont exclus. Un fichier sensible servi (200 ou
+206) est une alerte critique, voir [À regarder](#à-regarder) ; `probe=leak` filtre ces chemins, servis ou non. Un `../` en paramètre est signalé
 par `?file=../*`, sans conserver le chemin visé.
 
 **Brute-force** : une même IP qui envoie au moins 30 `POST` d'authentification à 10/min ou plus, mesuré sur ses minutes
@@ -254,7 +303,7 @@ et `--json` un objet `probes`, tous deux absents s'il n'y en a pas.
 ## Post-mortem Markdown
 
 « Copier le post-mortem » (barre du haut, `Ctrl+⇧M` ou `Ctrl+K`) copie un résumé de **la vue affichée** : période et fuseau,
-cause → effets, filtres, chiffres, top sites / bots / codes / pages / IP, sondes, puis la mitigation proposée avec sa
+cause → effets, filtres, alertes du bloc « À regarder », chiffres, top sites / bots / codes / pages / IP, sondes, puis la mitigation proposée avec sa
 vérification, son test et son retour arrière. Listes simples (pas de tableau : Slack et Jira ne les rendent pas). Toute
 valeur issue des logs est en `code` : ni lien, ni image, ni mention injectable dans un ticket. Avec
 `--export-mask-ip`, les IP y sont tronquées aussi. Marche également dans un rapport exporté.
@@ -278,7 +327,7 @@ valeur issue des logs est en `code` : ni lien, ni image, ni mention injectable d
 
 Au parsing : paramètres de tracking retirés (`fbclid`, `gclid`, `utm_*`, `msclkid`, `_ga`, `igshid`, `srsltid`…),
 clés de query conservées et triées, valeurs masquées (`/shop/?filter_color=red&fbclid=…` → `/shop/?filter_color=*`),
-segments variables remplacés par `{n}`, `{uuid}`, `{hex}`. La valeur brute n'est jamais stockée ; seule une empreinte
+segments variables remplacés par `{n}`, `{uuid}`, `{hex}`, lettres, chiffres et `-._~` encodés rendus tels quels (`/%2e` = `/.`). La valeur brute n'est jamais stockée ; seule une empreinte
 sert à compter les variantes d'un motif.
 
 ## Mitigations
@@ -380,9 +429,9 @@ référence en Python pur (avec et sans rollups), la sécurité de l'API (Host, 
 fuzz sans erreur 500), l'autocomplétion et le whois (registre simulé : aucun test ne sort du poste), un parcours
 complet dans un vrai Chromium (ignoré s'il est absent ; `LOGPEEK_CHROME` choisit le binaire, `LOGPEEK_SHOTS=dossier`
 écrit les captures), le cycle de vie de la base (`~/.cache`, `SIGTERM`, `kill -9`), le verrou `set_authorizer`, la
-taxonomie (60 UA), les sondes, le brute-force et la latence (y compris leur absence totale quand il n'y a rien à
+taxonomie (60 UA), chaque règle du bloc « À regarder » aux bornes de son seuil, les sondes, le brute-force et la latence (y compris leur absence totale quand il n'y a rien à
 montrer), le post-mortem copié depuis des logs hostiles, les mitigations (UA hostiles, moteurs de recherche jamais bloqués) et l'UI (zéro vert, zéro Vim).
 `python3 tests/fixtures/bench_facets.py [lignes]` mesure le moteur de filtres ; `python3 tests/fixtures/gen_vhost_node.py
-DOSSIER 90 4` écrit 4 fichiers `vhost_node` fictifs de 90 Mo, à lire avec `logpeek DOSSIER --check`. La fixture `gen_demo.py` simule 3 nœuds, 8 vhosts et trois
+DOSSIER 90 4 vhost_node 194` écrit 4 fichiers `vhost_node` fictifs de 90 Mo et 194 sites, à lire avec `logpeek DOSSIER --check`. La fixture `gen_demo.py` simule 3 nœuds, 8 vhosts et trois
 incidents (scan, crawler, brute-force `wp-login` + panne d'amont en 502/504), avec uniquement des adresses et
 domaines réservés à la documentation.

@@ -1,4 +1,4 @@
-"""Verdict « CAUSE → EFFETS » (P0-5, fonctions pures) et mitigations générées (P0-6)."""
+"""Causes et chiffres d'une vue (P0-5, fonctions pures) et mitigations générées (P0-6)."""
 
 import re
 import shlex
@@ -25,69 +25,69 @@ def rows(name, items, total):
 
 class VerdictTests(unittest.TestCase):
     def test_calm(self):
-        v = verdict.evaluate(ctx(b=(4000, (3600, 80, 120, 200, 0))))
-        self.assertEqual((v["level"], v["glyph"]), ("ok", "●"))
-        self.assertTrue(v["line"].startswith("Calme"))
+        self.assertEqual(verdict.causes(ctx(b=(4000, (3600, 80, 120, 200, 0)))), [])
+
+    def test_empty_combination(self):
+        self.assertEqual(verdict.causes(ctx(n=0, cls=(0, 0, 0, 0, 0))), [])  # la page le dit : tests/test_e2e.py, test_6
+        kpis = {k["id"]: k for k in verdict.kpis(ctx(n=0, cls=(0, 0, 0, 0, 0)))}
+        self.assertEqual((kpis["volume"]["value"], kpis["errors"]["value"], kpis["errors"]["level"]), ("0 req", "0\u00a0% de 5xx", "ok"))
 
     def test_crawl_storm_meta(self):
         facets = rows("bot", [{"cls": "bot-ai", "fam": "Meta", "v": "meta-externalagent", "n": 610, "b": 40},
                               {"cls": "human", "fam": "Navigateurs", "v": "Chrome", "n": 390, "b": 3800}], 1000)
-        facets.update(rows("vhost", [{"v": f"v{i}.example.com", "n": 250, "b": 1000, "cls": [180, 0, 0, 70, 0]}
-                                     for i in range(4)], 1000))
-        v = verdict.evaluate(ctx(cls=(700, 20, 50, 230, 0), b=(1000, (970, 10, 15, 5, 0)), facets=facets))
-        self.assertEqual(v["scenarios"][0]["name"], "crawl")
-        self.assertIn("CAUSE crawl Meta · meta-externalagent ×61 · 61\u00a0%", v["line"])
-        self.assertIn("→ EFFETS 5xx 23\u00a0% · 4/23 vhosts", v["line"])
-        self.assertEqual(v["isolate"], {"agent": "meta-externalagent"})
-        self.assertEqual(v["unverified"], "UA déclaré · non vérifié (RDNS/ASN)")
+        facets.update(rows("vhost", [{"v": f"v{i}.example.com", "n": 250, "b": 1000, "c5": 70} for i in range(4)], 1000))
+        c = verdict.causes(ctx(cls=(700, 20, 50, 230, 0), b=(1000, (970, 10, 15, 5, 0)), facets=facets))[0]
+        self.assertEqual(c["name"], "crawl")
+        self.assertEqual(c["cause"], "crawl Meta · meta-externalagent ×61 · 61\u00a0% (610 sur 1\u202f000)")
+        self.assertEqual(c["effects"], "5xx 23\u00a0% (230 sur 1\u202f000) · 4/23 vhosts")
+        self.assertEqual(c["filter"], {"agent": "meta-externalagent"})
+        self.assertIn("61\u00a0% (610 sur 1\u202f000) des requêtes", c["detail"])  # jamais une part sans son nombre
+        self.assertEqual(c["unverified"], "UA déclaré · non vérifié (RDNS/ASN)")
 
     def test_flood_and_bruteforce(self):
         facets = rows("uri", [{"v": "/xmlrpc.php", "n": 700, "b": 10}, {"v": "/", "n": 300, "b": 3000}], 1000)
         facets.update(rows("ip", [{"v": "203.0.113.9", "n": 400, "b": None}], 1000))
-        v = verdict.evaluate(ctx(b=(4000, (3900, 40, 50, 10, 0)), facets=facets,
-                                 sensitive={"hits": [], "post_bf": 2000}))
-        names = [s["name"] for s in v["scenarios"]]
-        self.assertEqual(names[0], "bruteforce")  # critique : passe devant
-        flood = v["scenarios"][names.index("flood")]
-        self.assertIn("mono-source 203.0.113.9", flood["facts"][0])
-        self.assertEqual(v["level"], "crit")
+        found = verdict.causes(ctx(b=(4000, (3900, 40, 50, 10, 0)), facets=facets, sensitive={"hits": [], "post_bf": 2000}))
+        self.assertEqual([c["name"] for c in found], ["bruteforce", "flood"])
+        self.assertIn("mono-source 203.0.113.9", found[1]["facts"][0])
 
-    def test_backend_outage(self):
-        facets = rows("vhost", [{"v": "api.example.com", "n": 300, "b": 1200, "cls": [200, 0, 0, 100, 0]},
-                                {"v": "www.example.com", "n": 700, "b": 2800, "cls": [700, 0, 0, 0, 0]}], 1000)
-        v = verdict.evaluate(ctx(cls=(880, 10, 10, 100, 0), b=(4000, (3960, 20, 18, 2, 0)), facets=facets))
-        self.assertEqual(v["scenarios"][0]["name"], "backend")
-        self.assertEqual(v["level"], "crit")
-        self.assertIn("1/23 vhosts", v["line"])
-        self.assertIn("non loggé", v["scenarios"][0]["facts"][0])  # D15 : latence jamais affichée à 0
+    def test_served_secret_is_left_to_the_watch_block(self):
+        sens = {"hits": [{"v": "/.git/config", "n": 30, "ok": 0, "secret": True}, {"v": "/.env", "n": 12, "ok": 3, "secret": True}],
+                "post_bf": 0, "probes": {"n": 42}}
+        facets = rows("bot", [{"cls": "bot-ai", "fam": "Meta", "v": "meta-externalagent", "n": 900, "b": 1}], 1000)
+        found = verdict.causes(ctx(b=(4000, (3900, 40, 50, 10, 0)), facets=facets, sensitive=sens))
+        self.assertEqual([c["name"] for c in found], ["crawl", "scanner"])
+        self.assertNotIn("/.env", str([{k: v for k, v in c.items() if k != "facts"} for c in found]))
 
-    def test_scanner_200_on_secret_is_critical_first(self):
-        facets = rows("status", [{"v": "404", "n": 500}, {"v": "200", "n": 500}], 1000)
-        sens = {"hits": [{"v": "/.git/config", "n": 30, "ok": 0, "secret": True},
-                         {"v": "/.env", "n": 12, "ok": 3, "secret": True}], "post_bf": 0}
-        facets.update(rows("bot", [{"cls": "bot-ai", "fam": "Meta", "v": "meta-externalagent", "n": 900, "b": 1}], 1000))
-        v = verdict.evaluate(ctx(b=(4000, (3900, 40, 50, 10, 0)), facets=facets, sensitive=sens))
-        self.assertEqual(v["scenarios"][0]["name"], "scanner")
-        self.assertEqual(v["glyph"], "✕")
-        self.assertTrue(v["line"].startswith("CAUSE ✕ 200 sur /.env"))
+    def test_nothing_competes_with_the_watch_block(self):
+        """5xx, temps, 404 et redirections : seul « À regarder » en juge ; un 3xx n'est jamais signalé."""
+        facets = rows("vhost", [{"v": "old.example.com", "n": 1000, "b": 900, "c5": 100}], 1000)
+        facets.update(rows("status", [{"v": "301", "n": 500}, {"v": "404", "n": 400}, {"v": "502", "n": 100}], 1000))
+        for cls in ((0, 1000, 0, 0, 0), (100, 0, 800, 100, 0), (880, 10, 10, 100, 0)):
+            self.assertEqual(verdict.causes(ctx(cls=cls, b=(4000, (3960, 20, 18, 2, 0)), facets=facets)), [], cls)
 
-    def test_redirect_loop(self):
-        facets = rows("vhost", [{"v": "old.example.com", "n": 400, "b": 900, "cls": [40, 360, 0, 0, 0]}], 1000)
-        v = verdict.evaluate(ctx(cls=(600, 360, 20, 20, 0), b=(4000, (3800, 100, 50, 50, 0)), facets=facets))
-        self.assertEqual(v["scenarios"][0]["name"], "redirect")
-        self.assertIn("old.example.com", v["line"])
-
-    def test_empty_combination(self):
-        v = verdict.evaluate(ctx(n=0, cls=(0, 0, 0, 0, 0)))
-        self.assertTrue(v["empty"])
-        self.assertEqual(v["line"], "0 requête pour cette combinaison")
+    def test_headline_says_no_more_than_the_numbers(self):
+        bot = rows("bot", [{"cls": "bot-ai", "fam": "Meta", "v": "meta-externalagent", "n": 610, "b": 40}], 1000)
+        hurt = rows("vhost", [{"v": "a.example.com", "n": 500, "b": 1, "c5": 230}, {"v": "b.example.com", "n": 500, "b": 1, "c5": 0}], 1000)
+        base = (1000, (970, 10, 15, 5, 0))
+        c = verdict.causes(ctx(cls=(700, 20, 50, 230, 0), b=base, facets={**bot, **hurt}))[0]
+        self.assertEqual(c["headline"], "Un crawl Meta met a.example.com en erreur")
+        c = verdict.causes(ctx(cls=(996, 0, 0, 4, 0), b=base, facets=bot))[0]  # 0,4 % de 5xx : pas « en erreur »
+        self.assertEqual(c["headline"], "Un crawl Meta prend 61\u00a0% (610 sur 1\u202f000) du trafic")
+        # gravité du chiffre « Erreurs » : la même règle que le bloc, minimum d'erreurs compris
+        for cls, n, want in (((700, 20, 50, 230, 0), 1000, "crit"), ((900, 0, 0, 100, 0), 1000, "crit"), ((980, 0, 0, 20, 0), 1000, "warn"),
+                             ((996, 0, 0, 4, 0), 1000, "ok"), ((1000, 0, 0, 0, 0), 1000, "ok"), ((91, 0, 0, 9, 0), 100, "warn"), ((6, 0, 0, 4, 0), 10, "ok")):
+            errors = next(k for k in verdict.kpis(ctx(n=n, cls=cls, b=base)) if k["id"] == "errors")
+            self.assertEqual(errors["level"], want, cls)
 
     def test_kpis_value_share_and_baseline(self):
         k = verdict.kpis(ctx(b=(1000, (900, 20, 30, 50, 0))))
         self.assertEqual([x["title"] for x in k], ["Erreurs", "Débit", "Volume", "Origines"])  # l'urgence d'abord
+        self.assertEqual(k[0]["sub"], "50 sur 1\u202f000 req, 4xx : 3,0\u00a0% (30)")  # le nombre à côté de chaque part
+        self.assertIn("50\u00a0% bots (500 req)", k[3]["sub"])
         k = [k[2], k[1], k[0], k[3]]
         self.assertEqual(k[0]["value"], "1\u202f000 req")
-        self.assertEqual(k[0]["sub"], "50\u00a0% du total")
+        self.assertEqual(k[0]["sub"], "50\u00a0% des 2\u202f000 req")
         self.assertEqual(k[0]["ratio_label"], "×4,0 vs 40 min avant")
         self.assertEqual(k[2]["click"], {"status": "5xx"})
         self.assertEqual(k[3]["alt_click"], {"cls": "human-*"})
@@ -97,27 +97,32 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual([x["title"] for x in k], ["Débit", "Erreurs", "Volume", "Origines"])  # rien de grave
         self.assertTrue(k[2]["ratio_label"].startswith("—"))
 
-    def test_headline_says_no_more_than_the_numbers(self):
-        """Phrase lisible (A2) et gravité unique (A3) : la plus haute du verdict et des KPI."""
-        bot = rows("bot", [{"cls": "bot-ai", "fam": "Meta", "v": "meta-externalagent", "n": 610, "b": 40}], 1000)
-        hurt = rows("vhost", [{"v": "a.example.com", "n": 500, "b": 1, "cls": [270, 0, 0, 230, 0]},
-                              {"v": "b.example.com", "n": 500, "b": 1, "cls": [500, 0, 0, 0, 0]}], 1000)
-        base = (1000, (970, 10, 15, 5, 0))
-        v = verdict.evaluate(ctx(cls=(700, 20, 50, 230, 0), b=base, facets={**bot, **hurt}))
-        self.assertEqual(v["headline"], "Un crawl Meta met a.example.com en erreur")
-        self.assertEqual((v["level"], v["severity"]), ("warn", "crit"))
-        v = verdict.evaluate(ctx(cls=(996, 0, 0, 4, 0), b=base, facets=bot))  # 0,4 % de 5xx : pas « en erreur »
-        self.assertEqual(v["headline"], "Un crawl Meta prend 61\u00a0% du trafic")
-        v = verdict.evaluate(ctx(cls=(1000, 0, 0, 0, 0), b=base))
-        self.assertEqual((v["headline"], v["detail"], v["severity"]), ("Rien d'anormal sur cette vue", "", "ok"))
-        v = verdict.evaluate(ctx(cls=(900, 0, 0, 100, 0), b=(1000, (900, 0, 0, 100, 0))))
-        self.assertEqual((v["headline"], v["severity"]), ("10\u00a0% des réponses sont des erreurs 5xx", "crit"))
+
+    def test_every_share_carries_its_requests(self):
+        """Règle demandée : aucun pourcentage de requêtes sans leur nombre, dans aucun texte de la vue."""
+        facets = rows("bot", [{"cls": "bot-ai", "fam": "Meta", "v": "meta-externalagent", "n": 610, "b": 4}], 1000)
+        facets.update(rows("uri", [{"v": "/p", "n": 700, "b": 1}], 1000))
+        facets.update(rows("ip", [{"v": "203.0.113.9", "n": 400, "b": None}], 1000))
+        facets.update(rows("vhost", [{"v": "a.example.com", "n": 1000, "b": 1, "c5": 230}], 1000))
+        c = ctx(cls=(700, 20, 50, 230, 0), b=(1000, (970, 10, 15, 5, 0)), facets=facets,
+                sensitive={"hits": [{"v": "/.env", "n": 400, "ok": 0, "secret": True}], "post_bf": 0, "probes": {"n": 400}})
+        c["w"]["codes"]["499"] = 40
+        found = verdict.causes(c)
+        self.assertEqual([x["name"] for x in found], ["crawl", "flood", "scanner"])
+        texts = [t for x in found for t in (x["cause"], x["effects"], x["headline"], x["detail"], *x["facts"])]
+        texts += [k["sub"] for k in verdict.kpis(c)]
+        self.assertIn("499 : 4,0\u00a0% (40), autres 4xx : 1,0\u00a0% (10)", texts[-4])
+        for text in texts:
+            for part in re.split(r"(?<=\u00a0%)", text)[:-1]:
+                after = text[text.index(part) + len(part):]
+                self.assertTrue(re.match(r" (?:bots )?\((?:\d|\u202f)+(?: req| sur [\d\u202f]+)?\)| des [\d\u202f]+ req", after)
+                                or re.search(r"\d+ sondes sur [\d\u202f]+ req · [\d,]+\u00a0%$", part), text)
 
 
 class ActionTests(unittest.TestCase):
     def acts(self, qs, bot_rows=(), ip_rows=(), v=None):
         facets = {"bot": {"rows": list(bot_rows)}, "ip": {"rows": list(ip_rows)}}
-        return actions.for_view(parse_query(qs), facets, v or {}, logs_hint="/var/log/nginx/access.log*",
+        return actions.for_view(parse_query(qs), facets, v or [], logs_hint="/var/log/nginx/access.log*",
                                 fmt="combined")
 
     def code(self, act, tab):

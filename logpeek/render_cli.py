@@ -6,7 +6,7 @@ import json
 import os
 import time
 
-from .analyzer import fmt_factor, fmt_int, fmt_pct
+from .analyzer import fmt_factor, fmt_int, fmt_pct, fmt_rpm
 from .latency import fmt_ms
 
 # Palette perso en couleurs 24 bits (aucun vert) ; désactivée hors TTY ou avec NO_COLOR.
@@ -51,7 +51,7 @@ def render(report: dict, color: bool = False) -> str:
     head = [f"{len(nodes)} nœud{'s' if len(nodes) > 1 else ''}"]
     if not report.get("empty"):
         head += [f"{totals['vhosts']} vhosts", f"{fmt_int(totals['requests'])} req", f"{fmt_int(totals['ips'])} IPs",
-                 f"5xx {fmt_pct(totals['rate_5xx'])}"]
+                 f"5xx {fmt_pct(totals['classes']['5xx'] / totals['requests'])} ({fmt_int(totals['classes']['5xx'])})"]
     out.append(p("logpeek", "ok", True) + "  " + p(" · ".join(head), "muted"))
     for src in report.get("sources", []):
         if src.get("error"):
@@ -76,7 +76,7 @@ def render(report: dict, color: bool = False) -> str:
         time.strftime("%d/%m %H:%M", time.gmtime(w["end"] + tz))
     out.append("")
     out.append(p(sparkline(series["total"]), "ok") + "  " + p(span, "muted"))
-    out.append(p(f"médiane {fmt_int(totals['median_rpm'])} req/min · max {fmt_int(totals['max_rpm'])} req/min", "muted"))
+    out.append(p(f"médiane {fmt_rpm(totals['median_rpm'])} req/min · max {fmt_rpm(totals['max_rpm'])} req/min", "muted"))
     lat, seen = report.get("latency"), report.get("probes")
     if lat:
         out.append(p(f"latence médiane {fmt_ms(lat['p50'])} · p95 {fmt_ms(lat['p95'])} · p99 {fmt_ms(lat['p99'])}"
@@ -86,7 +86,7 @@ def render(report: dict, color: bool = False) -> str:
         level = "crit" if leak else "warn"
         out.append(p(f"{_ICON[level]} {fmt_int(seen['n'])} sonde{'s' if seen['n'] > 1 else ''}", level, True)
                    + (f" de {fmt_int(seen['ips'])} IP" if seen["ips"] else "") + " · "
-                   + (p(f"200 sur {_cut(leak[0], 44)} ({fmt_int(leak[2])}×) : fuite probable", "crit") + " · " if leak
+                   + (p(f"200 sur {_cut(leak[0], 44)} ({fmt_int(leak[2])}×), à vérifier", "crit") + " · " if leak
                       else "")
                    + p(" · ".join(f"{_cut(row[0], 32)} ×{fmt_int(row[1])}" for row in seen["paths"][:4]), "muted"))
     for peak in report["peaks"]:
@@ -94,11 +94,11 @@ def render(report: dict, color: bool = False) -> str:
         day = time.strftime("%d/%m", time.gmtime(peak["start"] + tz))
         out.append("")
         out.append(p(f"Pic {peak['id']}  {day} {peak['label']}  {factor}  ", peak["level"], True)
-                   + p(f"{fmt_int(peak['rpm'])} req/min (base {fmt_int(peak['base_rpm'])}) · "
+                   + p(f"{fmt_int(peak['requests'])} req, {fmt_rpm(peak['rpm'])} req/min (base {fmt_rpm(peak['base_rpm'])}) · "
                        f"{' + '.join(peak['badges'])} · vs {peak['ref']['label']}", "muted"))
         for f in peak["findings"]:
             key, label = p(f"{f['key']:<10}", f["level"]), _cut(f["label"], 44)
-            out.append(f"  {key} {label:<45} {f['main']:<22} {p(f['sub'] + (' · sonde' if 'sonde' in f['tags'] else ''), 'muted')}")
+            out.append(f"  {key} {label:<45} {f['main']:<27} {p(f['sub'] + (' · sonde' if 'sonde' in f['tags'] else ''), 'muted')}")
     out.append("")
     for dim, title in (("ip", "Top IPs"), ("req", "Top URLs"), ("vhost", "Top vhosts"), ("status", "Codes")):
         rows = report["top"].get(dim, [])[:5]
@@ -106,7 +106,7 @@ def render(report: dict, color: bool = False) -> str:
             out.append(p(title, "ok", True))
             for label, count in rows:
                 label = _NO_FIELD.get((dim, str(label)), label)
-                out.append(f"  {fmt_int(count):>9}  {p(fmt_pct(count / totals['requests']), 'muted'):<8}  {_cut(str(label), 70)}")
+                out.append(f"  {fmt_int(count):>9}  {p(format(fmt_pct(count / totals['requests']), '<8'), 'muted')}  {_cut(str(label), 70)}")
     return "\n".join(out) + "\n"
 
 

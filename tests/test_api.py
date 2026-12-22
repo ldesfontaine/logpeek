@@ -65,7 +65,7 @@ class ApiSecurityTests(ApiCase):
         self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
         self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
         self.assertIn("default-src 'none'", resp.getheader("Content-Security-Policy"))
-        self.assertIn("verdict", data)
+        self.assertIn("watch", data)
         resp, _ = self.api(**{"Sec-Fetch-Site": "none"})
         self.assertEqual(resp.status, 200)
         resp, _ = self.api(**{"Sec-Fetch-Site": None})  # client hors navigateur : X-Logpeek + cookie suffisent
@@ -197,9 +197,8 @@ class ThreeClicksMetaTests(ApiCase):
         peak = self.report["peaks"][0]
         base = f"from={peak['start']}&to={peak['end']}"
         _, view = self.api(base)  # accueil : pire pic pré-sélectionné (D9)
-        self.assertIn("meta-externalagent", view["verdict"]["line"])
-        self.assertTrue(view["verdict"]["line"].startswith("CAUSE crawl Meta"))
-        self.assertIn("EFFETS 5xx", view["verdict"]["line"])
+        self.assertTrue(view["causes"][0]["cause"].startswith("crawl Meta · meta-externalagent"))
+        self.assertIn("5xx", view["causes"][0]["effects"])
         self.assertEqual(view["facets"]["vhost"]["rows"][0]["v"], "shop.example.com")
         # clic 1 : vhost
         _, view = self.api(base + "&vhost=shop.example.com")

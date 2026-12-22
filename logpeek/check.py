@@ -1,7 +1,8 @@
 """``logpeek SOURCE --check`` : ce qui a été lu, sans rien montrer du contenu des logs.
 
 Des comptes, des motifs de rejet constants, la mémoire et la durée : ni IP, ni URL, ni User-Agent, ni site, ni nœud.
-Le résultat peut donc être copié dans un ticket. La lecture est la vraie : mêmes parseurs, même agrégation, même base
+Le résultat peut donc être copié dans un ticket. Le bloc « À regarder » y figure avec des noms remplacés (site A, IP 1),
+construits à partir des seuls nombres : aucun texte de l'écran, qui cite sites et IP, n'est repris. La lecture est la vraie : mêmes parseurs, même agrégation, même base
 de filtres que l'interface.
 """
 
@@ -11,7 +12,7 @@ import resource
 import sys
 import threading
 
-from . import formats
+from . import formats, watch
 from .analyzer import fmt_int
 from .parser import IP, NO_STATUS, NO_VALUE, RT, STATUS
 
@@ -34,9 +35,13 @@ class Tally:
 
 
 def peak_mb() -> float:
-    """Mémoire résidente maximale du processus (macOS compte en octets, Linux en Kio)."""
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak / (1024 * 1024 if sys.platform == "darwin" else 1024)
+    """Mémoire résidente maximale du processus. ``ru_maxrss`` compterait aussi, sous Linux, celle du programme qui a lancé
+    logpeek (le pic est transmis au processus enfant) : ``VmHWM`` d'abord. macOS compte en octets, Linux en Kio."""
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as fh:
+            return next(int(line.split()[1]) for line in fh if line.startswith("VmHWM:")) / 1024
+    except (OSError, StopIteration):
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
 
 
 def _row(label: str, value: str) -> str:
@@ -47,7 +52,50 @@ def _seconds(value: float) -> str:
     return f"{value:.1f} s".replace(".", ",")
 
 
-def render(report: dict, tally: Tally, read_s: float, build_s: float) -> str:
+LEVELS = {"crit": "critique", "warn": "à surveiller"}
+
+
+def _count(n: int, word: str) -> str:
+    return f"{fmt_int(n)} {word}{'s' if n > 1 else ''}"
+
+
+def _letters(k: int) -> str:
+    """0 → A, 25 → Z, 26 → AA."""
+    out = ""
+    while k >= 0:
+        out, k = chr(65 + k % 26) + out, k // 26 - 1
+    return out
+
+
+def _watch(seen: dict | None, cover: dict | None = None) -> list[str]:
+    """Bloc « À regarder » anonymisé : mêmes alertes, même ordre et mêmes chiffres que l'écran, sans aucun nom."""
+    cover = cover or {"on": "sur tout le fichier", "whole": True}
+    if (seen or {}).get("truncated"):  # base de filtres pleine (4 Go)
+        cover = {**cover, "on": "sur la partie chargée", "whole": False}
+    out = ["", f"À regarder, {cover['on']}, noms remplacés"]
+    if cover.get("period"):
+        out.append(_row("période", cover["period"] + ", heure des logs" + ("" if cover["whole"] else " ; le reste n'est pas contrôlé")))
+    if not seen:
+        return [*out, _row("non calculé", "sans la base de filtres, aucune alerte")]
+    sites: dict = {}
+    ips: dict = {}
+    if not seen["rows"]:
+        out.append(f"  Rien de critique {cover['on']} : aucun seuil dépassé")
+    for k, a in enumerate(seen["rows"], 1):
+        who = f"{fmt_int(a['sites'])} sites" if a["site"] is None else "site " + _letters(sites.setdefault(a["site"], len(sites)))
+        if a["ip"]:
+            who += f", IP {ips.setdefault(a['ip'], len(ips)) + 1}"
+        out.append(f"  {k}. {LEVELS[a['level']]:<13} {who:<20} {a['figure']}, {a['basis']}")
+    out.append(_row("alertes", f"{fmt_int(seen['total'])}, dont {_count(seen['crit'], 'critique')} et {_count(len(seen['rows']), 'affichée')}"))
+    out += ["", "Alertes par règle"]
+    width = max(len(text) for _, _, text in watch.RULES)
+    for rule, level, text in watch.RULES:
+        off = rule in ("p95", "median") and not seen["timed"]
+        out.append(f"  {LEVELS[level]:<13} {text:<{width}}  {'aucune durée dans le log' if off else fmt_int(seen['rules'][rule])}")
+    return out
+
+
+def render(report: dict, tally: Tally, read_s: float, build_s: float, seen: dict | None = None) -> str:
     out = ["Contrôle de lecture, sans aucun contenu des logs"]
     files = [f for s in report["sources"] for f in s.get("files") or []]
     for src in report["sources"]:
@@ -78,4 +126,6 @@ def render(report: dict, tally: Tally, read_s: float, build_s: float) -> str:
         out.append(_row("formats essayés", formats.tried()))
     out.append(_row("durée", f"{_seconds(read_s)} de lecture, {_seconds(build_s)} d'index"))
     out.append(_row("mémoire max", f"{peak_mb():.0f} Mo"))
+    if not report.get("empty"):
+        out += _watch(seen, report["coverage"])
     return "\n".join(out) + "\n"

@@ -124,7 +124,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         target = "/"
         if path == "/refresh":
-            self.server.refresh()
+            self.server.refresh(whole=(fields.get("whole") or [""])[0] == "1")
         else:
             value = (fields.get("value") or [""])[0]
             error = self.server.load((fields.get("kind") or [""])[0], value)
@@ -450,11 +450,12 @@ class ReportServer(ThreadingHTTPServer):
                 old.close()
         return None
 
-    def refresh(self) -> None:
+    def refresh(self, whole: bool = False) -> None:
+        """Relit les sources ; ``whole`` : en entier, sans la limite de 24 h, et les relectures suivantes aussi."""
         if self._reload is None:
             return
         with self._reload_lock:  # une relecture à la fois
-            result = self._reload()
+            result = self._reload(whole=True) if whole else self._reload()
             if isinstance(result, tuple):
                 report, store = result
                 old, self.store = self.store, store  # bascule du pointeur, puis suppression de l'ancienne base

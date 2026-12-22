@@ -1,13 +1,12 @@
 """Banc d'essai FacetStore : 1 M lignes réalistes (24 h, 20 vhosts, ~65 k IP, ~4 k UA, orage Meta d'1 h).
 
 Usage : python3 tests/fixtures/bench_facets.py [lignes] [--adversarial]
-Mesure : ingestion (Tee Aggregator + FacetStore), construction (index, rollups), RAM (maxrss), disque, latence
+Mesure : ingestion (Tee Aggregator + FacetStore), construction (index, rollups), RAM (pic), disque, latence
 des vues ``/api/query`` (moteur seul, cache LRU vidé) p50 / p95.
 """
 
 import os
 import random
-import resource
 import statistics
 import sys
 import time
@@ -17,13 +16,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 
 from logpeek.analyzer import Aggregator, analyze  # noqa: E402
+from logpeek.check import peak_mb as rss_mb  # noqa: E402
 from logpeek.facets import FacetStore, parse_query  # noqa: E402
 from logpeek.parser import normalize_uri  # noqa: E402
 from logpeek.sources import Tee  # noqa: E402
-
-
-def rss_mb() -> float:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
 ADVERSARIAL = "--adversarial" in sys.argv  # ~700 k IPv6 distinctes : rollup IP abandonné, pire cas
@@ -100,7 +96,7 @@ def main(n: int) -> None:
     times.sort()
     print(f"lignes {n:,} · f {store.rows:,} lignes · rollups {sorted(store.rollups)} · collisions {store.collisions}")
     print(f"ingestion {ingest:.1f} s · construction {build:.1f} s · disque {disk:.0f} Mo")
-    print(f"maxrss {rss_mb():.0f} Mo (départ {base_rss:.0f} Mo)")
+    print(f"pic {rss_mb():.0f} Mo (départ {base_rss:.0f} Mo)")
     print(f"vue /api/query (moteur, cache vidé, {len(times)} requêtes) : p50 {statistics.median(times):.0f} ms · "
           f"p95 {times[int(len(times) * 0.95) - 1]:.0f} ms · max {times[-1]:.0f} ms")
     store.close()
