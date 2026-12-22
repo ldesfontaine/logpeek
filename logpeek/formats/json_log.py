@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from ..parser import NO_VHOST, clean, normalize_uri, parse_any_time, split_request, timed, to_ms
+from ..parser import NO_VHOST, clean, normalize_uri, parse_any_time, sized, split_request, timed, to_ms
 from .base import Format
 
 
@@ -62,7 +62,8 @@ def parse_json(line: str, node: str, vhost: str = NO_VHOST):
         rt = to_ms(_jget(data, "request_time") if not req else data.get("duration"))  # Caddy : secondes
         ut = to_ms(_jget(data, "upstream_response_time"))
     record = (ts, node, vhost, clean(str(ip), 64), method, path, code, clean(str(ua or "-")), var)
-    return timed(record, rt, ut), tz
+    size = _jget(data, "body_bytes_sent", "bytes_sent", "DownstreamContentSize", "size")  # Nginx, Traefik, Caddy
+    return sized(timed(record, rt, ut), size), tz
 
 
 FORMAT = Format("json", "JSON", parse_json)

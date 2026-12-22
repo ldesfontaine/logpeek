@@ -13,7 +13,7 @@ Cycle de vie :
 Schéma : faits ``f`` au grain minute, dictionnaire ``dim`` (id = hash 63 bits), rollups sans IP ni URI ``r`` (grain
 = barre d'affichage) et ``rh`` (heure), ``rip`` / ``ruri`` à l'heure, ``ripw`` (IP) et ``rsip`` (site × IP) sur la
 fenêtre entière, ``tl`` (timeline totale = silhouette fantôme). ``nd`` : nœud. ``dim.sens`` : genre de sonde du chemin
-(``probes.KINDS``). Si les logs portent des durées : ``rl`` (barre × histogramme de latence), ``rlw`` (le même sur la
+(``probes.KINDS``) ; ``leak`` et ``doubt`` : chemins au nom sûr ou ambigu ; ``sz`` : tailles des réponses des seconds. Si les logs portent des durées : ``rl`` (barre × histogramme de latence), ``rlw`` (le même sur la
 fenêtre entière), ``rlh`` (durées par heure et par site) et l'index couvrant ``f_wide`` (plus lents, vues larges). Index composites ``(facette, temps)``. Un
 rollup de plus d'un tiers de ``f`` (cardinalité de botnet) est abandonné : la requête retombe sur ``f``. Le bloc « À
 regarder » (``watch``) est calculé une seule fois, à la fin de la construction.
@@ -45,7 +45,7 @@ from urllib.parse import parse_qsl, quote
 
 from . import analyzer, latency, probes, thresholds, watch
 from .classify import BOT_CLASSES, CLASS_INDEX, CLASSES, NON_HUMAN, UNVERIFIED, taxonomy
-from .parser import IP, METHOD, NO_STATUS, NO_VALUE, NODE, PATH, RT, STATUS, TS, UA, UT, VHOST, parse_iso_time
+from .parser import IP, METHOD, NO_STATUS, NO_VALUE, NODE, PATH, RT, SIZE, STATUS, TS, UA, UT, VHOST, parse_iso_time
 
 K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG, K_ND = 1, 2, 3, 4, 5, 6, 7
 _SECOND = itemgetter(1)
@@ -329,7 +329,7 @@ def parse_query(qs: str, *, families: set | None = None) -> dict:
             values = [value]
         elif dim == "probe":
             if value not in probes.FILTERS:
-                raise QueryError(400, "sonde : *, secret, exploit, auth ou leak")
+                raise QueryError(400, "sonde : *, secret, exploit, auth, leak ou doubt")
             values = [value]
         elif dim == "ip":
             if value != NO_VALUE:
@@ -415,16 +415,19 @@ def _uris_of(kinds) -> str:
     return f"uri IN (SELECT id FROM dim WHERE sens > 0 AND sens IN ({', '.join(str(int(k)) for k in kinds)}))"
 
 
-LEAKS = "uri IN (SELECT id FROM leak)"  # table remplie à la construction par ``probes.leaks``, seule règle
+# chemins à vérifier s'ils sont servis, nom sûr ou ambigu : tables remplies à la construction par ``probes.level``, seule règle
+LEAKS, DOUBTS = "uri IN (SELECT id FROM leak)", "uri IN (SELECT id FROM doubt)"
+_TABLES = {"leak": LEAKS, "doubt": DOUBTS}
 
 
 def _probe_cond(values: list) -> tuple[str, list]:
-    """Même règle que ``probes.counts`` : porte d'administration comptée seulement si elle est refusée."""
-    wanted = {1, 2, 3} if "*" in values else {probes.KINDS.index(v) for v in values if v != "leak"}
-    parts = [LEAKS] if "leak" in values else []
-    parts += [_uris_of(sorted(wanted - {probes.AUTH}))] if wanted - {probes.AUTH} else []
-    if probes.AUTH in wanted:
-        parts.append(f"({_uris_of([probes.AUTH])} AND st >= 400)")
+    """Même règle que ``probes.counts`` : porte d'administration et nom ambigu comptés seulement s'ils sont refusés."""
+    refused = set(probes.REFUSED)
+    wanted = {probes.SECRET, probes.EXPLOIT} | refused if "*" in values else {probes.KINDS.index(v) for v in values if v not in _TABLES}
+    parts = [sql for name, sql in _TABLES.items() if name in values]
+    parts += [_uris_of(sorted(wanted - refused))] if wanted - refused else []
+    if wanted & refused:
+        parts.append(f"({_uris_of(sorted(wanted & refused))} AND st >= 400)")
     return "(" + " OR ".join(parts) + ")", []
 
 
@@ -563,6 +566,7 @@ class FacetStore:
                            st INTEGER, uri INTEGER, me INTEGER, nd INTEGER, rb INTEGER, ub INTEGER, n INTEGER);
             CREATE TABLE dim(id INTEGER, kind INTEGER, val TEXT, ip4 INTEGER, ip6hi INTEGER, sens INTEGER);
             CREATE TABLE uvar(uri INTEGER, h INTEGER);
+            CREATE TABLE sz(m INTEGER, vh INTEGER, uri INTEGER, lo INTEGER, hi INTEGER, n INTEGER);
             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
         """)
         return conn
@@ -576,6 +580,7 @@ class FacetStore:
         agg: dict = {}
         dims: list = []
         uvars: set = set()
+        sizes: dict = {}  # (minute, site, page) → [taille minimale, maximale, réponses] : fichiers au nom ambigu servis
         ids: dict = {k: {} for k in (K_VH, K_UA, K_IP, K_URI, K_FAM, K_AG, K_ND)}  # valeur → id (objets int partagés)
         minutes: dict = {}
         size = [0]
@@ -619,6 +624,8 @@ class FacetStore:
                 self._w.executemany("INSERT INTO dim VALUES (?,?,?,?,?,?)", dims)
                 self._w.executemany("INSERT INTO f VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                     [(*k, n) if len(k) == 13 else (*k, None, None, n) for k, n in agg.items()])
+                if sizes:
+                    self._w.executemany("INSERT INTO sz VALUES (?,?,?,?,?,?)", [(*k, *v) for k, v in sizes.items()])
                 if uvars:
                     self._w.executemany("INSERT INTO uvar VALUES (?,?)", list(uvars))
                 self._w.execute("COMMIT")
@@ -628,6 +635,7 @@ class FacetStore:
             agg.clear()
             dims.clear()
             uvars.clear()
+            sizes.clear()
 
         while True:
             batch = self._queue.get()
@@ -679,7 +687,10 @@ class FacetStore:
                 key = (minute, vh_id, info[0], info[1], info[2], info[3], ip_id, r[STATUS], uri_id,
                        METHOD_INDEX.get(r[METHOD], 0), nd_id)
                 if len(r) > RT:
-                    self.timed = True
+                    self.timed = self.timed or r[RT] is not None
+                    if len(r) > SIZE:
+                        seen = sizes.setdefault((minute, vh_id, uri_id), [r[SIZE], r[SIZE], 0])
+                        seen[:] = min(seen[0], r[SIZE]), max(seen[1], r[SIZE]), seen[2] + 1
                     key = (*key, latency.bin_of(r[RT]), latency.bin_of(r[UT]))
                 agg[key] = agg.get(key, 0) + 1
             self.progress["done"] = self.lines
@@ -789,9 +800,10 @@ class FacetStore:
             DROP TABLE uvar;
             CREATE INDEX uv_uri ON uv(uri);
         """)
-        w.execute("CREATE TABLE leak(id INTEGER PRIMARY KEY)")
-        w.executemany("INSERT INTO leak VALUES (?)", [(ident,) for ident, path in w.execute(
-            "SELECT id, val FROM dim WHERE sens > 0") if probes.leaks(path)])
+        levels = [(ident, probes.level(path)) for ident, path in w.execute("SELECT id, val FROM dim WHERE sens > 0")]
+        for name, wanted in (("leak", probes.SURE), ("doubt", probes.MAYBE)):
+            w.execute(f"CREATE TABLE {name}(id INTEGER PRIMARY KEY)")
+            w.executemany(f"INSERT INTO {name} VALUES (?)", [(ident,) for ident, found in levels if found == wanted])
         self._step("faits", 10)
         for col in ("m", "vh", "cls", "fam", "ag", "ip", "uri", "st", "nd"):
             w.execute(f"CREATE INDEX f_{col} ON f({col}, m)" if col != "m" else "CREATE INDEX f_m ON f(m)")
@@ -1442,8 +1454,45 @@ class _Engine:
         return watch.evaluate(list(sites.values()), [(lab.get(vh, "?"), lab.get(ip, "?"), n, total) for vh, ip, n, total in shares],
                               [(lab.get(ip, "?"), hits, n, [lab.get(vh, "?") for vh in vhs]) for ip, (hits, n, vhs) in scans.items()],
                               [(lab.get(vh, "?"), {(lab.get(uri, "?"), st): n for (uri, st), n in hits.items()}, asked, heads)
-                               for vh, (asked, hits, heads) in leaks.items()],
+                               for vh, (asked, hits, heads) in leaks.items()], self._doubts(every, full, scans),
                               timed=self.s.timed)
+
+    def _doubts(self, every: tuple, full: list, scans: dict) -> list:
+        """Fichiers au nom ambigu servis, par site, avec leurs deux indices : taille des réponses et visiteurs qui les ont reçus.
+        ``scans`` : IP au-dessus de ``SCAN_MIN`` refus. Rien de tout cela n'est lu si aucun n'a été servi."""
+        read = self.s._read.execute
+        if not read("SELECT 1 FROM doubt LIMIT 1").fetchone():
+            return []
+        files: dict = {}
+        heads = set()
+        for vh, uri, st, me, n in self._sum_group(["vh", "uri", "st", "me"], every, full, extra=(DOUBTS, [])):
+            row = files.setdefault((vh, uri), {"hits": {}, "asked": 0, "size": None, "ips": 0, "probing": 0})
+            row["asked"] += n
+            if probes.served(st, METHODS[me]):
+                row["hits"][st] = row["hits"].get(st, 0) + n
+            elif METHODS[me] == "HEAD":
+                heads.add(vh)
+        files = {key: row for key, row in files.items() if row["hits"]}
+        if not files:
+            return []
+        tsql, tp = _ranges_sql("m", full)
+        for vh, uri, *size in read(f"SELECT vh, uri, MIN(lo), MAX(hi), SUM(n) FROM sz WHERE {tsql} GROUP BY vh, uri", tp):
+            if (vh, uri) in files:
+                files[vh, uri]["size"] = tuple(size)
+        cond, params = _probe_cond(["*"])
+        probing = set(scans) | {ip for ip, _ in read(f"SELECT ip, SUM(n) FROM f WHERE {tsql} AND {cond} GROUP BY ip HAVING SUM(n) >= ?",
+                                                     [*tp, *params, thresholds.KEY_PROBES])}
+        codes, unread = ", ".join(str(int(c)) for c in thresholds.LEAK_CODES), hid(K_IP, NO_VALUE)
+        for vh, uri, ip in read(f"SELECT vh, uri, ip FROM f WHERE {tsql} AND {DOUBTS} AND st IN ({codes}) AND me != ? GROUP BY vh, uri, ip",
+                                [*tp, METHOD_INDEX["HEAD"]]):
+            if ip != unread:
+                files[vh, uri]["ips"] += 1
+                files[vh, uri]["probing"] += ip in probing
+        lab = self.s.labels({ident for key in files for ident in key})
+        sites: dict = {}
+        for (vh, uri), row in files.items():
+            sites.setdefault(vh, []).append({**row, "path": lab.get(uri, "?")})
+        return [(lab.get(vh, "?"), rows, vh in heads) for vh, rows in sites.items()]
 
     def _pass(self, col: str, where, ranges) -> dict:
         """Une seule passe en flux groupée par IP (ou URI) : nombre distinct, réseaux /24|/64 distincts (plafonnés),
@@ -1584,7 +1633,7 @@ class _Engine:
 
     def _sensitive(self, where, win) -> dict:
         """Sondes (chemins sensibles, voir ``probes.py``) et brute-force d'authentification ; vide s'il n'y en a pas."""
-        extra = (_uris_of((probes.SECRET, probes.EXPLOIT, probes.AUTH, probes.LOGIN)), [])
+        extra = (_uris_of((probes.SECRET, probes.EXPLOIT, probes.AUTH, probes.LOGIN, probes.DOUBT)), [])
         rows = self._sum_group(["uri", "st", "me"], where, win, extra=extra, order_limit=1000, hourly="ruri")
         if not rows:
             return {"hits": [], "post_bf": 0, "probes": None, "bf": None}
@@ -1600,7 +1649,7 @@ class _Engine:
                 post_bf += cnt if kind == probes.AUTH else 0
             if not probes.counts(kind, st):
                 continue
-            entry = hits.setdefault(label, {"v": label, "n": 0, "ok": 0, "secret": probes.leaks(label),
+            entry = hits.setdefault(label, {"v": label, "n": 0, "ok": 0, "secret": probes.level(label) == probes.SURE,
                                             "kind": probes.KINDS[kind]})
             entry["n"] += cnt
             kinds[probes.KINDS[kind]] = kinds.get(probes.KINDS[kind], 0) + cnt

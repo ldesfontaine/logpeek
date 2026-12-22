@@ -15,6 +15,9 @@ CRC32 (0 si l'URI était déjà sous forme normale), pour compter les variantes 
 Latence (facultative) : si la ligne porte ``request_time`` / ``upstream_response_time``, le tuple a deux champs de plus,
 ``rt`` et ``ut``, en millisecondes entières (``None`` si absent). Les formats standards restent à 9 champs.
 
+Taille de réponse : gardée (12e champ, ``SIZE``, en octets) seulement pour un fichier au nom ambigu servi, où elle sert
+d'indice (``sized``) ; partout ailleurs elle est oubliée, et l'enregistrement ne grossit pas.
+
 Un champ non lu reste vide, jamais deviné : ``NO_VALUE`` pour un texte (site, IP, UA), ``NO_STATUS`` pour un code
 HTTP écrit ``-`` (requête sans réponse : ni succès, ni erreur).
 """
@@ -29,9 +32,10 @@ import zlib
 from functools import lru_cache
 
 from . import probes
-from .probes import TRAVERSAL
+from .probes import MAYBE, TRAVERSAL, sort as _sort
+from .thresholds import KEY_MAX_BYTES
 
-TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA, VAR, RT, UT = range(11)
+TS, NODE, VHOST, IP, METHOD, PATH, STATUS, UA, VAR, RT, UT, SIZE = range(12)
 NO_VALUE = NO_VHOST = "—"
 NO_STATUS = 0
 MAX_FIELD = 300
@@ -126,8 +130,9 @@ _SEGMENT = re.compile(r"(?<=/)(?:(\d+)|([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F
                       r"|([0-9a-fA-F]{16,}))(?=/|$)")
 
 
-# caractères que la RFC 3986 dit équivalents, encodés ou non : lettres, chiffres, « - . _ ~ »
-_PLAIN = re.compile(r"%(?:2[de]|3\d|[46][1-9a-f]|[57][0-9a]|5f|7e)", re.I)
+# caractères que la RFC 3986 dit équivalents, encodés ou non : lettres, chiffres, « - . _ ~ ». Jamais juste après un « % »
+# ou un « %2 » isolé : décoder /%2%66 écrirait un %2f que personne n'a demandé, et qu'aucun serveur ne lit
+_PLAIN = re.compile(r"(?<!%)(?<!%[0-9a-f])%(?:2[de]|3\d|[46][1-9a-f]|[57][0-9a]|5f|7e)", re.I)
 
 
 def _segment(match) -> str:
@@ -222,6 +227,18 @@ def timed(record: tuple, rt: int | None, ut: int | None) -> tuple:
     return record if rt is None and ut is None else (*record, ut if rt is None else rt, ut)
 
 
+def sized(record: tuple, size: object) -> tuple:
+    """Ajoute la taille de la réponse à un fichier au nom ambigu servi (``fr.key``), si le format la porte. Un 206 n'envoie qu'un
+    morceau : trop gros pour une clé, il le prouve ; petit, il ne dit rien du fichier, et la taille reste inconnue."""
+    if _sort(record[PATH])[1] != MAYBE or not probes.served(record[STATUS], record[METHOD]):
+        return record
+    if isinstance(size, str) and size.isascii() and size.isdigit():
+        size = int(size[:16])
+    if type(size) is not int or not 0 <= size < 10 ** 15 or (record[STATUS] == 206 and size <= KEY_MAX_BYTES):
+        return record
+    return (*record, size) if len(record) > RT else (*record, None, None, size)
+
+
 def tail_times(tail: str) -> tuple[int | None, int | None]:
     """Champs ajoutés après l'User-Agent : ``rt=0.120 urt="0.110"``, ``0.120 0.110`` ou Traefik ``… 12ms``."""
     rt, ut = _RT.findall(tail), _UT.findall(tail)
@@ -240,7 +257,7 @@ def tail_times(tail: str) -> tuple[int | None, int | None]:
 def compile_custom(pattern: str):
     """Regex à groupes nommés : ``ip``, ``time``, ``status`` et ``request`` (ou ``method`` + ``path``).
 
-    Optionnels : ``vhost``, ``ua``, ``rt`` et ``urt`` (latence totale et upstream, en secondes). Retourne une fonction de parsing de ligne.
+    Optionnels : ``vhost``, ``ua``, ``size`` (octets), ``rt`` et ``urt`` (latence totale et upstream, en secondes). Retourne une fonction de parsing de ligne.
     """
     try:
         regex = re.compile(pattern)
@@ -269,7 +286,7 @@ def compile_custom(pattern: str):
         host = fields.get("vhost")
         record = (ts, node, clean(host.lower(), 120) if host else vhost, clean(fields["ip"], 64), method, path,
                   code, clean(fields.get("ua") or "-"), var)
-        return timed(record, to_ms(fields.get("rt")), to_ms(fields.get("urt"))), tz
+        return sized(timed(record, to_ms(fields.get("rt")), to_ms(fields.get("urt"))), fields.get("size")), tz
 
     return parse_custom
 

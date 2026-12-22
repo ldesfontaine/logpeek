@@ -92,31 +92,41 @@ def hhmm(ts: int, tz: int) -> str:
 MONTHS = ("janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.")
 
 
-def day_hour(ts: int, tz: int) -> str:
-    """« 19 déc. 08:00 », heure des logs."""
+def day_hour(ts: int, tz: int, year: bool = False) -> str:
+    """« 19 déc. 08:00 », heure des logs ; ``year`` : « 19 déc. 2026 08:00 »."""
     t = time.gmtime(ts + tz)
-    return f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_hour:02d}:{t.tm_min:02d}"
+    return f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {f'{t.tm_year} ' if year else ''}{t.tm_hour:02d}:{t.tm_min:02d}"
+
+
+def _years(tz: int, *stamps: int) -> bool:
+    """Ces dates tombent-elles dans des années différentes ? L'année est alors écrite."""
+    return len({time.gmtime(ts + tz).tm_year for ts in stamps}) > 1
 
 
 def period(start: int, end: int, tz: int) -> str:
     """« 19 déc. 08:00–16:59 » ou « 19 déc. 08:00 au 20 déc. 07:59 »."""
     if (start + tz) // 86400 == (end + tz) // 86400:
         return f"{day_hour(start, tz)}–{hhmm(end, tz)}"
-    return f"{day_hour(start, tz)} au {day_hour(end, tz)}"
+    year = _years(tz, start, end)
+    return f"{day_hour(start, tz, year)} au {day_hour(end, tz, year)}"
 
 
 def coverage(sources: list[dict], window: dict, seen: int, kept: int, tz: int) -> dict:
     """Ce que l'analyse couvre, dit à côté de tout constat : ``whole`` seulement si rien de lisible n'a été laissé de côté.
 
     ``older`` : lignes lues (``seen``) mais antérieures à la fenêtre ; ``unread`` : fichiers sautés, car plus anciens ;
-    ``failed`` : sources ou fichiers illisibles ; ``cut`` : lecture arrêtée par ``--max-lines``. ``on`` complète une phrase (« Rien de critique {on} »).
+    ``failed`` : sources ou fichiers illisibles ; ``garbled`` : trop de lignes illisibles parmi les autres (``skipped``) ; ``cut`` : lecture arrêtée par ``--max-lines``. ``on`` complète une phrase (« Rien de critique {on} »).
     """
     older = max(0, seen - kept)
     files = [f for s in sources for f in s.get("files") or []]
     cut = any(s.get("truncated") for s in sources)
     unread = 0 if cut else sum(bool(f.get("unread")) for f in files)
     failed = sum(bool(s.get("error")) for s in sources) + sum(bool(f.get("lines")) and not f.get("parsed") for f in files)
-    whole = not (older or unread or cut or failed)
+    readable = [f for f in files if f.get("parsed")]
+    skipped, lines = (sum(f.get(k) or 0 for f in readable) for k in ("skipped", "parsed"))
+    lines += skipped
+    garbled = skipped > 0 and skipped / lines >= thresholds.UNREADABLE_SHARE
+    whole = not (older or unread or cut or failed or garbled)
     firsts = [f["min"] for f in files if f.get("min") is not None]
     everything = "tout le fichier" if len(files) < 2 else "tous les fichiers"
     last, since = window.get("last"), window.get("since")
@@ -125,14 +135,15 @@ def coverage(sources: list[dict], window: dict, seen: int, kept: int, tz: int) -
     elif cut:
         on = "sur les lignes lues"
     elif not (older or unread):
-        on = "sur les fichiers lus"
+        on = "sur les lignes lues" if garbled else "sur les fichiers lus"
     elif since is not None:
-        on = "depuis le " + day_hour(since, tz)
+        on = "depuis le " + day_hour(since, tz, _years(tz, since, window.get("end") or since))
     else:
         hours = (last or 0) / 3600
         on = "sur la dernière heure" if hours == 1 else "sur les dernières " + (f"{hours:.0f} h" if hours >= 1 and hours % 1 == 0 else f"{(last or 0) / 60:.0f} min")
     return {"whole": whole, "cut": cut, "on": on, "everything": everything, "seen": seen, "older": older, "unread": unread, "failed": failed,
-            "first": day_hour(min(firsts), tz) if older and firsts else None,
+            "garbled": garbled, "skipped": skipped, "lines": lines,
+            "first": day_hour(min(firsts), tz, _years(tz, min(firsts), window.get("end") or min(firsts))) if older and firsts else None,
             "period": period(window["start"], window["end"], tz) if window.get("start") is not None else ""}
 
 
@@ -219,7 +230,7 @@ def _tags(kind: str, value: str) -> list[str]:
     tags = []
     if kind == "req" and SENSITIVE.search(value):
         tags.append("sensible")
-    if kind == "req" and probes.kind(value.partition(" ")[2]) in (probes.SECRET, probes.EXPLOIT, probes.AUTH):
+    if kind == "req" and probes.kind(value.partition(" ")[2]) in (probes.SECRET, probes.EXPLOIT, probes.AUTH, probes.DOUBT):
         tags.append("sonde")
     if kind == "ua" and BOT.search(value):
         tags.append("bot")
@@ -494,7 +505,7 @@ class _Slot:
 class _Block:
     """Bloc horaire : top global, cardinalités, profils (fiches IP / vhost), sondes et latence de la période."""
 
-    __slots__ = ("dims", "ips", "vhosts", "ip_prof", "vh_prof", "tmax", "probe_n", "probe_ips", "probe_paths",
+    __slots__ = ("dims", "ips", "vhosts", "ip_prof", "vh_prof", "tmax", "probe_n", "probe_ips", "probe_paths", "doubts",
                  "rt", "ut")
 
     def __init__(self, ts: int):
@@ -506,6 +517,7 @@ class _Block:
         self.probe_n = [0, 0]  # requêtes de sonde, dont servies
         self.probe_ips = Distinct()
         self.probe_paths: dict = {}  # (chemin, servi) → n
+        self.doubts: dict = {}  # chemin au nom ambigu servi → n ; pas une sonde
         self.rt: dict = {}  # histogrammes de latence (vides si elle n'est pas loggée)
         self.ut: dict = {}
 
@@ -523,6 +535,7 @@ class _Block:
         self.probe_n = [a + b for a, b in zip(self.probe_n, other.probe_n)]
         self.probe_ips.merge(other.probe_ips)
         _merge(self.probe_paths, other.probe_paths, PROBE_CAP, PROBE_KEEP)
+        _merge(self.doubts, other.doubts, PROBE_CAP, PROBE_KEEP)
         _merge(self.rt, other.rt)
         _merge(self.ut, other.ut)
 
@@ -624,13 +637,16 @@ class Aggregator:
         if ip != NO_VALUE:
             block.ips.add(ip)
         block.vhosts.add(vhost)
-        if probes.counts(probes.kind(r[PATH]), code):
+        kind = probes.sort(r[PATH])[0]
+        if kind and probes.counts(kind, code):
             served = probes.served(code, r[METHOD])
             block.probe_n[0] += 1
             block.probe_n[1] += served
             if ip != NO_VALUE:
                 block.probe_ips.add(ip)
             _bump(block.probe_paths, (r[PATH], served), PROBE_CAP, PROBE_KEEP)
+        elif kind == probes.DOUBT and probes.served(code, r[METHOD]):
+            _bump(block.doubts, r[PATH], PROBE_CAP, PROBE_KEEP)
         if len(r) > RT:
             for hist, value in ((block.rt, r[RT]), (block.ut, r[UT])):
                 if value is not None:
@@ -788,7 +804,7 @@ class Aggregator:
             return {"start": start, "end": end, "step": step, "t0": t0, "n": n, "total": total, "cls": cls,
                     "vcls": vcls, "dims": dims, "conc": conc, "top": {d: Counter(c) for d, c in zip(DIMS, glob.dims)},
                     "ips": len(glob.ips), "vhosts": len(glob.vhosts), "ip_prof": ip_prof, "vh_prof": vh_prof,
-                    "probes": _probe_summary(glob), "latency": latency.summary(glob.rt, glob.ut)}
+                    "probes": _probe_summary(glob), "doubts": sorted(glob.doubts.items(), key=lambda d: (-d[1], d[0])), "latency": latency.summary(glob.rt, glob.ut)}
 
 
 def _probe_summary(block: _Block) -> dict | None:
@@ -797,7 +813,7 @@ def _probe_summary(block: _Block) -> dict | None:
         return None
     paths: dict = {}
     for (path, served), n in block.probe_paths.items():
-        row = paths.setdefault(path, [path, 0, 0, probes.leaks(path)])
+        row = paths.setdefault(path, [path, 0, 0, probes.level(path) == probes.SURE])
         row[1] += n
         row[2] += n if served else 0
     return {"n": block.probe_n[0], "ok": block.probe_n[1], "ips": len(block.probe_ips),
@@ -900,6 +916,7 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
 
     # verdict
     requests = sum(total)
+    cover = coverage(sources, {**window, "start": t0 if requests < seen else start, "end": end}, seen, requests, tz)
     tot_cls = [sum(c[k] for c in cls) for k in range(5)]
     max_rpm = max(total) / step_min
     if peaks:
@@ -912,8 +929,9 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
         line = " · ".join([f"Pic {factor_txt} à {worst['label']}".strip(), *facts[:3]])
         verdict = {"level": worst["level"], "badges": worst["badges"], "line": line, "peak": worst["id"]}
     else:
-        verdict = {"level": "ok", "badges": ["Calme"],
-                   "line": f"Aucun pic · max {fmt_rpm(max_rpm)} req/min · 5xx {fmt_share(tot_cls[3], requests)}",
+        unread = f"{fmt_int(cover['skipped'])} ligne{'s' if cover['skipped'] > 1 else ''} illisible{'s' if cover['skipped'] > 1 else ''} sur {fmt_int(cover['lines'])}"
+        verdict = {"level": "info" if cover["garbled"] else "ok", "badges": ["Lecture partielle" if cover["garbled"] else "Calme"],
+                   "line": (f"Aucun pic sur les lignes lues · {unread}, non contrôlée{'s' if cover['skipped'] > 1 else ''}" if cover["garbled"] else "Aucun pic") + f" · max {fmt_rpm(max_rpm)} req/min · 5xx {fmt_share(tot_cls[3], requests)}",
                    "peak": None}
 
     # profils (fiches détaillées au clic) : IPs / vhosts suivis par l'agrégateur
@@ -922,7 +940,7 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
         want_ips.update(f["label"] for f in p["findings"] if f["kind"] == "ip")
         want_ips.update(ip for ip, _ in _sum(dims["ip"], range(p["a"], p["b"] + 1)).most_common(10))
     want_vh = {v for v, _ in top["vhost"].most_common(30)}
-    for key in ("probes", "latency"):  # absents du rapport s'il n'y a ni sonde ni durée loggée
+    for key in ("probes", "doubts", "latency"):  # absents du rapport s'il n'y a ni sonde, ni nom ambigu servi, ni durée loggée
         if view[key]:
             report[key] = view[key]
     report["profiles"] = _profiles(view["ip_prof"], view["vh_prof"], want_ips, want_vh, requests)
@@ -954,7 +972,7 @@ def analyze(data, *, sources: list[dict], window: dict, factor: float = 3.0, fmt
     report.update({
         "empty": False,
         "window": {**window, "start": start, "end": end, "step": step},
-        "coverage": coverage(sources, {**window, "start": t0 if requests < seen else start, "end": end}, seen, requests, tz),
+        "coverage": cover,
         "totals": {"requests": requests, "ips": view["ips"], "vhosts": view["vhosts"],
                    "classes": dict(zip(CLASSES, tot_cls)), "rate_5xx": round(tot_cls[3] / requests, 4),
                    "max_rpm": round(max_rpm, 3), "median_rpm": round(median(total) / step_min, 3)},

@@ -1,5 +1,6 @@
 """Bloc « À regarder » : une règle par test, aux bornes de chaque seuil, puis sur de vraies lignes. Données fictives."""
 
+import http.client
 import itertools
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from urllib.parse import quote
 
 import helpers  # chemins de tests/fixtures compris
 import gen_vhost_node as gen
@@ -45,7 +47,7 @@ class ThresholdTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in vars(thresholds).items() if k.isupper()}, {
             "LEAK_MIN": 1, "LEAK_CODES": (200, 206), "ERR_CRIT_SHARE": 0.05, "ERR_CRIT_MIN": 10, "P95_CRIT_MS": 5000, "P95_MIN": 20, "ERR_WARN_SHARE": 0.01, "ERR_WARN_MIN": 5,
             "MEDIAN_WARN_MS": 1000, "MEDIAN_MIN": 20, "IP_SHARE": 0.30, "IP_SITE_MIN": 200, "SCAN_CODES": (401, 403, 404),
-            "SCAN_MIN": 50, "MAX_LINES": 5, "MAX_PER_RULE": 2})
+            "SCAN_MIN": 50, "MAX_LINES": 5, "MAX_PER_RULE": 2, "UNREADABLE_SHARE": 0.01, "KEY_MAX_BYTES": 100_000, "KEY_PUBLIC_IPS": 20, "KEY_PROBES": 5})
 
     def test_sensitive_file_served(self):
         """Une seule réponse suffit ; aucune, rien. Passe avant tout autre rouge."""
@@ -56,6 +58,37 @@ class ThresholdTests(unittest.TestCase):
         with mock.patch.object(thresholds, "LEAK_MIN", 3):
             for n, want in ((2, []), (3, [("crit", "leak")])):
                 self.assertEqual(rules(site(), leaks=[(SITE, {("/.env", 200): n}, 9)]), want, n)
+
+    def test_ambiguous_name_needs_a_clue(self):
+        """Orange seul ; rouge si une IP qui sonde l'a reçu ; après les autres orange si c'est trop gros pour une clé ou lu par beaucoup d'IP."""
+        def file(**kw):
+            return {"path": "/x.key", "hits": {200: 2}, "asked": 3, "size": (1700, 1700, 2), "ips": 1, "probing": 0, **kw}
+        big, crowd = (100_001, 2_400_000, 2), 20
+        for kw, want in (({}, ("doubt", False)), ({"probing": 1}, ("suspect", False)), ({"size": None}, ("doubt", False)), ({"size": None, "probing": 1}, ("suspect", False)),
+                         ({"size": big}, ("doubt", True)), ({"size": (100_000, 2_400_000, 2)}, ("doubt", False)), ({"size": (*big[:2], 1)}, ("doubt", False)),
+                         ({"ips": crowd}, ("doubt", True)), ({"ips": crowd - 1}, ("doubt", False)),
+                         ({"size": big, "probing": 1}, ("doubt", False)), ({"ips": crowd, "probing": 1}, ("doubt", False)), ({"size": big, "ips": crowd}, ("doubt", True)),
+                         ({"hits": {200: 1, 206: 1}}, ("doubt", False)), ({"hits": {206: 2}, "size": None}, ("doubt", False))):
+            found = watch.evaluate([site()], doubts=[(SITE, [file(**kw)])])
+            self.assertEqual([(a["rule"], a["low"]) for a in found["rows"]], [want], kw)  # jamais tu, quel que soit l'indice
+            self.assertEqual(found["rows"][0]["level"], "crit" if want[0] == "suspect" else "warn")
+        order = watch.evaluate([site(1000, 20)], [(SITE, "203.0.113.9", 900, 1000)], [("203.0.113.8", 60, 90, [SITE])],
+                               doubts=[("gros.example.com", [file(size=big)]), ("petit.example.com", [file()])])
+        self.assertEqual([(a["rule"], a["site"]) for a in order["rows"]],
+                         [("doubt", "petit.example.com"), ("err-warn", SITE), ("ip", SITE), ("scan", SITE), ("doubt", "gros.example.com")])
+
+    def test_ambiguous_name_says_its_clues(self):
+        def basis(**kw):
+            row = {"path": "/x.key", "hits": {200: 5}, "asked": 5, "size": (1704, 1704, 5), "ips": 1, "probing": 0, **kw}
+            return watch.evaluate([site()], doubts=[(SITE, [row])])["rows"][0]["basis"].replace("\u00a0", " ").replace("\u202f", " ")
+        self.assertEqual(basis(), "1,7 Ko, reçu par 1 IP")
+        self.assertEqual(basis(probing=1), "1,7 Ko, reçu par 1 IP qui sonde")
+        self.assertEqual(basis(size=(512, 2_450_000, 5), ips=3, probing=1), "de 512 o à 2,4 Mo, reçu par 3 IP, dont 1 qui sonde")
+        self.assertEqual(basis(size=(250_000, 2_450_000, 5), ips=1200, probing=2), "de 250 Ko à 2,4 Mo, trop gros pour une clé, reçu par 1 200 IP, dont 2 qui sondent")
+        self.assertEqual(basis(size=None), "taille absente du log, reçu par 1 IP")
+        self.assertEqual(basis(size=(1704, 1704, 3)), "1,7 Ko pour 3 réponses, taille inconnue pour 2, reçu par 1 IP")
+        self.assertEqual(basis(size=None, hits={206: 1}), "taille inconnue, réponse partielle, reçu par 1 IP")
+        self.assertEqual(basis(size=None, ips=0), "taille absente du log, IP illisible")
 
     def test_errors_critical(self):
         for n, c5, want in ((200, 10, "err-crit"), (201, 10, "err-warn"), (1000, 50, "err-crit"), (1000, 49, "err-warn"),
@@ -116,7 +149,7 @@ class BlockTests(unittest.TestCase):
             found = watch.evaluate(sites, **extra)
             self.assertEqual([a["site"] for a in found["rows"]], want)
             self.assertEqual((found["total"], found["crit"]), (8, 4))
-        self.assertEqual([r for r, _, _ in watch.RULES], ["leak", "err-crit", "p95", "err-warn", "median", "ip", "scan"])
+        self.assertEqual([r for r, _, _ in watch.RULES], ["leak", "suspect", "err-crit", "p95", "doubt", "err-warn", "median", "ip", "scan"])
 
     def test_nothing_is_invented(self):
         found = watch.evaluate([site(5000, 4)])
@@ -187,6 +220,10 @@ class SelectionTests(unittest.TestCase):
         return [(f"198.51.100.{k + 1}", 60 + k, 90, [SITE]) for k in range(n)]
 
     @staticmethod
+    def doubts(n, probing=0, size=None):
+        return [(f"cle{k}.example.com", [{"path": "/x.key", "hits": {200: 1 + k}, "asked": 9, "size": size and (*size, 1 + k), "ips": 1, "probing": probing}]) for k in range(n)]
+
+    @staticmethod
     def leaks(n):
         return [(f"fuite{k}.example.com", {("/.env", 200): 1 + k}, 9) for k in range(n)]
 
@@ -231,6 +268,16 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(found["rows"][0]["site"], "fuite6.example.com")
         self.check(watch.evaluate(self.crits(4) + self.medians(8), *crowd, timed=True), ["err-crit"] * 4 + ["median"])  # 4 rouges de la même règle
 
+    def test_ambiguous_names_follow_the_same_rules(self):
+        """Deux lignes au plus par règle tant qu'une autre attend ; aucun rouge ne cède sa place ; un indice qui rassure ne fait rien disparaître."""
+        self.check(watch.evaluate(self.medians(8), self.shares(6), doubts=self.doubts(9), timed=True), ["doubt", "doubt", "median", "median", "ip"])
+        self.check(watch.evaluate(self.crits(5), doubts=self.doubts(9)), ["err-crit"] * 5)
+        self.check(watch.evaluate(self.crits(7), leaks=self.leaks(7), doubts=self.doubts(7, probing=1)), ["leak", "leak", "suspect", "suspect", "err-crit"])
+        self.check(watch.evaluate([site()], doubts=self.doubts(9)), ["doubt"] * 5)
+        found = watch.evaluate(self.crits(1) + self.medians(8), doubts=self.doubts(3, size=(10 ** 6, 10 ** 6)), timed=True)
+        self.assertEqual([a["rule"] for a in found["rows"]], ["err-crit", "median", "median", "doubt", "doubt"])
+        self.assertEqual((found["rules"]["doubt"], found["total"]), (3, 12))
+
     def test_fewer_than_five_are_all_shown(self):
         self.check(watch.evaluate([site()]), [])
         self.check(watch.evaluate(self.medians(4), timed=True), ["median"] * 4)
@@ -251,7 +298,7 @@ class SelectionTests(unittest.TestCase):
         rnd = random.Random(11)
         for _ in range(300):
             many = [self.crits(rnd.randrange(8)) + self.warns(rnd.randrange(8)) + self.medians(rnd.randrange(8)) + self.p95s(rnd.randrange(4)),
-                    self.shares(rnd.randrange(8)), self.scans(rnd.randrange(8)), self.leaks(rnd.randrange(3))]
+                    self.shares(rnd.randrange(8)), self.scans(rnd.randrange(8)), self.leaks(rnd.randrange(3)), self.doubts(rnd.randrange(4), rnd.randrange(2))]
             found = watch.evaluate(*many, timed=True)
             self.check(found, [a["rule"] for a in found["rows"]])
             with mock.patch.object(thresholds, "MAX_LINES", 1000):
@@ -435,6 +482,85 @@ class LogTests(unittest.TestCase):
                 _, store = self.store(self.many(200 - hits, site="a.example.com") + one, ratio)
                 self.assertEqual(store.watch["rules"]["ip"], want, (hits, ratio))
 
+    @staticmethod
+    def ask(path, n=1, site="a.example.com", ip=None, status="200", size="1704", method="GET", t=0):
+        """``n`` demandes de ``path`` ; sans ``ip``, d'autant d'IP différentes."""
+        return [gen.line(site=site, ip=ip or f"198.51.100.{i % 250 + 1}", ts=gen.T0 + t + i * 3, status=status, size=size, request=f"{method} {path} HTTP/1.1", micros="9000") for i in range(n)]
+
+    def shown(self, store, alert):
+        """Requêtes et pages de la vue ouverte par un clic sur l'alerte (la facette Pages ignore son propre filtre : relue sans lui)."""
+        view = store.query(parse_query("&".join(f"{dim}={quote(v)}" for dim, values in alert["filter"].items() for v in values)))
+        inc, exc = alert["filter"].get("uri"), alert["filter"].get("no_uri", [])
+        pages = {r["v"]: r["n"] for r in view["facets"]["uri"]["rows"] if (not inc or r["v"] in inc) and r["v"] not in exc}
+        self.assertEqual(sum(pages.values()), view["totals"]["n"])
+        return view["totals"]["n"], set(pages)
+
+    def test_ambiguous_file_from_real_lines(self):
+        calm, spy = self.many(300, site="www.example.com"), "203.0.113.66"
+        probing = ("/.env", "/.git/config", "/vendor/phpunit/x", "/actuator", "/backup.zip")
+        for ratio in (3, 0, 10 ** 9):
+            _, store = self.store(calm + self.ask("/x/monkey.pem", 2) + self.ask("/x/monkey.pem", 4, status="404") + self.ask("/x/monkey.pem", 3, method="HEAD"), ratio)
+            alert, = store.watch["rows"]
+            self.assertEqual((alert["rule"], alert["level"], alert["title"]), ("doubt", "warn", "a.example.com a répondu 200 sur /x/monkey.pem, nom ambigu, à vérifier"))
+            self.assertEqual((alert["figure"], alert["basis"].replace("\u00a0", " ")), ("2 réponses 200", "1,7 Ko, reçu par 2 IP"))
+            self.assertEqual(self.shown(store, alert), (2, {"/x/monkey.pem"}))
+            # la même IP : 4 sondes, rien ; 5, elle sonde. 49 refus, rien ; 50, elle sonde aussi
+            for other, rule in ((probing[:4], "doubt"), (probing, "suspect"), (["/perdu"] * 49, "doubt"), (["/perdu"] * 50, "suspect")):
+                lines = calm + self.ask("/x/monkey.pem", ip=spy) + [x for p in other for x in self.ask(p, ip=spy, status="404", site="b.example.com")]
+                _, store = self.store(lines, ratio)
+                self.assertEqual([a["rule"] for a in store.watch["rows"] if a["rule"] != "scan"], [rule], (len(other), ratio))
+                self.assertEqual("qui sonde" in store.watch["rows"][0]["basis"], rule == "suspect")
+        for path in ("/x/monkey.pem", "/x/server.pem", "/fr.key", "/a.p12", "/store.jks", "/docs/config%2f.env.example"):  # jamais demandé, refusé, redirigé ou en HEAD : rien
+            _, store = self.store(calm + self.ask(path, 3, method="HEAD") + [x for s in ("301", "304", "403", "404", "500") for x in self.ask(path, status=s)])
+            self.assertEqual(store.watch["total"], 0, path)
+
+    def test_size_and_crowd_lower_the_line_but_never_hide_it(self):
+        calm = self.many(300, site="www.example.com") + self.many(300, 300, site="err.example.com") + self.many(5, 600, site="err.example.com", status="500")
+        for lines, rows in ((self.ask("/d/bilan.key.zip", 3, size="2456789"), ["err-warn", "doubt"]), (self.ask("/d/bilan.key.zip", 3, size="100000"), ["doubt", "err-warn"]),
+                            (self.ask("/fr.key", 20), ["err-warn", "doubt"]), (self.ask("/fr.key", 19), ["doubt", "err-warn"]),
+                            (self.ask("/d/bilan.key", 3, size="2456789", status="206"), ["err-warn", "doubt"]), (self.ask("/d/bilan.key", 3, size="-"), ["doubt", "err-warn"])):
+            _, store = self.store(calm + lines)
+            self.assertEqual([a["rule"] for a in store.watch["rows"]], rows)
+        _, store = self.store(calm + self.ask("/d/bilan.key", 2, size="900", status="206") + self.ask("/d/autre.key", size="-"))
+        self.assertEqual(store.watch["rows"][0]["basis"], "le plus suspect : taille inconnue, réponse partielle, reçu par 2 IP")
+
+    def test_red_and_orange_files_of_one_site_are_two_exact_lines(self):
+        spy = "203.0.113.66"
+        lines = self.many(300, site="www.example.com") + self.ask("/k%2fmonkey&1.pem", 2, ip=spy) + self.ask("/langues/fr.key", 30) + self.ask("/b.p12", 1)
+        lines += [x for p in ("/.env", "/.git/config", "/vendor/phpunit/x", "/actuator", "/backup.zip") for x in self.ask(p, ip=spy, status="404")]
+        for ratio in (3, 10 ** 9):
+            _, store = self.store(lines, ratio)
+            red, orange = store.watch["rows"]
+            self.assertEqual((red["rule"], red["figure"], self.shown(store, red)), ("suspect", "2 réponses 200", (2, {"/k%2fmonkey&1.pem"})))
+            self.assertEqual((orange["rule"], orange["figure"], self.shown(store, orange)), ("doubt", "31 réponses 200", (31, {"/langues/fr.key", "/b.p12"})))
+            self.assertIn("sur /b.p12 et 1 autre chemin, nom ambigu, à vérifier", orange["title"])  # le plus suspect est cité, pas le plus servi
+        many = [x for k in range(8) for x in self.ask(f"/k{k}.pem", ip=spy)] + self.ask("/z.pem")  # trop de chemins pour les nommer dans le filtre : une ligne rouge, tout le site
+        _, store = self.store(lines + many)
+        red, = store.watch["rows"]
+        self.assertEqual((red["figure"], self.shown(store, red)[0]), ("42 réponses 200", 42))
+
+    def test_clear_and_ambiguous_names_of_the_review_reach_the_right_colour(self):
+        calm = self.many(300, site="www.example.com")
+        for rule, paths in {"leak": ("/a%2f.env", "/.env", "/id_rsa", "/privkey.pem", "/server.key.bz2", "/" + "a" * 170 + "%2f.env"),
+                            "doubt": ("/certs/pub-cert.key", "/certs/server.pem", "/truststore.jks", "/slides.key.gz", "/files/config%2f.env.example", "/objects/org%2f.gitlab-ci.yml", "/.env.example",
+                                      "/" + "a" * 100 + "priv" + "b" * 100 + ".pem"),
+                            None: ("/certs/key-pub.pem", "/%2%66.env", "/%2%46.env", "/fr%2flogin", "/@scope%2factuator", "/id_rsa.pub")}.items():
+            _, store = self.store(calm + [x for k, p in enumerate(paths) for x in self.ask(p, site=f"r{k}.example.com")])
+            self.assertEqual({r: n for r, n in store.watch["rules"].items() if n}, {rule: len(paths)} if rule else {}, paths)
+
+    def test_encoded_slash_raises_the_alert_and_keeps_its_address(self):
+        calm = self.many(300, site="www.example.com")
+        for path in ("/%2f.env", "/a%2f.env"):
+            for ratio in (3, 10 ** 9):
+                _, store = self.store(calm + [gen.line(site="a.example.com", ts=gen.T0 + i, status=s, request=f"GET {path} HTTP/1.1") for i, s in enumerate(("200", "404"))], ratio)
+                alert = store.watch["rows"][0]
+                self.assertEqual((alert["title"], alert["basis"]), (f"a.example.com a répondu 200 sur {path}, à vérifier", "sur 2 requêtes de fichiers sensibles"))
+                qs = "&".join(f"{dim}={v}" for dim, values in alert["filter"].items() for v in values)
+                self.assertEqual([(r["v"], r["n"]) for r in store.query(parse_query(qs))["facets"]["uri"]["rows"]], [(path, 1)])
+        _, store = self.store(calm + [gen.line(site="www.example.com", ts=gen.T0, request=f"GET {p} HTTP/1.1") for p in ("/f/a%2fb", "/f/a/b", "/%252f.env")])
+        self.assertEqual(store.watch["total"], 0)
+        self.assertLessEqual({"/f/a%2fb", "/f/a/b"}, {r["v"] for r in store.query(parse_query(""))["facets"]["uri"]["rows"]})  # deux pages distinctes
+
     def test_redirects_and_304_alone_are_never_an_alert(self):
         lines = [x for code in ("301", "302", "304") for x in self.many(400, site=f"r{code}.example.com", status=code)]
         lines += [gen.line(site="r301.example.com", ip="203.0.113.5", ts=gen.T0 + i, status=code) for code in ("301", "302", "304") for i in range(55)]
@@ -525,6 +651,75 @@ class CoverageTests(unittest.TestCase):
         c = self.cover(self.root, "--all")
         self.assertEqual((c["whole"], c["failed"], c["on"]), (False, 1, "sur les fichiers lus"))
 
+    def test_unreadable_lines_are_never_called_checked(self):
+        """300 lignes lues sur 3 000 : « tout le fichier » serait faux. Quelques lignes perdues sont dites, sans tout remettre en cause."""
+        good = [gen.line(ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 60) for i in range(990)]
+        for bad, whole, on in ((0, True, "sur tout le fichier"), (9, True, "sur tout le fichier"), (10, False, "sur les lignes lues"), (8910, False, "sur les lignes lues")):
+            path = helpers.write(os.path.join(self.root, "node1.log"), good + ["illisible"] * bad)
+            c = self.cover(path, "--all")
+            self.assertEqual((c["whole"], c["on"], c["skipped"], c["lines"]), (whole, on, bad, 990 + bad), bad)
+            out = re.sub(r"[\u202f\u00a0]", " ", subprocess.run([sys.executable, BIN, path, "--check"], capture_output=True, text=True, timeout=60).stdout)
+            self.assertIn(f"Rien de critique {on} : aucun seuil dépassé", out)
+            self.assertEqual("illisibles sur" in out, bad > 0)
+        self.assertIn("8 910 lignes illisibles sur 9 900 ; le reste n'est pas contrôlé", out)
+        c = self.cover(helpers.write(os.path.join(self.root, "node1.log"), good[:1] + good + [gen.line(ts=gen.T0 + 9 * 86400)] + ["illisible"] * 900))
+        self.assertEqual((c["whole"], c["garbled"], c["on"]), (False, True, "sur les dernières 24 h"))
+
+    def test_without_the_filter_base_nothing_is_called_fine(self):
+        path = self.days(status="500")
+        out = subprocess.run([sys.executable, BIN, path, "--check", "--no-facets"], capture_output=True, text=True, timeout=60).stdout
+        self.assertIn("non calculé       sans la base de filtres, aucune règle n'est vérifiée", out)
+        self.assertNotIn("Rien de critique", out)
+        self.assertNotIn("aucune alerte", out)
+
+    def test_year_is_written_when_the_period_crosses_one(self):
+        self.assertEqual(self.cover(self.days(), "--all")["period"], "21 déc. 00:00 au 23 déc. 23:50")
+        lines = [gen.line(ts=gen.T0 + i * 86400) for i in range(20)]
+        c = self.cover(helpers.write(os.path.join(self.root, "node1.log"), lines), "--all")
+        self.assertEqual(c["period"], "21 déc. 2026 00:00 au 9 janv. 2027 00:00")
+        lines.append(lines[0].replace("/Dec/2026", "/Dec/2030"))  # une seule date absurde
+        path = helpers.write(os.path.join(self.root, "node1.log"), lines)
+        self.assertEqual(self.cover(path, "--all")["period"], "21 déc. 2026 00:00 au 21 déc. 2030 00:00")
+        c = self.cover(path)
+        self.assertEqual((c["whole"], c["older"], c["first"]), (False, 20, "21 déc. 2026 00:00"))
+        self.assertEqual(self.cover(path, "--since", "2027-01-01T00:00:00+01:00")["on"], "depuis le 1 janv. 2027 00:00")
+
+    def test_skipped_rotations_are_said_even_if_no_older_line_was_read(self):
+        """Le fichier lu commence 20 s avant la fenêtre, dans la même minute : aucune ligne écartée, mais une rotation non lue."""
+        helpers.write(os.path.join(self.root, "access.log"), [gen.line(ts=gen.T0 + 86400 + s) for s in (0, 20, 40, 3600, 86420)])
+        self.days("access.log.1", days=1, status="500")
+        c = self.cover(self.root)
+        self.assertEqual((c["older"], c["unread"], c["whole"], c["on"]), (0, 1, False, "sur les dernières 24 h"))
+
+    def test_whole_file_from_a_command_line_launch(self):
+        """La vraie commande, sans passer par l'accueil : le bouton relit tout, et « Relire » ensuite aussi."""
+        path = self.days(status="500")
+        proc = subprocess.Popen([sys.executable, BIN, path, "--no-open", "--port", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            port = int(re.search(r"127\.0\.0\.1:(\d+)/", proc.stderr.readline()).group(1))
+            host = f"127.0.0.1:{port}"
+
+            def ask(method="GET", body=None, **headers):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                conn.request(method, "/refresh" if body is not None else "/", body, {"Host": host, **headers})
+                response = conn.getresponse()
+                return response, response.read().decode()
+
+            def coverage(page):
+                return json.loads(re.search(r'id="lp-data">(.*?)</script>', page, re.S).group(1))["coverage"]
+            response, page = ask()
+            cookie = response.getheader("Set-Cookie").split(";")[0]
+            self.assertEqual((coverage(page)["whole"], coverage(page)["on"]), (False, "sur les dernières 24 h"))
+            token = re.search(r'name="csrf" value="([0-9a-f]+)"', page).group(1)
+            for body, whole in ((f"csrf={token}", False), (f"csrf={token}&whole=1", True), (f"csrf={token}", True)):
+                response, _ = ask("POST", body, Cookie=cookie, Origin=f"http://{host}", **{"Content-Type": "application/x-www-form-urlencoded"})
+                self.assertEqual(response.status, 303)
+                self.assertEqual(coverage(ask(Cookie=cookie)[1])["whole"], whole, body.partition("&")[2])
+        finally:
+            proc.terminate()
+            proc.wait(20)
+            proc.stderr.close()
+
     def test_check_says_its_period(self):
         path = self.days(status="500")
         run = lambda *o: subprocess.run([sys.executable, BIN, path, "--check", *o], capture_output=True, text=True, timeout=60).stdout  # noqa: E731
@@ -567,6 +762,40 @@ class CheckTests(unittest.TestCase):
         for leak in ("example", "err.", "lent.", "fuite.", "/.env", ".env", "203.0.113", "198.51", "2001:db8", "/produit", "Mozilla"):
             self.assertNotIn(leak, out.stdout)
         self.assertIn("non calculé", bare.stdout)
+
+    def test_ambiguous_names_never_leave_the_machine(self):
+        """--check reprend les alertes de l'écran, dans le même ordre, sans chemin ni nom ; le mode terminal dit le fichier et n'écrit pas « Calme » pour un log illisible."""
+        ask, spy = LogTests.ask, "203.0.113.66"
+        lines = LogTests.many(300, site="www.example.com") + ask("/prive/monkey-client.pem", 2, site="boutique.example.com", ip=spy, size="1704") + ask("/langues/francais.key", 25, site="trad.example.com")
+        lines += ask("/files/config%2f.env.example", site="api.example.com", size="-") + ask("/.env", 5, ip=spy, status="404", site="boutique.example.com")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = helpers.write(os.path.join(tmp, "node1.log"), lines)
+            out = subprocess.run([sys.executable, BIN, path, "--check"], capture_output=True, text=True, timeout=60).stdout
+            _, store = LogTests.store(self, lines)
+        text = re.sub(r"[\u00a0\u202f ]+", " ", out)
+        for part in ("1. critique site A 2 réponses 200, 1,7 Ko, reçu par 1 IP qui sonde", "2. à surveiller site B 1 réponse 200, taille absente du log, reçu par 1 IP",
+                     "3. à surveiller site C 25 réponses 200, 1,7 Ko, reçu par 25 IP", "alertes 3, dont 1 critique et 3 affichées", "à une IP qui sonde 1", "200 ou 206 au moins 2"):
+            self.assertIn(part, text)
+        for name in ("example", "monkey", "client", "francais", "langues", "prive", "config", ".env", "%2f", "boutique", "trad", "203.0", "198.51"):
+            self.assertNotIn(name, out)
+        rows = [line for line in out.splitlines() if re.match(r"  \d\. ", line)]
+        self.assertEqual([r.split("  ")[-1].endswith(f"{a['figure']}, {a['basis']}") for r, a in zip(rows, store.watch["rows"], strict=True)], [True] * 3)
+
+    def test_terminal_output_never_calls_an_unread_log_calm(self):
+        def cli_says(lines):
+            with tempfile.TemporaryDirectory() as tmp:
+                run = subprocess.run([sys.executable, BIN, helpers.write(os.path.join(tmp, "node1.log"), lines), "--all", "--cli"], capture_output=True, text=True, timeout=60)
+            return run.returncode, run.stdout.replace("\u202f", " ")
+        good = [gen.line(ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 60) for i in range(300)]
+        code, out = cli_says(good + ["bruit"] * 2700)
+        self.assertEqual(code, 0)
+        self.assertIn("◆ Lecture partielle  Aucun pic sur les lignes lues · 2 700 lignes illisibles sur 3 000, non contrôlées · max ", out)
+        self.assertNotIn("Calme", out)
+        self.assertIn("1 ligne illisible sur 51, non contrôlée ·", cli_says(good[:50] + ["bruit"])[1])
+        self.assertIn("● Calme  Aucun pic · max ", cli_says(good + ["bruit"] * 3)[1])  # sous 1 %
+        self.assertNotIn("nom ambigu", out)
+        out = cli_says(good + LogTests.ask("/fr.key", 3) + LogTests.ask("/b.p12") + LogTests.ask("/c.pem", status="404"))[1]
+        self.assertIn("▲ nom ambigu servi  200 ou 206 sur /fr.key (3×) et 1 autre chemin, à vérifier", out)
 
     def test_letters_go_on_after_z_and_several_sites_are_counted(self):
         self.assertEqual([check._letters(k) for k in (0, 25, 26, 51, 52, 701, 702)], ["A", "Z", "AA", "AZ", "BA", "ZZ", "AAA"])

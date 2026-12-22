@@ -28,7 +28,7 @@ _SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]{0,120}$")
 
 
 # équivalent grep des sondes les plus courantes (constante : rien ne vient des logs)
-PROBE_GREP = (r"/(\.|%2e)(env|git|svn|aws|ssh|htpasswd|DS_Store)|/id_(rsa|dsa|ecdsa|ed25519)|/wp-(login|config)\.php|/xmlrpc\.php|/phpmyadmin|/actuator|"
+PROBE_GREP = (r"(/|%2f)(\.|%2e)(env|git|svn|aws|ssh|htpasswd|DS_Store)|(/|%2f)id_(rsa|dsa|ecdsa|ed25519)|/wp-(login|config)\.php|/xmlrpc\.php|/phpmyadmin|/actuator|"
               r"/vendor/phpunit|/cgi-bin/|\.(sql|bak|swp)[ .?]|(\.|%2e){2}(/|%2f)")
 
 

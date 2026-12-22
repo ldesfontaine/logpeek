@@ -56,7 +56,7 @@ aucun `*access*.log*` est relu avec `*.log*`, journaux d'erreurs exceptés.
 | --- | --- |
 | `--last 24h` · `--since 2026-12-19T14:00` · `--all` | fenêtre analysée (`--last` part de la dernière ligne lue) |
 | `--format-name combined\|vhost_combined\|json\|vhost_node\|secours` | forcer un format (sinon détection auto) |
-| `--format REGEX` | regex à groupes nommés `ip`, `time`, `status`, `request` (ou `method` + `path`), optionnels `vhost`, `ua`, `rt` et `urt` (latence totale et upstream, en secondes) |
+| `--format REGEX` | regex à groupes nommés `ip`, `time`, `status`, `request` (ou `method` + `path`), optionnels `vhost`, `ua`, `size` (octets), `rt` et `urt` (latence totale et upstream, en secondes) |
 | `--glob '*access*.log*'` | fichiers retenus dans un dossier |
 | `--factor 3` | seuil de pic en × médiane |
 | `--cli` · `--json` · `--export F` · `--no-open` · `--port N` | sorties |
@@ -69,7 +69,7 @@ aucun `*access*.log*` est relu avec `*.log*`, journaux d'erreurs exceptés.
 | `--rate-limit 5M` | débit max d'une lecture SSH, en octets/s (`0` = illimité) |
 | `-y` · `--yes` | ne pas demander confirmation au pre-flight |
 
-Codes de sortie : `0` calme (et sortie de l'écran d'accueil) · `1` pic · `2` pic critique (attaque, 5xx) ·
+Codes de sortie : `0` aucun pic (et sortie de l'écran d'accueil) · `1` pic · `2` pic critique (attaque, 5xx) ·
 `3` sources illisibles · `4` lecture annulée (pre-flight) · `64` usage. Les erreurs d'usage sont en français, en une
 ligne, avec `logpeek -h` et `logpeek --demo` en rappel (pas de mur d'usage).
 
@@ -182,8 +182,10 @@ si rien ne dépasse un seuil, il dit « Rien de critique ». Au-delà de cinq, l
 | Gravité | Règle | Minimum | Filtre appliqué au clic |
 | --- | --- | --- | --- |
 | Critique | fichier sensible servi (`/.env`, `/.git/config`, sauvegarde…) en 200 ou 206 | 1 réponse | site + ces chemins + 200, 206 |
+| Critique | fichier au nom ambigu (`*.key`, `*.pem`…) servi à une IP qui sonde | 1 réponse | site + ces fichiers + 200, 206 |
 | Critique | 5xx ≥ 5 % des requêtes d'un site | 10 erreurs | site + 5xx |
 | Critique | p95 ≥ 5 s | 20 requêtes avec une durée | site |
+| À surveiller | fichier au nom ambigu servi (`*.key`, `*.pem`, `*.p12`, `.env.example`…) | 1 réponse | site + ces fichiers + 200, 206 |
 | À surveiller | 5xx ≥ 1 % | 5 erreurs | site + 5xx |
 | À surveiller | temps médian ≥ 1 s | 20 requêtes avec une durée | site |
 | À surveiller | une IP fait plus de 30 % des requêtes d'un site | 200 requêtes sur le site | site + IP |
@@ -192,16 +194,29 @@ si rien ne dépasse un seuil, il dit « Rien de critique ». Au-delà de cinq, l
 - **Seuils** : tous dans `logpeek/thresholds.py`, à relire au lancement suivant.
 - **Période** : écrite à côté du titre. L'interface lit les dernières 24 h par défaut ; si des lignes ou des fichiers plus anciens
   existent, le bloc le dit (« Non contrôlé : 2 879 lignes plus anciennes ») et « Contrôler tout le fichier » relit tout. « Rien
-  de critique » sans précision veut dire que tout a été lu ; sinon il est suivi de sa limite (« sur les dernières 24 h »).
+  de critique » sans précision veut dire que tout a été lu ; sinon il est suivi de sa limite (« sur les dernières 24 h »,
+  « sur les lignes lues » dès 1 % de lignes illisibles). L'année n'est écrite que si la période en touche plusieurs.
 - **Portée** : tous les logs chargés. Le bloc ne change pas quand on filtre, et l'écran le dit. Un clic **remplace** les
   filtres et la période en cours, pour que la vue montre les chiffres de l'alerte ; second clic : tout ; `Ctrl+Z` : retour.
-- **Fichier sensible** : `.env`, `.git`, `.aws`…, sauvegardes, exports SQL, clés privées (`id_rsa`, `id_ed25519`, `*.key`, et
-  `*.pem` dont le nom contient `key` ou `priv`). Pas les clés publiques, les certificats ni les listes d'exclusion
-  (`.gitignore`…). Un chemin encodé est lu comme le serveur le lit (`/%2eenv` = `/.env`, une seule passe). Un `HEAD` n'envoie pas
-  de contenu : jamais compté comme servi.
-- **Fichier sensible servi** : une ligne par site, avec le chemin le plus servi, le nombre d'autres chemins et de réponses. C'est un
-  constat à vérifier, pas une preuve : un site qui renvoie sa page d'accueil pour toute adresse répond aussi 200. Comparer avec
-  `curl`, et si le fichier est réel, le retirer puis révoquer ses secrets. logpeek ne lit pas la taille des réponses.
+- **Nom sûr, rouge** : `.env`, `.git/config`, `.aws`…, sauvegardes, exports SQL, clés au nom sans ambiguïté (`id_rsa`,
+  `id_ed25519`, `privkey.pem`, `private.key`, `server.key`) et leurs copies (`.old`, `.gz`…). Une ligne par site, avec le chemin
+  le plus servi, le nombre d'autres chemins et de réponses.
+- **Nom ambigu, orange « à vérifier »** : `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`, et les modèles
+  (`.env.example`, `.env.dist`). Une clé privée porte ces noms, une traduction (`fr.key`), une présentation (`demo.key.zip`) ou un
+  certificat (`server.pem`) aussi. La ligne donne le nombre de réponses et les deux indices du log :
+  - **visiteurs** : reçu par une IP qui sonde (5 sondes, ou 50 réponses 401, 403, 404), le fichier passe en **rouge** ;
+  - **taille** : une clé fait quelques Ko. Si toutes les réponses dépassent 100 Ko, ou si 20 IP différentes ont reçu le fichier,
+    la ligne passe après les autres orange. Une taille absente du log est écrite, jamais devinée ; un 206 n'en donne qu'un morceau.
+
+  Deux indices contraires s'annulent. Aucun ne supprime l'alerte. Le chemin cité est le plus suspect du site.
+- **Jamais une clé privée** : un nom qui se dit public (`*.pub`, `*-pub.pem`, `public.key`, `gpg.key`) ou certificat (`cert.pem`,
+  `fullchain.pem`, `ca.pem`). Les listes d'exclusion (`.gitignore`…) non plus.
+- **Adresses encodées** : point, lettres, chiffres et barre oblique sont décodés en une seule passe, comme par un serveur :
+  `/%2eenv` et `/a%2f.env` désignent `.env`, `/%252f.env` et `/%2%66.env` non. L'adresse affichée garde `%2f` : deux pages qui n'en
+  diffèrent que par lui restent séparées. Une API y met ses identifiants : un nom reconnu seulement grâce à `%2f`
+  (`/files/config%2f.env.example`) est ambigu, sauf s'il finit exactement par un nom sûr (`/a%2f.env`).
+- **Un constat, pas une preuve** : un site qui renvoie sa page d'accueil pour toute adresse répond aussi 200. Comparer avec `curl`,
+  et si le fichier est réel, le retirer puis révoquer ses secrets. Un `HEAD` n'envoie pas de contenu : jamais compté comme servi.
 - **Ordre** : le rouge avant l'orange, puis l'ordre du tableau, puis le plus de fichiers servis ou de 5xx, le temps le plus long, le plus de
   requêtes de l'IP ou le plus de 401, 403, 404. À égalité : le plus de requêtes, puis le nom.
 - **Plus de cinq alertes** : le rouge se sert d'abord et ne cède jamais une ligne à l'orange. À gravité égale, chaque règle
@@ -213,8 +228,9 @@ si rien ne dépasse un seuil, il dit « Rien de critique ». Au-delà de cinq, l
 - **Exactitude** : 1 s et 5 s sont des bornes de l'histogramme des durées, donc le dépassement d'un seuil est exact à la
   milliseconde ; seule la valeur affichée (« ≈ ») est approchée à ±12 %.
 - **Derrière un CDN ou un proxy** qui n'est pas remplacé par l'IP du client dans les logs, la règle « une IP » désigne ce
-  proxy sur chaque site.
-- Le bloc demande la base de filtres : `--no-facets`, `--cli` et `--json` gardent le seul constat de pic.
+  proxy sur chaque site, et « une IP qui sonde » aussi : un nom ambigu y passe plus facilement en rouge.
+- Le bloc demande la base de filtres : avec `--no-facets`, la page écrit « Sites non contrôlés ». `--cli` et `--json` gardent le
+  seul constat de pic (« Lecture partielle » au lieu de « Calme » dès 1 % de lignes illisibles), et `--cli` cite les fichiers servis.
 
 ### Clavier (AZERTY sans Vim, souris équivalente)
 
@@ -283,13 +299,14 @@ Une **sonde** est une requête vers un chemin qu'un scanner teste sur n'importe 
 
 | Genre (`probe=`) | Exemples | Compté |
 | --- | --- | --- |
-| `secret` | `/.env`, `/.git/`, `/.aws/`, `/.ssh/`, `*.sql`, `*.bak`, `/backup*.zip`, `/id_rsa`, `*.key` | toujours |
+| `secret` | `/.env`, `/.git/`, `/.aws/`, `/.ssh/`, `*.sql`, `*.bak`, `/backup*.zip`, `/id_rsa`, `privkey.pem` | toujours |
 | `exploit` | `/vendor/phpunit`, `/actuator`, `../` (chemin ou paramètre), `/cgi-bin/`, `${jndi:` | toujours |
 | `auth` | `/wp-login.php`, `/xmlrpc.php`, `/phpmyadmin` | **seulement si refusé** (code ≥ 400) |
+| `doubt` | `*.key`, `*.pem`, `*.p12`, `.env.example` (nom ambigu) | **seulement si refusé** ; le filtre, lui, montre aussi les autres codes |
 
 Le WordPress ou le phpMyAdmin légitime d'un client répond 200 ou 302 : il n'est jamais signalé. `/actuator/health`,
 `/actuator/prometheus` et `/server-status?auto` (supervision) sont exclus. Un fichier sensible servi (200 ou
-206) est une alerte critique, voir [À regarder](#à-regarder) ; `probe=leak` filtre ces chemins, servis ou non. Un `../` en paramètre est signalé
+206) est une alerte critique, voir [À regarder](#à-regarder) ; `probe=leak` filtre ces chemins, servis ou non, et `probe=doubt` les noms ambigus. Un `../` en paramètre est signalé
 par `?file=../*`, sans conserver le chemin visé.
 
 **Brute-force** : une même IP qui envoie au moins 30 `POST` d'authentification à 10/min ou plus, mesuré sur ses minutes

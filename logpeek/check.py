@@ -74,9 +74,11 @@ def _watch(seen: dict | None, cover: dict | None = None) -> list[str]:
         cover = {**cover, "on": "sur la partie chargée", "whole": False}
     out = ["", f"À regarder, {cover['on']}, noms remplacés"]
     if cover.get("period"):
-        out.append(_row("période", cover["period"] + ", heure des logs" + ("" if cover["whole"] else " ; le reste n'est pas contrôlé")))
+        out.append(_row("période", cover["period"] + ", heure des logs"
+                        + (f", {fmt_int(cover['skipped'])} ligne{'s' if cover['skipped'] > 1 else ''} illisible{'s' if cover['skipped'] > 1 else ''} sur {fmt_int(cover['lines'])}"
+                           if cover.get("skipped") else "") + ("" if cover["whole"] else " ; le reste n'est pas contrôlé")))
     if not seen:
-        return [*out, _row("non calculé", "sans la base de filtres, aucune alerte")]
+        return [*out, _row("non calculé", "sans la base de filtres, aucune règle n'est vérifiée")]
     sites: dict = {}
     ips: dict = {}
     if not seen["rows"]:

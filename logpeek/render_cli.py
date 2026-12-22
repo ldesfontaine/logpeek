@@ -8,6 +8,7 @@ import time
 
 from .analyzer import fmt_factor, fmt_int, fmt_pct, fmt_rpm
 from .latency import fmt_ms
+from .thresholds import LEAK_CODES
 
 # Palette perso en couleurs 24 bits (aucun vert) ; désactivée hors TTY ou avec NO_COLOR.
 _RGB = {"ok": (185, 153, 199), "warn": (217, 101, 66), "crit": (242, 85, 90), "info": (170, 161, 174),
@@ -89,6 +90,10 @@ def render(report: dict, color: bool = False) -> str:
                    + (p(f"200 sur {_cut(leak[0], 44)} ({fmt_int(leak[2])}×), à vérifier", "crit") + " · " if leak
                       else "")
                    + p(" · ".join(f"{_cut(row[0], 32)} ×{fmt_int(row[1])}" for row in seen["paths"][:4]), "muted"))
+    if report.get("doubts"):
+        (path, n), more = report["doubts"][0], len(report["doubts"]) - 1
+        out.append(p("▲ nom ambigu servi", "warn", True) + f"  {' ou '.join(map(str, LEAK_CODES))} sur {_cut(path, 44)} ({fmt_int(n)}×)"
+                   + (f" et {fmt_int(more)} autre{'s' if more > 1 else ''} chemin{'s' if more > 1 else ''}" if more else "") + ", à vérifier")
     for peak in report["peaks"]:
         factor = fmt_factor(peak["factor"]) if peak.get("factor") else ""
         day = time.strftime("%d/%m", time.gmtime(peak["start"] + tz))

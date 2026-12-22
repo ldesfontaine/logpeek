@@ -11,7 +11,7 @@ import gen_vhost_node as gen
 from logpeek import formats
 from logpeek.formats import (combined, detect, parse_combined, parse_json, parse_vhost_node, parse_secours,
                              parse_vhost_combined, reasons, why)
-from logpeek.parser import NO_STATUS, NO_VALUE, RT, UT, parse_clf_time
+from logpeek.parser import NO_STATUS, NO_VALUE, RT, SIZE, UT, compile_custom, parse_clf_time
 from logpeek.sources import LoadOptions, load_source, parse_source
 
 EXAMPLE = ('front-1 www.example.com - 203.0.113.10 - "example.com"- [22/Dec/2026:08:18:06 +0100] '
@@ -42,6 +42,26 @@ class VhostNodeTests(unittest.TestCase):
         for micros, ms in (("0", 0), ("499", 0), ("500", 1), ("1499", 1), ("2000000", 2000)):
             self.assertEqual(read(gen.line(micros=micros))[RT], ms, micros)
         self.assertEqual(len(read(gen.line(micros="-"))), 9)  # durée absente : aucun champ, pas un zéro
+
+    def test_size_is_read_for_ambiguous_names_only(self):
+        """Lue dans chaque format qui la porte, gardée pour un fichier au nom ambigu servi. Absente, elle n'est ni 0 ni devinée."""
+        clf = '203.0.113.9 - - [21/Dec/2026:00:00:00 +0100] "{m} {p} HTTP/1.1" {s} {z} "-" "x"'
+        js = '{{"remote_addr": "203.0.113.9", "time_iso8601": "2026-12-21T00:00:00+01:00", "status": {s}, "request": "{m} {p} HTTP/1.1", "%s": {q}}}'
+        node = lambda **k: gen.line(request=f"{k['m']} {k['p']} HTTP/1.1", status=str(k["s"]), size=k["z"], micros="-")  # noqa: E731
+        custom = compile_custom(r'^(?P<ip>\S+) - - \[(?P<time>[^]]+)\] "(?P<request>[^"]*)" (?P<status>\d+) (?P<size>\S+)')
+        readers = [(parse_vhost_node, node), (parse_combined, clf.format), (parse_vhost_combined, ("a.example.com:443 " + clf).format), (custom, clf.format),
+                   *((parse_json, (js % key).format) for key in ("body_bytes_sent", "bytes_sent", "DownstreamContentSize", "size"))]
+        for parse, write in readers:
+            def got(p="/fr.key", s=200, z="1704", m="GET"):
+                rec = parse(write(p=p, s=s, z=z, q="null" if z == "-" else z, m=m), "n")[0]
+                return rec[SIZE] if len(rec) > SIZE else None
+            self.assertEqual([got(), got(z="0"), got(z="-"), got(z="2456789"), got(s=206), got(s=206, z="2456789"), got(s=404), got(s=304), got(m="HEAD"), got(p="/"), got(p="/.env"), got(p="/a.pub")],
+                             [1704, 0, None, 2456789, None, 2456789] + [None] * 6)
+        self.assertEqual(len(parse_combined(clf.format(m="GET", p="/", s=200, z=5), "n")[0]), 9)  # requête ordinaire : enregistrement inchangé
+        rec = read(gen.line(request="GET /fr.key HTTP/1.1", size="1704"))
+        self.assertEqual((rec[RT], rec[SIZE]), (609, 1704))  # avec la durée
+        odd = parse_secours('[21/Dec/2026:00:00:00 +0100] 203.0.113.9 "GET /fr.key HTTP/1.1" 200 1704', "n")[0]
+        self.assertEqual(len(odd), 9)  # format inconnu : un nombre n'est pas une taille
 
     def test_ipv6_and_unreadable_ip(self):
         self.assertEqual(read(gen.line(ip="2001:db8::7"))[3], "2001:db8::7")

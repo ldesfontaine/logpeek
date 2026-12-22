@@ -594,7 +594,7 @@ function icon(level) {                                                      // �
   const g = sv("svg", {class: "ic g-" + level, viewBox: "0 0 10 10", "aria-hidden": "true"}); g.append(sv("path", {d})); return g;
 }
 const DIM_LABEL = {vhost: "vhost", cls: "classe", fam: "famille", agent: "agent", ua: "UA", ip: "IP", uri: "page", status: "code", method: "méthode", probe: "sondes", node: "nœud", q: "texte"};
-const PROBE_LABEL = {"*": "toutes", secret: "fichiers secrets", exploit: "failles connues", auth: "admin refusée", leak: "à ne jamais servir"};
+const PROBE_LABEL = {"*": "toutes", secret: "fichiers secrets", exploit: "failles connues", auth: "admin refusée", leak: "à ne jamais servir", doubt: "noms ambigus"};
 const NO_VHOST = "—";
 const EMPTY_LABEL = {status: {"-": "sans code"}, ip: {"—": "IP non lue"}, vhost: {"—": "sans vhost"}};       // champ absent de la ligne
 const valLabel = (dim, v) => (dim === "probe" && PROBE_LABEL[v]) || (EMPTY_LABEL[dim] || {})[v] || v;
@@ -778,9 +778,11 @@ async function fetchApi() {
     data = await res.json();
   } catch (e) {
     if (my !== seq) return;
+    UI.lost = true;                                                         // l'attente du bloc s'arrête ; le clic suivant redemande
     banner("UI locale injoignable : vue figée du rapport"); R = localQuery(); renderAll(); return;
   }
   if (my !== seq) return;
+  UI.lost = false;
   if (res.status === 503) {
     if (data.disabled || data.failed) { UI.disabled = true; banner("" + (data.error || "filtres dynamiques indisponibles") + " : vue du rapport (vhost et codes seulement)"); }
     else { const p = data.progress || {}; banner("Moteur de filtres en préparation (" + (p.step || "…") + ") : vue du rapport en attendant"); pollTimer = setTimeout(refresh, 700); }
@@ -942,10 +944,11 @@ const cover = D.coverage || {whole: true};
 function leftOut() {                                                        // ce que le bloc n'a pas contrôlé, et le clic qui contrôle tout
   if (cover.whole) return null;
   const older = WATCH.truncated ? cover.older : cover.seen - WATCH.n;
-  const what = [older ? nf(older) + (older > 1 ? " lignes plus anciennes" : " ligne plus ancienne") : "",
+  const what = [older ? nf(older) + (older > 1 ? " lignes plus anciennes" : " ligne plus ancienne") + (cover.first ? ", depuis le " + cover.first : "") : "",
     cover.unread ? nf(cover.unread) + (cover.unread > 1 ? " fichiers plus anciens" : " fichier plus ancien") : "",
-    cover.failed ? nf(cover.failed) + (cover.failed > 1 ? " sources ou fichiers illisibles" : " source ou fichier illisible") : ""].filter(Boolean).join(" et ");
-  const p = el("p", "left", cover.cut ? "Lecture arrêtée par --max-lines : la suite n'est pas contrôlée." : "Non contrôlé : " + what + (cover.first ? ", depuis le " + cover.first : "") + ".");
+    cover.garbled ? nf(cover.skipped) + (cover.skipped > 1 ? " lignes illisibles sur " : " ligne illisible sur ") + nf(cover.lines) : "",
+    cover.failed ? nf(cover.failed) + (cover.failed > 1 ? " sources ou fichiers illisibles" : " source ou fichier illisible") : ""].filter(Boolean).join(", ");
+  const p = el("p", "left", cover.cut ? "Lecture arrêtée par --max-lines : la suite n'est pas contrôlée." : "Non contrôlé : " + what + ".");
   const form = $("refresh-form");
   if (form && !cover.cut && (cover.older || cover.unread)) p.append(btn("btn edge", "Contrôler " + cover.everything, (ev) => {
     const whole = el("input"); whole.type = "hidden"; whole.name = "whole"; whole.value = "1"; form.append(whole);
@@ -956,11 +959,14 @@ function leftOut() {                                                        // c
 function renderWatch() {
   const head = $("headline"), box = $("watch"), w = WATCH;
   if (!w) {
-    head.textContent = R.local && MODE === "live" && !UI.disabled ? "Recherche de ce qu'il faut regarder…" : "Alertes indisponibles sans la base de filtres"; return;
+    const pending = R.local && MODE === "live" && !UI.disabled && !UI.lost;
+    head.textContent = pending ? "Recherche de ce qu'il faut regarder…" : UI.lost ? "Sites non contrôlés : logpeek ne répond plus" : "Sites non contrôlés : la base de filtres manque";
+    if (!pending) box.replaceChildren(el("p", "left", "Aucune règle n'a été vérifiée : ni 5xx, ni temps, ni IP, ni fichier sensible. Seuls les pics de trafic sont connus."));
+    return;
   }
   if (watchShown !== w) {                                                   // reconstruit seulement si les logs ont changé : le focus reste en place
     watchShown = w;
-    if (w.n === cover.seen && !cover.unread && !cover.cut && !cover.failed) { cover.whole = true; cover.on = "sur " + cover.everything; }      // barres entières : tout y était
+    if (w.n === cover.seen && !cover.unread && !cover.cut && !cover.failed && !cover.garbled) { cover.whole = true; cover.on = "sur " + cover.everything; }      // barres entières : tout y était
     const first = w.rows[0], rest = w.total - w.rows.length, crit = w.crit - w.rows.filter((a) => a.level === "crit").length;
     head.replaceChildren(...(first ? [icon(first.level), first.title] : ["Rien de critique" + (w.truncated ? " sur la partie chargée" : cover.whole ? "" : " " + cover.on)]));
     document.title = head.textContent + ", logpeek";
@@ -970,7 +976,7 @@ function renderWatch() {
       b.append(icon(a.level), el("span", "site", a.label), el("span", null, a.phrase), el("span", "nums", el("span", "fig", a.figure), el("span", null, a.basis)));
       list.append(el("li", null, b));
     }
-    const span = el("span", "span", cover.on ? cover.on.charAt(0).toUpperCase() + cover.on.slice(1) + ", " + cover.period : "");
+    const span = el("span", "span", cover.on ? cover.on.charAt(0).toUpperCase() + cover.on.slice(1) + ", " + cover.period + (cover.skipped && !cover.garbled ? ", " + nf(cover.skipped) + (cover.skipped > 1 ? " lignes illisibles" : " ligne illisible") : "") : "");
     const sites = w.sites > 1 ? "Aucun des " + nf(w.sites) + " sites ne dépasse un seuil, sur " : "Aucun seuil dépassé, sur ";
     box.replaceChildren(el("div", first ? "wh beside" : "wh", first ? el("h2", null, "À regarder") : el("span", null, sites + nf(w.n) + " requêtes."), span), list);
     const left = leftOut(); if (left) box.append(left);
@@ -994,7 +1000,7 @@ function renderCauses() {                                                   // c
   }
   if (all.some((s) => s.unverified) || ["cls", "fam", "agent", "ua"].some((d) => st.inc[d])) { const t = el("span", "q", "UA non vérifié."); t.title = R.unverified || UI.unverified; box.append(t); }
   for (const o of all.slice(1, 3)) box.append(el("span", null, "Aussi : " + lower(o.headline) + "."));
-  if (!R.causes && D.verdict.line) box.append(el("span", "q", "Rapport complet : " + D.verdict.line));
+  if (!R.causes && D.verdict.line) box.append(el("span", "q", "Pics de trafic seulement : " + D.verdict.line));
   const pt = probeTag(); if (pt) box.append(pt);
   if (R.ignored && R.ignored.length) box.append(el("span", "warn-l", "Filtres non appliqués ici : " + R.ignored.join(", ")));
 }
@@ -1536,6 +1542,7 @@ function postmortem() {
   out.push("- Filtres : " + (order.filter((k) => k !== "time").map((k) => mdCode(chipName(k))).join(" · ") || "aucun"));
   if (!D.demo) out.push("- Sources : " + (D.nodes || []).map(mdCode).join(", ")); else out.push("- Sources : démo, données fictives");
   if (R.ignored && R.ignored.length) out.push("- Attention : filtres non appliqués à cette vue figée : " + R.ignored.join(", "));
+  if (!WATCH) out.push("- À regarder : sites non contrôlés, la base de filtres manque");
   if (WATCH && cover.on) out.push("- Période contrôlée : " + cover.period + ", " + cover.on.replace(/^sur /, "") + (cover.whole ? "" : " ; le reste n'est pas contrôlé"));
   if (WATCH && !WATCH.total) out.push("- À regarder : rien de critique " + (cover.on || "sur tous les logs chargés"));
   if (WATCH) top("À regarder, sur tous les logs chargés" + (WATCH.total > WATCH.rows.length ? " (" + WATCH.rows.length + " alertes sur " + nf(WATCH.total) + ")" : ""), WATCH.rows, (a) => (a.level === "crit" ? "critique : " : "à surveiller : ") + mdCode(a.title) + ", " + a.figure + ", " + a.basis);

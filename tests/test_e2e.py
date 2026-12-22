@@ -16,6 +16,7 @@ import unittest
 
 import helpers  # chemins de tests/fixtures compris
 import gen_vhost_node as gen
+import test_watch
 from cdp import Browser, BrowserError
 from logpeek import cli
 from logpeek.server import ReportServer
@@ -550,6 +551,72 @@ class BrowserJourney(unittest.TestCase):
                           ("req", ["beaucoup", "rien", "un", "zero", "moitie", "tout"])):
             b.click(f"[...document.querySelectorAll('.sites .sort')].find((x) => x.textContent.startsWith('{key}'))")
             self.assertEqual(b.js(names), want, key)
+
+    def test_11_unreadable_lines_and_missing_base_are_said_in_the_block(self):
+        b = self.browser
+        good = [gen.line(site=f"s{i % 9}.example.com", ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 60, micros="20000") for i in range(300)]
+        self.open_lines("abime.log", good + ["bruit"] * 2700)
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "Rien de critique sur les lignes lues")
+        self.assertEqual(b.js("document.querySelector('.left').textContent"), "Non contrôlé : 2\u202f700 lignes illisibles sur 3\u202f000.")  # et pas de bouton : relire n'y changerait rien
+        self.check_page()
+        self.open_lines("presque.log", good + ["bruit"] * 2)
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "Rien de critique")
+        self.assertIn("Sur tout le fichier, 21 déc. 00:00–04:59, 2 lignes illisibles", b.js("document.querySelector('.watch').textContent"))
+
+        bad = helpers.write(os.path.join(self.root, "sans-base.log"), [gen.line(ts=gen.T0 + i * 60, status="500") for i in range(300)])
+        proc = subprocess.Popen([sys.executable, os.path.join(helpers.ROOT, "bin", "logpeek"), bad, "--no-open", "--no-facets", "--port", "0"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            b.goto(re.search(r"http://\S+/", proc.stderr.readline()).group())
+            b.wait("document.querySelector('.watch .left')", 40)
+            self.assertEqual(b.js("document.getElementById('headline').textContent"), "Sites non contrôlés : la base de filtres manque")
+            text = b.js("document.querySelector('.page').textContent")
+            self.assertIn("Aucune règle n'a été vérifiée", text)
+            self.assertNotIn("Rien de critique", text)
+            self.assertNotIn("Rapport complet", text)
+            self.assertEqual(b.js(OVERFLOW), [])
+        finally:
+            proc.terminate()
+            proc.wait(20)
+            proc.stderr.close()
+
+    def test_12_ambiguous_names_and_what_is_lost(self):
+        """Nom ambigu : rouge pour ce qu'une IP qui sonde a reçu, orange pour le reste du site ; chaque clic montre ses réponses."""
+        b, ask, spy = self.browser, test_watch.LogTests.ask, "203.0.113.66"
+        spread = [gen.line(site=f"s{i % 9}.example.com", ip=f"198.51.100.{i % 250 + 1}", ts=gen.T0 + i * 20, micros="20000") for i in range(3000)]
+        odd = ask("/certs/monkey.pem", 2, ip=spy) + ask("/langues/fr.key", 30, size="8123") + [x for p in ("/.env", "/.git/config", "/actuator", "/backup.zip", "/vendor/phpunit/x") for x in ask(p, ip=spy, status="404")]
+        self.open_lines("ambigu.log", spread + odd + ask("/bilan.key.zip", 3, site="docs.example.com", size="2456789"))
+        self.assertEqual(b.js("document.getElementById('headline').textContent"), "a.example.com a répondu 200 sur /certs/monkey.pem, nom ambigu, à vérifier")
+        self.assertEqual([t.replace("\u00a0", " ") for t in b.js("[...document.querySelectorAll('.alert .nums')].map((x) => [...x.children].map((c) => c.textContent).join(' | '))")],
+                         ["2 réponses 200 | 1,7 Ko, reçu par 1 IP qui sonde", "30 réponses 200 | 8,1 Ko, reçu par 30 IP", "3 réponses 200 | 2,4 Mo, trop gros pour une clé, reçu par 3 IP"])
+        self.assertEqual(b.js("[...document.querySelectorAll('.alert')].map((x) => x.className)"), ["alert crit", "alert warn", "alert warn"])
+        self.check_page()
+        self.shot("nom-ambigu.png")
+        for k, n in ((0, 2), (1, 30), (2, 3)):
+            b.js(f"document.querySelectorAll('.alert')[{k}].click()")
+            b.wait(f"document.querySelector('.kpi[data-kpi=volume] .v').textContent === '{n} req'")
+            self.assertEqual(b.js("[...document.querySelectorAll('.alert')].map((x) => x.getAttribute('aria-pressed'))"), [str(i == k).lower() for i in range(3)])
+            self.assertEqual(b.js(OVERFLOW), [])
+        b.js("document.getElementById('clear').click()")
+
+        self.open_lines("une.log", spread[:50] + ["bruit"], facets=5)
+        self.assertEqual(b.js("document.querySelector('.left').textContent"), "Non contrôlé : 1 ligne illisible sur 51.")
+
+        # logpeek s'arrête juste après avoir servi la page : le titre ne promet plus une réponse, et un clic réessaie
+        lost = b.call("Page.addScriptToEvaluateOnNewDocument", source="""window.down = true; const real = window.fetch;
+            window.fetch = (url, ...rest) => !window.down || !String(url).startsWith("/api/query") ? real(url, ...rest)
+                : window.down === "occupé" ? Promise.resolve(new Response('{"progress": {}}', {status: 503})) : Promise.reject(new TypeError("arrêté"));""")
+        try:
+            b.goto("about:blank")
+            b.goto(self.server.url)
+            b.wait("document.getElementById('headline').textContent === 'Sites non contrôlés : logpeek ne répond plus'")
+            self.assertIn("Aucune règle n'a été vérifiée", b.js("document.getElementById('watch').textContent"))
+            b.js("window.down = 'occupé'; document.getElementById('clear').click()")
+            b.wait("document.getElementById('headline').textContent === \"Recherche de ce qu'il faut regarder…\"")  # il répond de nouveau, sans avoir fini
+            b.js("window.down = false")
+            b.wait("document.getElementById('headline').textContent.startsWith('Rien de critique')")
+        finally:
+            b.call("Page.removeScriptToEvaluateOnNewDocument", identifier=lost["identifier"])
 
 
 if __name__ == "__main__":

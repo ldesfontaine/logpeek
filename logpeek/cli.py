@@ -337,6 +337,22 @@ def _mark_demo(report: dict) -> dict:
     return report
 
 
+def _reloader(args, demo: bool):
+    """« Relire » et « Contrôler tout le fichier », pour un lancement en ligne de commande comme depuis l'accueil.
+
+    ``whole`` lève la limite de 24 h, et les relectures suivantes la gardent levée.
+    """
+    def reload(whole: bool = False):
+        if whole:
+            args.all, args.since = True, None
+        args._generation = getattr(args, "_generation", 0) + 1
+        report, store = run_with_facets(args, gate=False, facets=not args.no_facets)
+        if store is not None:
+            store.build()
+        return (_mark_demo(report) if demo else report), store
+    return reload
+
+
 class Workspace:
     """Chargements depuis l'écran d'accueil (démo, fichier / dossier local, envoi, SSH) : même moteur que la CLI.
 
@@ -392,15 +408,6 @@ class Workspace:
         else:
             raise SourceError("source inconnue")
 
-        def reload(whole: bool = False):
-            if whole:
-                args.all, args.since = True, None
-            args._generation = getattr(args, "_generation", 0) + 1
-            fresh, fresh_store = run_with_facets(args, gate=False, facets=not args.no_facets)
-            if fresh_store is not None:
-                fresh_store.build()
-            return (_mark_demo(fresh) if demo else fresh), fresh_store
-
         try:
             report, store = run_with_facets(args, facets=not args.no_facets, interactive=False)
         except VolumeRefused:
@@ -421,7 +428,7 @@ class Workspace:
             _mark_demo(report)
         if store is not None:
             store.build_async()
-        return report, store, reload
+        return report, store, _reloader(args, demo)
 
     def upload_dir(self) -> str:
         folder = tempfile.mkdtemp(prefix="logpeek-upload-")
@@ -557,14 +564,7 @@ def _analyse(args, serve: bool, *, demo: bool = False) -> int:
     if any(s == "-" for s in args.sources):
         reload = None  # stdin déjà consommé : pas de relecture possible
     else:
-        def reload(whole: bool = False):
-            if whole:
-                args.all, args.since = True, None
-            args._generation = getattr(args, "_generation", 0) + 1
-            fresh, fresh_store = run_with_facets(args, gate=False, facets=not args.no_facets)
-            if fresh_store is not None:
-                fresh_store.build()
-            return (_mark_demo(fresh) if demo else fresh), fresh_store
+        reload = _reloader(args, demo)
     if store is not None:
         store.build_async()
     server = _listen(report, reload, port=args.port, store=store, mask_ip=args.export_mask_ip,

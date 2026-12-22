@@ -157,8 +157,8 @@ def causes(ctx: dict) -> list[dict]:
     # sondes : 30 % de la vue, ou 20 demandes de fichiers secrets
     probing = []
     probed = (sensitive.get("probes") or {}).get("n") or 0
-    alone = "leak" in ((query.get("inc") or {}).get("probe") or ())  # vue ouverte depuis « À regarder » : déjà dit là
-    if not alone and (probed >= 0.30 * n or sum(h["n"] for h in hits if h.get("secret")) >= 20):
+    alone = {"leak", "doubt"} & set((query.get("inc") or {}).get("probe") or ())  # vue ouverte depuis « À regarder » : déjà dit là
+    if not alone and (probed >= 0.30 * n or sum(h["n"] for h in hits if h.get("secret") or h.get("kind") == "doubt") >= 20):
         probing.append({"name": "scanner", "cause": f"scanner · {_plural(probed, 'sonde')} sur {fmt_int(n)} req · {fmt_pct(probed / n)}", "effects": "",
                         "facts": [h["v"] for h in hits[:3]], "filter": {"probe": "*"},
                         "headline": "Un scanner teste des chemins sensibles",
