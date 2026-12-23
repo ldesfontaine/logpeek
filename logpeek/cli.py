@@ -486,6 +486,9 @@ def _serve(server: ReportServer, args) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else argv
+    for stream in (sys.stdout, sys.stderr):  # une locale sans ● ni → ne doit pas faire planter l'affichage
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors=layout.PLAIN)
     if raw[:1] in (["update"], ["--update"]):
         from . import update  # tarfile et urllib.request ne servent qu'ici
         return update.run(raw[1:])
@@ -494,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
         from .uninstall import main as uninstall_main
         return uninstall_main(raw)
     args = build_parser().parse_args(argv)
+    if args.json:
+        layout.lossless_json(sys.stdout)
     if args.port and not 1024 <= args.port <= 65535:
         print("logpeek : --port entre 1024 et 65535", file=sys.stderr)
         return EXIT_USAGE

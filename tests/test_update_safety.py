@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import io
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ import unittest
 import urllib.request
 from unittest import mock
 
-from logpeek import layout, update
+from logpeek import layout, uninstall, update
 from tests.test_layout import Scene, put, versions
 from tests.update_lab import (NEW, OLD, ROOT, SAYS_V1, SAYS_V2, V1, V2, Driver, archive, drive, flat_install, leftovers,
                               mini, read_tree, refs, snapshot, tool, version_of, wait_until, write_tree)
@@ -338,7 +339,7 @@ class UninstallTests(Links):
                 mine = os.path.join(self.mine, "precieux")
                 up = os.path.relpath(mine, root)
                 with open(os.path.join(root, ".files"), "a") as fh:
-                    fh.write(f"{up}\nhop/../{up}\n{mine}\n/{mine}\n./../{os.path.basename(root)}/../../rapport.html\n")
+                    fh.write(f"{up}\nlogpeek/../{up}\n{mine}\n/{mine}\n./../{os.path.basename(root)}/../../rapport.html\n")
                 self.clean(prefix, command)
                 self.assertTrue(os.path.exists(mine))
                 self.assert_user_files(prefix)
@@ -517,6 +518,34 @@ class SelfTestTests(Scene):
             with self.subTest(label):
                 self.refused("nouvelle version", **{rel: change})
 
+    def test_interface_that_no_longer_opens_or_runs(self):
+        for label, rel, change in (
+                ("_serve plante", "cli.py", (b"def _serve(server: ReportServer, args) -> None:\n", b"def _serve(server: ReportServer, args) -> None:\n    raise RuntimeError\n")),
+                ("_serve ne sert plus", "cli.py", (b"        server.serve_forever()\n", b"        pass\n")),
+                ("accueil plante", "server.py", (b"def _home(self", b"def _home_absente(self")),
+                ("script de page absent", "render_html.py", (b"{_JS}</script>", b"</script>")),
+                ("script d'accueil absent", "render_html.py", (b"{_HOME_JS}</script>", b"</script>")),
+                ("nonce faux", "render_html.py", (b'<script nonce="{_e(nonce)}">{_JS}', b'<script nonce="faux">{_JS}'))):
+            with self.subTest(label):
+                self.refused("nouvelle version", **{rel: change})
+
+    def test_reading_or_command_that_lies_or_crashes(self):
+        for label, rel, change in (
+                ("5xx perdus", "formats/combined.py", (b"int(status)", b"200")),
+                ("police tronquée", "render_html.py", (b"base64.b64encode(fh.read())", b"base64.b64encode(fh.read()[:999])")),
+                (".gz", "sources.py", (b"gzip.", b"gzipp.")),
+                ("--check", "check.py", (b"def render(report", b"def render_absent(report")),
+                ("--demo", "demo.py", (b"def generate(", b"def generate_absent(")),
+                ("uninstall", "uninstall.py", (b"def plan(", b"def plan_absent("))):
+            with self.subTest(label):
+                self.refused("nouvelle version", **{rel: change})
+
+    def test_future_version_with_other_texts_and_layout_passes(self):
+        """Textes, mise en page et attributs changés : ce n'est pas une panne."""
+        self.refused("", **{"render_cli.py": (b"Top IPs", b"Adresses les plus vues"),
+                            "render_html.py": (b'<div class="page">', b'<main class="page autre"><div>'),
+                            "check.py": (b'"lignes"', b'"lignes du fichier"')})
+
     def test_self_test_stays_on_this_machine_and_in_its_folder(self):
         """Contrôle du système, pas du code : ports ouverts, connexions, résolutions de nom et fichiers écrits."""
         trace = """
@@ -593,6 +622,65 @@ sys.exit(code)
         self.assertIn("ne saurait pas afficher sa page", run.err)
 
 
+class HeldVersionTests(Scene):
+    """Un logpeek ouvert verrouille sa version : ``sweep`` ne l'efface qu'une fois celui-ci fermé."""
+
+    def test_open_version_survives_later_updates_then_goes(self):
+        prefix = os.path.join(self.tmp, "p")
+        first = put(prefix, V1 | {"logpeek/layout.py": b""}, OLD)
+        place = layout.Place(prefix)
+        root = place.root(first)
+        with mock.patch.object(layout, "own_root", return_value=root), mock.patch.object(layout, "_HELD", []) as held:
+            layout.hold()
+            self.assertEqual(len(held), 1)
+            for _ in range(3):
+                put(prefix, V2, NEW)
+            folder = os.path.join(place.versions)
+            for name in layout.listdir(folder):
+                marker = os.path.join(folder, name, ".previous")
+                if os.path.isfile(marker):
+                    os.utime(marker, (1, 1))
+            with place.lock():
+                place.sweep()
+            self.assertTrue(os.path.isdir(root))
+            os.close(held[0])
+            with place.lock():
+                place.sweep()
+            self.assertFalse(os.path.exists(root))
+
+    def test_hold_does_nothing_outside_an_installed_version(self):
+        with mock.patch.object(layout, "own_root", return_value=self.tmp), mock.patch.object(layout, "_HELD", []) as held:
+            layout.hold()
+            self.assertEqual(held, [])
+
+
+class UninstallOrderTests(Links):
+    def test_file_put_in_place_of_the_link_during_the_question_is_kept(self):
+        prefix = os.path.join(self.tmp, "p")
+        os.makedirs(os.path.join(prefix, "bin"))
+        link = os.path.join(prefix, "bin", "logpeek")
+        os.symlink(os.path.join(prefix, "share", "logpeek", "bin", "logpeek"), link)
+
+        class Answer:
+            def readline(self):
+                os.unlink(link)
+                write_tree(prefix, {"bin/logpeek": b"a moi"})
+                return "o\n"
+
+        with mock.patch.dict(os.environ, {"LOGPEEK_PREFIX": prefix, "HOME": self.tmp, "XDG_CACHE_HOME": ""}):
+            uninstall.uninstall(False, Answer(), io.StringIO(), io.StringIO())
+        self.assertEqual(read_tree(prefix, ["bin/logpeek"]), {"bin/logpeek": b"a moi"})
+
+    def test_cache_is_cleaned_before_the_installation(self):
+        """Coupé entre les deux, ``uninstall`` se relance : la base de filtres ne reste pas orpheline."""
+        prefix, _share, _root = self.scene("versions")
+        seen = []
+        with mock.patch.dict(os.environ, {"LOGPEEK_PREFIX": prefix, "HOME": self.tmp}), \
+                mock.patch.object(uninstall, "_clean_cache", lambda: seen.append(os.path.lexists(os.path.join(prefix, "bin", "logpeek")))):
+            self.assertEqual(uninstall.uninstall(True, out=io.StringIO(), err=io.StringIO()), 0)
+        self.assertEqual(seen, [True])
+
+
 class TrialIsolationTests(Scene):
     def verify(self, **changes):
         root = os.path.join(tempfile.mkdtemp(dir=self.tmp), "v")
@@ -603,6 +691,25 @@ class TrialIsolationTests(Scene):
         with self.assertRaisesRegex(layout.UpdateError, "ne démarre pas"):
             self.verify(**{"bin/logpeek": b"#!/usr/bin/env python3\nimport sys\n'--version' in sys.argv and sys.exit(4)\n"
                                       + V2["bin/logpeek"]})
+
+    @unittest.skipUnless(hasattr(os, "waitid"), "os.waitid absent (macOS avant Python 3.13)")
+    def test_answer_given_while_the_parent_is_held_up(self):
+        """L'enfant répond et finit juste après une attente vide, avant le contrôle suivant : sa réponse n'est pas perdue."""
+        wait, held = layout.select.select, []
+
+        def held_up(read, write, error, timeout):
+            if not held:
+                held.append(True)
+                self.assertTrue(wait(read, [], [], 60)[0])  # l'enfant a écrit…
+                with contextlib.suppress(ChildProcessError):
+                    os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)  # … et fini
+                return [], [], []
+            return wait(read, write, error, timeout)
+        for size in (1, 5000):
+            held.clear()
+            with mock.patch.object(layout.select, "select", held_up):
+                code, out = layout._run_child([sys.executable, "-S", "-c", f"print('oui ' * {size})"], layout.Guard(60))
+            self.assertEqual((code, out.split()), (0, ["oui"] * size))
 
     def test_exit_code_counts(self):
         with self.assertRaisesRegex(layout.UpdateError, "ne démarre pas"):

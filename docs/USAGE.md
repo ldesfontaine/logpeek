@@ -438,7 +438,13 @@ autre préfixe). Chaque version est un dossier complet de `share/logpeek/version
 change en une seule opération.
 
 `logpeek update` télécharge `main` du dépôt public en HTTPS vérifié, essaie la nouvelle version sur un petit log fictif
-(terminal, JSON, page locale, tout sur 127.0.0.1) puis bascule. Ratée ou coupée, elle laisse la version en place.
+(terminal, JSON, `.gz`, `--check`, démo, accueil, page locale et export, tout sur 127.0.0.1) puis bascule. Ratée ou
+coupée, elle laisse la version en place.
+
+**Limite de l'essai** : il ne lance aucun navigateur. Il vérifie que le script de chaque page est présent et autorisé
+par la CSP, pas qu'il fonctionne : une erreur de syntaxe ou d'exécution dans le JavaScript passe. Les tests Chromium
+(`tests/test_e2e.py`) la voient ; les lancer avant chaque push sur `main`.
+
 `--check` n'installe rien ; `--force` installe `main` même si la version installée est plus récente, a divergé ou est
 inconnue. Depuis un clone git, rien n'est modifié : `git pull`. Une installation antérieure à cette commande se met à
 niveau en relançant `./install.sh`. Sur un système de fichiers sans verrous : `LOGPEEK_NO_LOCK=1`.

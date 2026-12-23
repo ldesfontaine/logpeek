@@ -29,7 +29,7 @@ if ! "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)
     exit 1
 fi
 if [ ! -f "$SRC_DIR/bin/logpeek" ] || [ ! -d "$SRC_DIR/logpeek" ]; then
-    echo "logpeek : lance ce script depuis le dépôt logpeek." >&2
+    echo "logpeek : lance ce script depuis le dossier de logpeek." >&2
     exit 1
 fi
 if [ "$SRC_DIR" = "$SHARE" ]; then

@@ -19,6 +19,7 @@ import codecs
 import contextlib
 import errno
 import hashlib
+import json
 import locale
 import os
 import re
@@ -31,8 +32,8 @@ import sys
 import threading
 import time
 
-TOTAL_SECONDS = 45.0  # de bout en bout : réseau, extraction et vérification
-CHECK_SECONDS = 20    # démarrage d'essai de la nouvelle version
+TOTAL_SECONDS = 180.0  # de bout en bout : réseau, extraction et vérification ; large pour une machine lente
+CHECK_SECONDS = 90     # chaque processus d'essai de la nouvelle version
 GRACE_SECONDS = 600   # une version remplacée depuis moins longtemps n'est pas effacée
 MAX_CHILD_OUTPUT = 64 * 1024
 
@@ -91,7 +92,7 @@ def explain(exc: BaseException) -> str:
 # Locale sans Unicode (ISO-8859-1, -15) : un équivalent lisible plutôt qu'un plantage ou un « ? ».
 _PLAIN = {"●": "*", "◆": "i", "▲": "!", "✕": "x", "○": "o", "✓": "OK", "→": "->", "↔": "<->", "─": "-", "╌": "-",
           "│": "|", "…": "...", "’": "'", "—": "-", "–": "-", "≠": "!=", "≥": ">=", "≤": "<=", "“": '"', "”": '"',
-          "œ": "oe", "Œ": "OE", "€": "EUR", "⏱": ">", "←": "<-", "↺": "@", "\ufffd": "?"}
+          "œ": "oe", "×": "x", "·": "-", "▁": "_", "▂": "_", "▃": ".", "▄": ":", "▅": "#", "▆": "#", "▇": "#", "█": "#", "≈": "~", "Œ": "OE", "€": "EUR", "⏱": ">", "←": "<-", "↺": "@", "\ufffd": "?"}
 
 
 def _plain(exc: UnicodeError):
@@ -102,6 +103,22 @@ def _plain(exc: UnicodeError):
 
 PLAIN = "logpeek-plain"
 codecs.register_error(PLAIN, _plain)
+
+
+def _json_escape(exc: UnicodeError):
+    if not isinstance(exc, UnicodeEncodeError):
+        raise exc
+    return json.dumps(exc.object[exc.start:exc.end])[1:-1], exc.end
+
+
+codecs.register_error("logpeek-json", _json_escape)
+
+
+def lossless_json(stream) -> None:
+    """Un caractère que la sortie ne sait pas écrire devient ``\\uXXXX`` : même JSON pour qui le relit, rien n'est remplacé."""
+    if hasattr(stream, "reconfigure"):
+        unicode_output = (stream.encoding or "").lower().startswith("utf")
+        stream.reconfigure(encoding=stream.encoding if unicode_output else "ascii", errors="logpeek-json")
 
 
 def say(text: str, stream=None) -> None:
@@ -425,6 +442,12 @@ def _run_child(cmd: list[str], guard: Guard) -> tuple[int, str]:
                     guard.check()
                     time.sleep(0.01)
             if proc.poll() is not None:
+                # Il a pu répondre et finir entre l'attente vide et ce contrôle : sa réponse est encore dans le tube.
+                while len(out) <= MAX_CHILD_OUTPUT and select.select([proc.stdout], [], [], 0)[0]:
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    out += chunk
                 return proc.returncode, out.decode(locale.getpreferredencoding(False), "replace")
     finally:
         with contextlib.suppress(OSError):

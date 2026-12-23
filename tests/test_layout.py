@@ -256,7 +256,7 @@ class ConcurrencyTests(Scene):
             with self.assertRaisesRegex(layout.UpdateError, "est en cours"), layout.Place(place.prefix).lock():
                 pass
 
-    def test_real_simultaneous_updates_never_break_hop(self):
+    def test_real_simultaneous_updates_never_break_logpeek(self):
         """Mises à jour et réinstallations en rafale pendant que ``logpeek`` est relancé en continu."""
         prefix = flat_install(self.tmp)
         source = os.path.join(self.tmp, "source")

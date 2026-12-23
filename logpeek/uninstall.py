@@ -76,13 +76,11 @@ def _clean_cache() -> None:
             _rmdir_if_empty(os.path.dirname(root))
 
 
-def _remove(base: str, actions: list[tuple[str, str]]) -> None:
+def _remove(base: str) -> None:
+    """Sous verrou, ``remove_all`` revérifie tout : un fichier posé à la place du lien pendant la question reste."""
     place = Place(base)
-    if any(kind != "lien" for kind, _path in actions):
-        with place.lock():
-            place.remove_all()
-    else:
-        os.unlink(place.link)
+    with place.lock():
+        place.remove_all()
 
 
 def uninstall(assume_yes: bool, stdin=None, out=None, err=None) -> int:
@@ -106,8 +104,9 @@ def uninstall(assume_yes: bool, stdin=None, out=None, err=None) -> int:
         if stdin.readline().strip().lower() not in ("o", "oui", "y", "yes"):
             print("Annulé.", file=out)
             return 1
+    _clean_cache()  # d'abord : la base de filtres contient des lignes de log ; coupé ensuite, relancer reste possible
     try:
-        _remove(base, actions)
+        _remove(base)
     except (UpdateError, OSError) as exc:
         print(f"logpeek : {exc if isinstance(exc, UpdateError) else explain(exc)}", file=err)
         return 1
@@ -119,7 +118,6 @@ def uninstall(assume_yes: bool, stdin=None, out=None, err=None) -> int:
         _rmdir_if_empty(os.path.join(base, sub))
     if base == os.path.join(os.path.expanduser("~"), ".local"):  # préfixe par défaut ; un préfixe choisi est gardé
         _rmdir_if_empty(base)
-    _clean_cache()
     print("logpeek désinstallé.", file=out)
     place = Place(base)
     if os.path.islink(place.share) and place.has_flat():
