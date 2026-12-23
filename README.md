@@ -24,6 +24,10 @@ Une IP suspecte ? `whois` dit à qui elle appartient, sur clic seulement : rien 
 
 Python 3.10+, bibliothèque standard uniquement ; Linux et macOS. En SSH : `nice`/`ionice`, 5 Mo/s, rien
 d'installé à distance. Scripts : `logpeek web1:/var/log/nginx/ --cli` · `--json` · `--export rapport.html`.
-Désinstaller : `logpeek uninstall`.
+
+`logpeek update` installe la dernière version de `main` (HTTPS, essayée avant d'être mise en service : une version
+cassée est refusée) ; `logpeek update --check` dit seulement s'il y a du nouveau. Une installation d'avant cette
+commande se met à niveau une fois par `git pull && ./install.sh`. Un fichier ou un dossier nommé `update` se lit avec
+`logpeek ./update`. Désinstaller : `logpeek uninstall`.
 
 Options, clavier, filtres, bots, mitigations, sécurité, tests : **[docs/USAGE.md](docs/USAGE.md)**. Licence MIT.

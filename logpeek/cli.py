@@ -14,12 +14,13 @@ import time
 import webbrowser
 from dataclasses import asdict
 
-from . import __version__, formats
+from . import __version__, formats, layout
 from .analyzer import Aggregator, analyze
 from .facets import FacetStore, FacetsUnavailable
 from .parser import FormatError, clean, compile_custom, parse_iso_time
 from .render_cli import render as render_cli
 from .render_cli import render_json, use_color
+from .render_html import font_css
 from .render_html import render as render_html
 from .server import ReportServer
 from .sources import (DEFAULT_GLOB, GZ_RATIO, SSH_RATE, LoadOptions, NothingRead, SourceError, Tee, load_all, parse_source,
@@ -44,7 +45,9 @@ EXAMPLES = """exemples :
   logpeek web1:/var/log/nginx/ --export rapport.html
   logpeek node1.log --check                        format, lignes lues et ignorées, alertes sans aucun nom
 
-désinstaller : logpeek uninstall [--yes]   (retire ce que install.sh a installé)
+mettre à jour : logpeek update             dernière version de main (logpeek update --check : sans rien installer)
+désinstaller : logpeek uninstall [--yes]   (retire ce que install.sh et logpeek update ont installé)
+un fichier ou un dossier local nommé « update » ou « uninstall » : logpeek ./update
 
 codes de sortie : 0 calme · 1 pic · 2 pic critique (attaque / 5xx) · 3 sources illisibles
                   4 lecture annulée (volume) · 64 usage"""
@@ -457,7 +460,14 @@ def _listen(report, reload=None, *, port: int, **kwargs) -> ReportServer:
     return ReportServer(report, reload, port=port, **kwargs)
 
 
+def _preload() -> None:
+    """Ce que la page et l'export liraient plus tard sur le disque : un serveur ouvert n'en dépend plus."""
+    from . import actions, demo, verdict  # noqa: F401
+    font_css()
+
+
 def _serve(server: ReportServer, args) -> None:
+    _preload()
     # SIGTERM / SIGHUP → SystemExit : les ``finally`` suppriment démo, envois et base de filtres
     for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
         if sig is not None and signal.getsignal(sig) in (signal.SIG_DFL, None):
@@ -476,6 +486,10 @@ def _serve(server: ReportServer, args) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] in (["update"], ["--update"]):
+        from . import update  # tarfile et urllib.request ne servent qu'ici
+        return update.run(raw[1:])
+    layout.hold()
     if raw[:1] == ["uninstall"] or "--uninstall" in raw:
         from .uninstall import main as uninstall_main
         return uninstall_main(raw)

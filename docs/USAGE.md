@@ -431,11 +431,21 @@ logpeek ne doit jamais charger un serveur de production, ni en CPU, ni en I/O di
 - Export : aucun chemin local ni utilisateur SSH, aucune ressource externe. Les polices (Bricolage Grotesque, DM Sans,
   JetBrains Mono, licence OFL dans `logpeek/fonts/`) sont intégrées en `data:`, d'où `font-src data:` dans la CSP.
 
-## Installation, désinstallation
+## Installation, mise à jour, désinstallation
 
 `./install.sh` installe `~/.local/bin/logpeek` (sans sudo, relançable ; `LOGPEEK_PREFIX=/opt/x ./install.sh` pour un
-autre préfixe). `logpeek uninstall` (ou `--uninstall`) demande confirmation `o/N` (`-y` pour l'ignorer) et ne
-supprime que ce qu'a créé `install.sh`, plus `~/.cache/logpeek` et `~/.local` s'ils sont vides.
+autre préfixe). Chaque version est un dossier complet de `share/logpeek/versions/` ; `bin/logpeek` en désigne une et
+change en une seule opération.
+
+`logpeek update` télécharge `main` du dépôt public en HTTPS vérifié, essaie la nouvelle version sur un petit log fictif
+(terminal, JSON, page locale, tout sur 127.0.0.1) puis bascule. Ratée ou coupée, elle laisse la version en place.
+`--check` n'installe rien ; `--force` installe `main` même si la version installée est plus récente, a divergé ou est
+inconnue. Depuis un clone git, rien n'est modifié : `git pull`. Une installation antérieure à cette commande se met à
+niveau en relançant `./install.sh`. Sur un système de fichiers sans verrous : `LOGPEEK_NO_LOCK=1`.
+Un fichier ou un dossier local nommé `update` se lit avec `logpeek ./update`.
+
+`logpeek uninstall` (ou `--uninstall`) demande confirmation `o/N` (`-y` pour l'ignorer) et ne supprime que ce
+qu'ont créé `install.sh` et `logpeek update`, plus `~/.cache/logpeek` et `~/.local` s'ils sont vides.
 
 ## Tests
 
