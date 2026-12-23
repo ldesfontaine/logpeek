@@ -33,6 +33,13 @@ Une erreur de lecture s'affiche sous le champ et laisse la saisie en place. Depu
 ramène ici. Les options de la ligne de commande (`--last`, `--max-bytes`, `--rate-limit`…) s'appliquent aussi ; au-delà
 de `--max-bytes` estimés, la lecture est refusée (jamais de question bloquante sur le terminal).
 
+**Arrêt.** Ferme l'onglet : une dizaine de secondes plus tard, logpeek s'arrête, libère son port, efface ses fichiers
+temporaires (envois, démo, base de filtres) et rend le terminal, avec le même code de sortie qu'après Ctrl+C. Recharger,
+envoyer un fichier, attendre une analyse, filtrer, exporter ou garder un deuxième onglet ne l'arrête pas. Si aucune page
+ne s'est ouverte, ou sans JavaScript, il attend Ctrl+C. Compte aussi comme fermé : aller sur une autre page dans le même
+onglet, ou un onglet que le navigateur décharge pour gagner de la mémoire. Avec `-` (stdin), les lignes ne sont gardées
+nulle part : une fois arrêté, il faut les renvoyer.
+
 ## Sources
 
 ```sh
@@ -414,7 +421,8 @@ logpeek ne doit jamais charger un serveur de production, ni en CPU, ni en I/O di
   et DOM construit en `textContent` (jamais `innerHTML`) ; CSP `default-src 'none'` à nonce ; valeurs échappées dans
   les commandes proposées, règle de blocage seulement pour une IP valide.
 - UI locale : `127.0.0.1` seulement, `Host` vérifié (anti DNS-rebinding), relecture en `POST` avec cookie
-  `SameSite=Strict`, jeton CSRF HMAC et contrôle d'`Origin`.
+  `SameSite=Strict`, jeton CSRF HMAC et contrôle d'`Origin`. Chaque onglet garde une WebSocket muette vers cette seule
+  page (session et origine exigées, 32 au plus) : elle dit à logpeek s'il est encore ouvert.
 - Accueil : `POST /load` (démo, chemin, SSH) = mêmes défenses que la relecture, source SSH revalidée par la même
   liste blanche qu'en CLI, chemin local limité aux fichiers réguliers et dossiers. `POST /upload` : cookie
   `SameSite=Strict` + jeton CSRF en en-tête + `X-Logpeek: 1` + `Sec-Fetch-Site` + `Origin`,

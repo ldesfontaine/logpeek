@@ -510,8 +510,8 @@ class SelfTestTests(Scene):
         for label, rel, change in (
                 ("terminal", "render_cli.py", (b"def render(", b"def render(*_a, **_k):\n    return ''\ndef _ancien(")),
                 ("JSON invalide", "render_cli.py", (b'indent=2) + "\\n"', b'indent=2) + "}\\n"')),
-                ("page vide", "server.py", (b"        self._finish(body, \"text/html; charset=utf-8\", with_body, csp(nonce, forms=True, connect=True))",
-                                            b"        self._finish(b'', \"text/html; charset=utf-8\", with_body, csp(nonce, forms=True, connect=True))")),
+                ("page vide", "server.py", (b"        self._finish(body, \"text/html; charset=utf-8\", with_body, csp(nonce, forms=True, connect=True, live=origin))",
+                                            b"        self._finish(b'', \"text/html; charset=utf-8\", with_body, csp(nonce, forms=True, connect=True, live=origin))")),
                 ("page en erreur", "server.py", (b"def _page(self", b"def _page_absente(self")),
                 ("filtres", "facets.py", (b"    def _build(self)", b"    def _build_absent(self)")),
                 ("lecture", "analyzer.py", (b"def analyze(", b"def analyze_absent("))):
@@ -539,6 +539,32 @@ class SelfTestTests(Scene):
                 ("uninstall", "uninstall.py", (b"def plan(", b"def plan_absent("))):
             with self.subTest(label):
                 self.refused("nouvelle version", **{rel: change})
+
+    def test_crash_without_all_or_page_data_that_cannot_be_read(self):
+        for label, rel, change in (
+                ("sans --all", "cli.py", (b"last=None if (args.all or args.since) else args.last", b"last=None if (args.all or args.since) else args.absent")),
+                ("JSON de la page invalide", "render_html.py", (b"{json_for_html(data)}</script>", b"{json_for_html(data)}}}</script>")),
+                ("séries absentes", "render_html.py", (b"    data = dict(report)\n", b"    data = {k: v for k, v in report.items() if k != 'series'}\n"))):
+            with self.subTest(label):
+                self.refused("nouvelle version", **{rel: change})
+
+    def test_no_browser_even_if_no_open_is_ignored(self):
+        mark, browser = os.path.join(self.tmp, "ouvert"), os.path.join(self.tmp, "navigateur")
+        with open(browser, "w", encoding="ascii") as fh:
+            fh.write(f"#!/bin/sh\ntouch '{mark}'\n")
+        os.chmod(browser, 0o755)
+        root = os.path.join(self.tmp, "v")
+        shutil.copytree(tool(), root)
+        path = os.path.join(root, "logpeek", "cli.py")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        self.assertIn(b"if not args.no_open:", data)
+        with open(path, "wb") as fh:
+            fh.write(data.replace(b"if not args.no_open:", b"if True:"))
+        proc = subprocess.run([sys.executable, "-B", os.path.join(root, "bin", "logpeek"), "update", "--self-test", os.path.join(self.tmp, "essai")],
+                              env=os.environ | {"BROWSER": browser}, capture_output=True, text=True, timeout=90)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.exists(mark))
 
     def test_future_version_with_other_texts_and_layout_passes(self):
         """Textes, mise en page et attributs changés : ce n'est pas une panne."""

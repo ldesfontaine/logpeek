@@ -576,6 +576,7 @@ class BrowserJourney(unittest.TestCase):
             self.assertNotIn("Rapport complet", text)
             self.assertEqual(b.js(OVERFLOW), [])
         finally:
+            b.goto("about:blank")  # la page quitte avant son serveur : sinon elle tente de s'y reconnecter pendant le test suivant
             proc.terminate()
             proc.wait(20)
             proc.stderr.close()

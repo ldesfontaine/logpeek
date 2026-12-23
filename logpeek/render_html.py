@@ -35,6 +35,7 @@ from functools import lru_cache
 from . import thresholds
 from .analyzer import LIMITS, period
 from .classify import CLASSES, NON_HUMAN, UNVERIFIED
+from .presence import SCRIPT
 
 PALETTE = {"ink": "#18131f", "ink-raised": "#201927", "ink-high": "#2a2132", "mauve": "#69407b",
            "mauve-light": "#b999c7", "orange": "#d96542", "orange-hover": "#ed7752", "crit": "#f2555a",
@@ -82,11 +83,17 @@ def _e(value: object) -> str:
     return html.escape("—" if value is None else str(value), quote=True)
 
 
-def csp(nonce: str, *, forms: bool = False, connect: bool = False) -> str:
-    """CSP stricte ; ``forms`` / ``connect`` n'autorisent formulaires et ``fetch`` que vers l'UI locale."""
+def csp(nonce: str, *, forms: bool = False, connect: bool = False, live: str | None = None) -> str:
+    """CSP stricte ; ``forms`` / ``connect`` n'autorisent formulaires et ``fetch`` que vers l'UI locale, ``live`` sa
+    seule WebSocket (``presence``)."""
     return (f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; img-src data:; font-src data:; "
-            f"connect-src {chr(39) + 'self' + chr(39) if connect else chr(39) + 'none' + chr(39)}; "
+            f"connect-src {chr(39) + 'self' + chr(39) if connect else chr(39) + 'none' + chr(39)}{' ' + live if live else ''}; "
             "base-uri 'none'; form-action " + ("'self'" if forms else "'none'"))
+
+
+def _presence_script(nonce: str, origin: str | None) -> str:
+    """Script à part : une erreur dans celui de la page ne coupe pas le lien qui garde logpeek ouvert."""
+    return f'\n<script nonce="{_e(nonce)}">{SCRIPT}</script>' if origin else ""
 
 
 def json_for_html(data: object) -> str:
@@ -320,7 +327,8 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
 <div class="palette" id="palette" role="dialog" aria-label="Actions et aide" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>"""
         bar = '<div class="actionbar"><div class="page" id="actionbar"></div></div>'
-    meta_csp = csp(nonce, forms=bool(toolbar), connect=bool(toolbar))
+    presence = (toolbar or {}).get("presence")
+    meta_csp = csp(nonce, forms=bool(toolbar), connect=bool(toolbar), live=presence)
     referrer = "same-origin" if toolbar else "no-referrer"
     return f"""<!doctype html>
 <html lang="fr">
@@ -340,7 +348,7 @@ def render(report: dict, *, nonce: str, export: bool = False, toolbar: dict | No
 </div>
 {bar}
 <script type="application/json" id="lp-data">{json_for_html(data)}</script>
-<script nonce="{_e(nonce)}">{_JS}</script>
+<script nonce="{_e(nonce)}">{_JS}</script>{_presence_script(nonce, presence)}
 </body>
 </html>
 """
@@ -1804,7 +1812,7 @@ new ResizeObserver(() => { cancelAnimationFrame(rz); rz = requestAnimationFrame(
 # --------------------------------------------------------------------------- écran d'accueil (logpeek sans argument)
 
 def render_home(*, nonce: str, csrf: str, error: str | None = None, value: str = "", current: bool = False,
-                cwd: str = "", refused: str | None = None) -> str:
+                cwd: str = "", refused: str | None = None, presence: str | None = None) -> str:
     """Accueil : un seul champ (chemin local ou ``serveur:/chemin``), les sources récentes, la démo.
 
     Le serveur reconnaît la forme saisie (``kind=source``). ``value`` : saisie refusée, laissée en place sous
@@ -1847,7 +1855,7 @@ def render_home(*, nonce: str, csrf: str, error: str | None = None, value: str =
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="{_e(csp(nonce, forms=True, connect=True))}">
+<meta http-equiv="Content-Security-Policy" content="{_e(csp(nonce, forms=True, connect=True, live=presence))}">
 <meta name="referrer" content="same-origin">
 <meta name="color-scheme" content="dark">
 {FAVICON}
@@ -1858,7 +1866,7 @@ def render_home(*, nonce: str, csrf: str, error: str | None = None, value: str =
 <div class="page">
 {body}
 </div>
-<script nonce="{_e(nonce)}">{_HOME_JS}</script>
+<script nonce="{_e(nonce)}">{_HOME_JS}</script>{_presence_script(nonce, presence)}
 </body>
 </html>
 """

@@ -18,6 +18,7 @@ from . import __version__, formats, layout
 from .analyzer import Aggregator, analyze
 from .facets import FacetStore, FacetsUnavailable
 from .parser import FormatError, clean, compile_custom, parse_iso_time
+from .presence import Deserted
 from .render_cli import render as render_cli
 from .render_cli import render_json, use_color
 from .render_html import font_css
@@ -472,13 +473,15 @@ def _serve(server: ReportServer, args) -> None:
     for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
         if sig is not None and signal.getsignal(sig) in (signal.SIG_DFL, None):
             signal.signal(sig, _exit_on_signal)
-    print(f"logpeek : {server.url}  (Ctrl+C pour quitter)", file=sys.stderr)
+    print(f"logpeek : {server.url}  (ferme l'onglet ou Ctrl+C pour quitter)", file=sys.stderr)
     if not args.no_open:
         webbrowser.open(server.url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    except Deserted:
+        print("logpeek s'est arrêté : son dernier onglet est fermé.", file=sys.stderr)
     finally:
         server.server_close()
         server.close_store()

@@ -18,10 +18,13 @@ Défenses :
   ``X-Logpeek: 1`` + ``Sec-Fetch-Site`` + ``Origin`` ; ``application/octet-stream`` seulement, nom en liste
   blanche (``.log``, ``.gz``, ``.txt``), 256 Mo au plus par envoi, écrit en 0600 dans un dossier privé supprimé
   à la sortie.
+- ``/live`` (``presence``) : une WebSocket muette par onglet, mêmes contrôles d'hôte et de session, origine exigée,
+  32 au plus ; la dernière fermée, le serveur s'arrête.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -30,19 +33,19 @@ import re
 import secrets
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote
 
+from . import presence
 from .complete import complete
 from .facets import MAX_QS, QueryError, cube_from_report, parse_query
 from .render_html import csp, render, render_home
 from .whois import InvalidIP, Whois
 
 MAX_FORM_BYTES = 2048
-MAX_SESSIONS = 64
+MAX_REFUSED_BYTES = 64 * 1024  # au-delà, ce n'est pas un formulaire de la page : refus sans lire
 MAX_UPLOAD = 256 * 1024 * 1024  # octets par envoi (tous fichiers d'un même dépôt)
 MAX_UPLOAD_FILES = 32
 _UPLOAD_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -85,12 +88,25 @@ class _Handler(BaseHTTPRequestHandler):
         elif path == "/accueil" and self.server.workspace is not None:
             self._home(with_body)
         elif path == "/export" and self.server.report is not None:
-            self._export(with_body, qs)
+            # Il continue après la fermeture de l'onglet (téléchargement) : ne pas le couper. Seulement pour notre page.
+            with self.server.presence.working() if self._ours() else contextlib.nullcontext():
+                self._export(with_body, qs)
+        elif path == presence.PATH and with_body:
+            self._live()
         elif path in ("/api/query", "/api/values") or (path == "/api/complete" and self.server.workspace is not None) \
                 or (path == "/api/whois" and self.server.report is not None):
             self._api(path, qs, with_body)
         else:
             self._plain(404, "Introuvable", with_body)
+
+    def _live(self) -> None:
+        """Connexion gardée par un onglet ouvert. Un navigateur y joint toujours son origine : ici, elle est exigée."""
+        if (self.headers.get("Origin") or "").lower() not in self.server.allowed_origins or self._session() is None:
+            self._plain(403, "Connexion refusée", True)
+            return
+        refused = presence.hold(self, self.server.presence)
+        if refused:
+            self._plain(refused, "Connexion refusée", True)
 
     def do_POST(self) -> None:
         if not self._host_ok(True):
@@ -104,7 +120,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._plain(403, "Origine refusée", True)
             return
         if path == "/upload":
-            self._upload()
+            with self.server.presence.working() if self._ours() else contextlib.nullcontext():
+                self._upload()
             return
         if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":
             self._plain(415, "Type de contenu refusé", True)
@@ -113,18 +130,26 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or "-1")
         except ValueError:
             length = -1
-        if not 0 <= length <= MAX_FORM_BYTES:
+        if not 0 <= length <= MAX_REFUSED_BYTES:
             self._plain(413, "Formulaire trop volumineux", True)
+            return
+        if length > MAX_FORM_BYTES:
+            self.rfile.read(length)  # sinon la connexion est coupée avant que la page d'erreur soit lue
+            self._sorry(413, "Saisie trop longue.")
             return
         fields = parse_qs(self.rfile.read(length).decode("utf-8", "replace"), max_num_fields=4)
         session = self._session()
         token = (fields.get("csrf") or [""])[0]
         if session is None or not hmac.compare_digest(token, self.server.csrf_token(session)):
-            self._plain(403, "Jeton CSRF invalide : recharge la page", True)
+            self._sorry(403, "Cette page n'était plus à jour. Recommence.", (fields.get("value") or [""])[0][:1024])
             return
         target = "/"
         if path == "/refresh":
-            self.server.refresh(whole=(fields.get("whole") or [""])[0] == "1")
+            try:
+                self.server.refresh(whole=(fields.get("whole") or [""])[0] == "1")
+            except Exception:  # noqa: BLE001 (jamais de trace dans la page)
+                self._sorry(500, "Relecture impossible.")
+                return
         else:
             value = (fields.get("value") or [""])[0]
             error = self.server.load((fields.get("kind") or [""])[0], value)
@@ -207,6 +232,24 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ réponses
 
+    def _sorry(self, status: int, message: str, value: str = "") -> None:
+        """Formulaire refusé : une vraie page, donc un onglet qui garde logpeek ouvert et d'où recommencer."""
+        if self.server.workspace is None:
+            self._plain(status, message, True)
+        else:
+            self._home(True, status=status, refusal=(message, value, None))
+
+    def _ours(self) -> bool:
+        """Vient de notre page. Une autre n'a pas la session (``SameSite``), sauf depuis un autre port de ce poste : là,
+        le navigateur le dit. Safari ancien ne le dit pas : la session suffit."""
+        return self._session() is not None and self.headers.get("Sec-Fetch-Site") not in ("cross-site", "same-site")
+
+    def _presence(self) -> str:
+        """Une page va être servie : lui laisser le temps de se connecter. Rend l'origine de sa WebSocket."""
+        if self._ours():  # une autre page qui appelle logpeek en boucle ne doit pas le garder en vie
+            self.server.presence.touch()
+        return f"ws://{self.headers['Host'].strip().lower()}"
+
     def _host_ok(self, with_body: bool) -> bool:
         if self.server.host_allowed(self.headers.get("Host")):
             return True
@@ -226,32 +269,34 @@ class _Handler(BaseHTTPRequestHandler):
         new_cookie = session is None
         if new_cookie:
             session = self.server.new_session()
-        nonce = secrets.token_urlsafe(18)
+        nonce, origin = secrets.token_urlsafe(18), self._presence()
         store = self.server.store
         live = store is not None
         body = render(self.server.report, nonce=nonce, toolbar={"csrf": self.server.csrf_token(session), "live": live,
                                                          "mask_ip": self.server.mask_ip,
                                                          "home": self.server.workspace is not None,
-                                                         "reload": self.server.can_reload},
+                                                         "reload": self.server.can_reload, "presence": origin},
                       cube=cube_from_report(self.server.report)).encode()
         self.send_response(200)
         if new_cookie:
             self.send_header("Set-Cookie", f"{self.server.cookie_name}={session}; Path=/; HttpOnly; SameSite=Strict")
-        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=True))
+        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=True, live=origin))
 
-    def _home(self, with_body: bool) -> None:
+    def _home(self, with_body: bool, *, status: int = 200, refusal: tuple | None = None) -> None:
         session = self._session()
         new_cookie = session is None
         if new_cookie:
             session = self.server.new_session()
-        nonce = secrets.token_urlsafe(18)
-        (error, value, refused), self.server.flash = self.server.flash or (None, "", None), None
+        nonce, origin = secrets.token_urlsafe(18), self._presence()
+        if refusal is None:
+            refusal, self.server.flash = self.server.flash or (None, "", None), None
+        error, value, refused = refusal
         body = render_home(nonce=nonce, csrf=self.server.csrf_token(session), error=error, value=value, refused=refused,
-                           current=self.server.report is not None, cwd=_cwd()).encode()
-        self.send_response(200)
+                           current=self.server.report is not None, cwd=_cwd(), presence=origin).encode()
+        self.send_response(status)
         if new_cookie:
             self.send_header("Set-Cookie", f"{self.server.cookie_name}={session}; Path=/; HttpOnly; SameSite=Strict")
-        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=True))
+        self._finish(body, "text/html; charset=utf-8", with_body, csp(nonce, forms=True, connect=True, live=origin))
 
     def _api_allowed(self) -> str | None:
         """Motif de refus (403) d'un appel d'API, ou ``None``."""
@@ -384,9 +429,13 @@ class ReportServer(ThreadingHTTPServer):
         self.whois = Whois()  # aucune requête tant que personne ne clique
         self._reload = reload
         self._secret = secrets.token_bytes(32)
-        self._sessions: OrderedDict[str, None] = OrderedDict()
-        self._lock = threading.Lock()
         self._reload_lock = threading.Lock()
+        self.presence = presence.Presence()
+
+    def service_actions(self) -> None:
+        """Appelé par la boucle du serveur. Lève ``presence.Deserted`` quand plus aucun onglet n'est ouvert."""
+        super().service_actions()
+        self.presence.tick()
 
     @property
     def port(self) -> int:
@@ -408,19 +457,19 @@ class ReportServer(ThreadingHTTPServer):
         return (value or "").strip().lower() in {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
 
     def new_session(self) -> str:
-        session = secrets.token_urlsafe(24)
-        with self._lock:
-            self._sessions[session] = None
-            while len(self._sessions) > MAX_SESSIONS:
-                self._sessions.popitem(last=False)
-        return session
+        """Signée, pas mémorisée : en demander mille n'en chasse aucune."""
+        name = secrets.token_urlsafe(24)
+        return f"{name}.{self._sign('session', name)}"
 
     def has_session(self, session: str) -> bool:
-        with self._lock:
-            return session in self._sessions
+        name, _dot, seal = session.partition(".")
+        return hmac.compare_digest(seal.encode(), self._sign("session", name).encode())
+
+    def _sign(self, use: str, value: str) -> str:
+        return hmac.new(self._secret, f"{use}:{value}".encode(), hashlib.sha256).hexdigest()
 
     def csrf_token(self, session: str) -> str:
-        return hmac.new(self._secret, session.encode(), hashlib.sha256).hexdigest()
+        return self._sign("csrf", session)
 
     def whois_lookup(self, ip: str) -> dict:
         from . import demo
@@ -435,7 +484,7 @@ class ReportServer(ThreadingHTTPServer):
         from .sources import SourceError
         if self.workspace is None:
             return "chargement indisponible"
-        with self._reload_lock:
+        with self.presence.working(), self._reload_lock:
             self.refused = None
             try:
                 report, store, reload = self.workspace.load(kind, value)
@@ -454,7 +503,7 @@ class ReportServer(ThreadingHTTPServer):
         """Relit les sources ; ``whole`` : en entier, sans la limite de 24 h, et les relectures suivantes aussi."""
         if self._reload is None:
             return
-        with self._reload_lock:  # une relecture à la fois
+        with self.presence.working(), self._reload_lock:  # une relecture à la fois
             result = self._reload(whole=True) if whole else self._reload()
             if isinstance(result, tuple):
                 report, store = result

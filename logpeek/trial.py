@@ -1,9 +1,10 @@
 """Essai d'une version avant sa mise en service (``logpeek update --self-test``).
 
 Elle lit un petit log fictif par les mêmes chemins qu'en usage réel : terminal, JSON, ``.gz``, ``--check``, démo,
-accueil et page locale avec ses filtres. Le résultat est jugé sur son sens (erreurs 5xx, verdict, code de sortie),
-pas sur ses textes ni sa mise en page. Aucun navigateur n'est lancé : une erreur *dans* le JavaScript d'une page
-passe cet essai, qui vérifie seulement que le script est là et que la CSP l'autorise.
+accueil, page locale avec ses filtres et les données qu'elle reçoit. Le résultat est jugé sur son sens (erreurs 5xx,
+verdict, code de sortie), pas sur ses textes ni sa mise en page. Aucun navigateur n'est lancé, même si ``--no-open``
+était ignoré : une erreur *dans* le JavaScript d'une page passe cet essai, qui vérifie seulement que le script est là et
+que la CSP l'autorise.
 
 Tout reste sur 127.0.0.1 et dans le dossier d'essai. Les réglages de ``problem`` durent autant que le processus : ce
 module ne sert qu'à l'essai.
@@ -24,9 +25,11 @@ import sys
 import tempfile
 import threading
 import time
+import webbrowser
 from contextlib import redirect_stderr, redirect_stdout
 
 from . import cli, facets
+from .presence import SCRIPT
 
 # Large : une machine lente ou très chargée n'est pas une version cassée. L'essai entier est borné par ``layout``.
 PATIENCE = 30.0
@@ -127,10 +130,10 @@ def _served(*args: str) -> dict[str, tuple[int, str, str | None]]:
 
 
 def _script_runs(body: str, header: str | None) -> bool:
-    """Un script non vide que chaque CSP de la page (en-tête et ``<meta>``) laisse s'exécuter."""
+    """Un script non vide, autre que celui de ``presence``, que chaque CSP (en-tête et ``<meta>``) laisse s'exécuter."""
     metas = re.findall(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)"', body)
     policies = [html.unescape(meta) for meta in metas] + ([header] if header else [])
-    scripts = [attrs for attrs, code in re.findall(r"<script\b([^>]*)>(.*?)</script>", body, re.S) if code.strip()]
+    scripts = [attrs for attrs, code in re.findall(r"<script\b([^>]*)>(.*?)</script>", body, re.S) if code.strip() and code != SCRIPT]
     for policy in policies:
         nonces = re.findall(r"script-src[^;]*'nonce-([^']+)'", policy)
         if not any(f'nonce="{nonce}"' in attrs for nonce in nonces for attrs in scripts):
@@ -148,11 +151,21 @@ def _whole_fonts(body: str) -> bool:
     return bool(fonts)
 
 
+def _has_series(body: str) -> bool:
+    """Les données de la page se relisent et portent des séries : sans elles, ni filtre ni courbe."""
+    found = re.search(r'<script type="application/json" id="lp-data">(.*?)</script>', body, re.S)
+    try:
+        return bool(found and json.loads(found[1])["series"])
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def _page_problems(where: str, shown: tuple[int, str, str | None] | None, *, data: str = "") -> list[str]:
     status, body, header = shown or (0, "", None)
     if status != 200 or data not in body:
         return [where]
-    return ([] if _script_runs(body, header) else [f"script ({where})"]) + \
+    return ([] if not data or _has_series(body) else [f"données ({where})"]) + \
+        ([] if _script_runs(body, header) else [f"script ({where})"]) + \
         ([] if _whole_fonts(body) else [f"polices ({where})"])
 
 
@@ -194,6 +207,7 @@ def problem(folder: str) -> str:
     tempfile.tempdir = folder  # la démo et les envois écrivent dans le dossier temporaire
     facets._forbidden_root = lambda _path: False  # installation sous /tmp : la base d'essai reste minuscule
     socket.getfqdn = lambda name="": name  # http.server ne doit pas interroger le DNS
+    webbrowser.open = webbrowser.open_new = webbrowser.open_new_tab = lambda *_args, **_kwargs: False  # même sans --no-open
     cli.DEFAULT_PORT = 0  # ne pas prendre le port d'un logpeek ouvert
     log, exported = _log(folder), os.path.join(folder, "rapport.html")
 
@@ -203,7 +217,7 @@ def problem(folder: str) -> str:
     if wrong:
         failed.append(wrong)
 
-    shown = _served(log, "--all")
+    shown = _served(log)  # sans --all : la fenêtre par défaut, comme « logpeek FICHIER »
     with open(exported, encoding="utf-8") as fh:
         shown["fichier exporté"] = 200, fh.read(), None
     failed += _page_problems("accueil", _served().get("/"))
